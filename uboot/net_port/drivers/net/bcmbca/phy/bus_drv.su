@@ -1,0 +1,2 @@
+drivers/net/bcmbca/phy/bus_drv.c:25:12:bus_drv_get	0	static
+drivers/net/bcmbca/phy/bus_drv.c:81:12:bus_drv_get_by_str	32	static

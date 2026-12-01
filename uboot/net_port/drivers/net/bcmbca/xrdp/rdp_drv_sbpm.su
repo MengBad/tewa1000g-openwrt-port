@@ -1,0 +1,5 @@
+drivers/net/bcmbca/xrdp/rdp_drv_sbpm.c:144:12:drv_sbpm_alloc_single	32	static
+drivers/net/bcmbca/xrdp/rdp_drv_sbpm.c:108:5:drv_sbpm_free_list	16	static
+drivers/net/bcmbca/xrdp/rdp_drv_sbpm.c:195:5:drv_sbpm_alloc_list	112	static
+drivers/net/bcmbca/xrdp/rdp_drv_sbpm.c:259:10:drv_sbpm_get_next_bn	48	static
+drivers/net/bcmbca/xrdp/rdp_drv_sbpm.c:297:5:drv_sbpm_copy_list	64	static

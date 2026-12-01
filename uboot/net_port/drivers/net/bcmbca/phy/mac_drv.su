@@ -1,0 +1,7 @@
+drivers/net/bcmbca/phy/mac_drv.c:28:5:mac_driver_set	16	static
+drivers/net/bcmbca/phy/mac_drv.c:43:5:mac_driver_init	0	static
+drivers/net/bcmbca/phy/mac_drv.c:54:5:mac_drivers_set	0	static
+drivers/net/bcmbca/phy/mac_drv.c:81:5:mac_drivers_init	32	static
+drivers/net/bcmbca/phy/mac_drv.c:100:5:mac_devices_internal_index	0	static
+drivers/net/bcmbca/phy/mac_drv.c:183:5:mac_dev_del	32	static
+drivers/net/bcmbca/phy/mac_drv.c:138:12:mac_dev_add	48	static

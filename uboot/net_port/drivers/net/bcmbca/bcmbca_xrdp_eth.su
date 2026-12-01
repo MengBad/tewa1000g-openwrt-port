@@ -1,0 +1,7 @@
+drivers/net/bcmbca/bcmbca_xrdp_eth.c:37:13:bcmbca_xrdp_eth_stop	0	static
+drivers/net/bcmbca/bcmbca_xrdp_eth.c:64:12:bcmbca_xrdp_eth_free_pkt	0	static
+drivers/net/bcmbca/bcmbca_xrdp_eth.c:69:12:bcmbca_xrdp_eth_write_hwaddr	0	static
+drivers/net/bcmbca/bcmbca_xrdp_eth.c:47:12:bcmbca_xrdp_eth_recv	48	static
+drivers/net/bcmbca/bcmbca_xrdp_eth.c:41:12:bcmbca_xrdp_eth_send	32	static
+drivers/net/bcmbca/bcmbca_xrdp_eth.c:21:12:bcmbca_xrdp_eth_start	32	static
+drivers/net/bcmbca/bcmbca_xrdp_eth.c:83:12:bcmbca_xrdp_eth_probe	0	static

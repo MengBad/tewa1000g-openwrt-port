@@ -1,0 +1,2 @@
+drivers/net/bcmbca/phy/phy_drv_ext1.c:52:12:_phy_leds_init	0	static
+drivers/net/bcmbca/phy/phy_drv_ext1.c:24:12:_phy_init	32	static

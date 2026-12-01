@@ -1,0 +1,6 @@
+drivers/net/bcmbca/phy/mdio_drv_common.c:138:13:mdio_cfg_clause_mode	16	static
+drivers/net/bcmbca/phy/mdio_drv_common.c:109:16:is_mdio_ready	48	static
+drivers/net/bcmbca/phy/mdio_drv_common.c:151:9:mdio_cmd_read_22	48	static
+drivers/net/bcmbca/phy/mdio_drv_common.c:173:9:mdio_cmd_write_22	32	static
+drivers/net/bcmbca/phy/mdio_drv_common.c:193:9:mdio_cmd_read_45	48	static
+drivers/net/bcmbca/phy/mdio_drv_common.c:222:9:mdio_cmd_write_45	48	static

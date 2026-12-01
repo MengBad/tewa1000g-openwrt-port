@@ -1,0 +1,13 @@
+drivers/net/bcmbca/phy/mac_drv_unimac.c:280:12:port_unimac_dt_priv	32	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:248:12:port_unimac_loopback_set	16	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:239:12:port_unimac_eee_set	16	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:230:12:port_unimac_mtu_set	16	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:217:12:port_unimac_stats_clear	256	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:146:12:port_unimac_stats_get	256	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:116:12:port_unimac_pause_get	48	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:127:12:port_unimac_pause_set	64	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:66:12:port_unimac_cfg_get	80	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:91:12:port_unimac_cfg_set	80	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:57:12:port_unimac_disable	16	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:48:12:port_unimac_enable	16	static
+drivers/net/bcmbca/phy/mac_drv_unimac.c:21:12:port_unimac_init	32	static

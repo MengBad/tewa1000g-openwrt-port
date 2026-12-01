@@ -1,0 +1,1 @@
+cmd_drivers/net/bcmbca/xrdp/built-in.a := rm -f drivers/net/bcmbca/xrdp/built-in.a; aarch64-linux-gnu-ar rcTP drivers/net/bcmbca/xrdp/built-in.a drivers/net/bcmbca/xrdp/bcmbca_xrdp_api.o drivers/net/bcmbca/xrdp/access_logging.o drivers/net/bcmbca/xrdp/data_path_6856.o drivers/net/bcmbca/xrdp/rdp_drv_sbpm.o

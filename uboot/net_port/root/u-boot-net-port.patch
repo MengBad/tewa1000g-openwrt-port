@@ -1,0 +1,111 @@
+diff --git a/arch/arm/mach-bcmbca/bcm6856/mmu_table.c b/arch/arm/mach-bcmbca/bcm6856/mmu_table.c
+index 83c07727..74b355c1 100644
+--- a/arch/arm/mach-bcmbca/bcm6856/mmu_table.c
++++ b/arch/arm/mach-bcmbca/bcm6856/mmu_table.c
+@@ -13,6 +13,24 @@ static struct mm_region bcm96856_mem_map[] = {
+ 				.attrs = PTE_BLOCK_MEMTYPE(MT_NORMAL) |
+ 						PTE_BLOCK_INNER_SHARE
+ 		},
++		{
++				/* XRDP / Runner 数据面 (0x82000000 - 0x84000000) */
++				.virt = 0x82000000UL,
++				.phys = 0x82000000UL,
++				.size = 0x02000000,
++				.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
++						PTE_BLOCK_NON_SHARE |
++						PTE_BLOCK_PXN | PTE_BLOCK_UXN
++		},
++		{
++				/* UBUS 总线 (0x83000000 段已含在上面, 但单独再映射保险) */
++				.virt = 0x84000000UL,
++				.phys = 0x84000000UL,
++				.size = 0x01000000,
++				.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
++						PTE_BLOCK_NON_SHARE |
++						PTE_BLOCK_PXN | PTE_BLOCK_UXN
++		},
+ 		{
+ 				/* SoC peripheral */
+ 				.virt = 0xff800000UL,
+diff --git a/configs/bcm96856_defconfig b/configs/bcm96856_defconfig
+index 710440f9..347160f8 100644
+--- a/configs/bcm96856_defconfig
++++ b/configs/bcm96856_defconfig
+@@ -1,16 +1,16 @@
+ CONFIG_ARM=y
+ CONFIG_COUNTER_FREQUENCY=50000000
+ CONFIG_ARCH_BCMBCA=y
+-CONFIG_TEXT_BASE=0x01000000
++CONFIG_TEXT_BASE=0x10000000
+ CONFIG_SYS_MALLOC_LEN=0x2000000
+ CONFIG_SYS_MALLOC_F_LEN=0x8000
+ CONFIG_BCM6856=y
+ CONFIG_TARGET_BCM96856=y
+ CONFIG_NR_DRAM_BANKS=2
+ CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
+-CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x2000000
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x11000000
+ CONFIG_DEFAULT_DEVICE_TREE="broadcom/bcmbca/bcm96856"
+-CONFIG_SYS_LOAD_ADDR=0x01000000
++CONFIG_SYS_LOAD_ADDR=0x10000000
+ CONFIG_IDENT_STRING=" Broadcom BCM6856"
+ CONFIG_ENV_VARS_UBOOT_CONFIG=y
+ CONFIG_OF_STDOUT_VIA_ALIAS=y
+@@ -26,3 +26,18 @@ CONFIG_DM_MTD=y
+ CONFIG_MTD_RAW_NAND=y
+ CONFIG_NAND_BRCMNAND=y
+ CONFIG_NAND_BRCMNAND_BCMBCA=y
++
++# Network support
++CONFIG_DM_ETH=y
++CONFIG_DM_MDIO=y
++CONFIG_PHYLIB=y
++CONFIG_BCMBCA_XRDP=y
++CONFIG_BCMBCA_XRDP_ETH=y
++CONFIG_BCMBCA_XRDP_PON=y
++CONFIG_BCMBCA_XRDP_ETH_SWITCH_IFACE=y
++CONFIG_BCMBCA_PHY=y
++CONFIG_CMD_NET=y
++CONFIG_CMD_TFTPBOOT=y
++CONFIG_CMD_DHCP=y
++CONFIG_CMD_PING=y
++CONFIG_NET_RANDOM_ETHADDR=y
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+index 72b77064..1a2f3b4f 100644
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -1160,4 +1160,5 @@ source "drivers/net/fsl-mc/Kconfig"
+ 
+ endif # NETDEVICES
+ 
++source "drivers/net/bcmbca/Kconfig"
+ endmenu
+diff --git a/drivers/net/Makefile b/drivers/net/Makefile
+index b4076206..a856cd0d 100644
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -123,3 +123,4 @@ obj-y += mscc_eswitch/
+ obj-y += phy/
+ obj-y += qe/
+ obj-y += ti/
++obj-$(CONFIG_BCMBCA_XRDP_ETH) += bcmbca/
+diff --git a/dts/upstream/src/arm64/broadcom/bcmbca/bcm96856.dts b/dts/upstream/src/arm64/broadcom/bcmbca/bcm96856.dts
+index e1396b55..16aae934 100644
+--- a/dts/upstream/src/arm64/broadcom/bcmbca/bcm96856.dts
++++ b/dts/upstream/src/arm64/broadcom/bcmbca/bcm96856.dts
+@@ -19,9 +19,14 @@
+ 		stdout-path = "serial0:115200n8";
+ 	};
+ 
++	ethernet@0 {
++		compatible = "brcm,bca-enet";
++		status = "okay";
++	};
++
+ 	memory@0 {
+ 		device_type = "memory";
+-		reg = <0x0 0x0 0x0 0x08000000>;
++		reg = <0x0 0x0 0x0 0x20000000>;
+ 	};
+ };
+ 

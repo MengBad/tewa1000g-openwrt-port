@@ -1,0 +1,9 @@
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:130:12:_phy_afe	32	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:273:12:_phy_afe_all	320	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:288:12:_phy_dev_add	0	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:295:12:_phy_dev_del	0	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:326:12:_phy_leds_init_51XX	80	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:30:12:egphy_probe	32	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:499:12:_phy_leds_init	48	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:182:12:_phy_init	32	static
+drivers/net/bcmbca/phy/phy_drv_6846_egphy.c:302:12:_phy_drv_init	80	static

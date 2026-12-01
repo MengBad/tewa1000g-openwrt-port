@@ -1,0 +1,16 @@
+drivers/net/bcmbca/phy/phy_drv.c:63:5:phy_driver_set	16	static
+drivers/net/bcmbca/phy/phy_drv.c:78:5:phy_driver_init	0	static
+drivers/net/bcmbca/phy/phy_drv.c:89:5:phy_drivers_set	32	static
+drivers/net/bcmbca/phy/phy_drv.c:139:5:phy_drivers_init	32	static
+drivers/net/bcmbca/phy/phy_drv.c:160:6:phy_dev_prog	32	static
+drivers/net/bcmbca/phy/phy_drv.c:183:7:phy_dev_mii_type_to_str	0	static
+drivers/net/bcmbca/phy/phy_drv.c:208:7:phy_dev_speed_to_str	0	static
+drivers/net/bcmbca/phy/phy_drv.c:229:7:phy_dev_duplex_to_str	0	static
+drivers/net/bcmbca/phy/phy_drv.c:242:7:phy_dev_flowctrl_to_str	0	static
+drivers/net/bcmbca/phy/phy_drv.c:254:6:phy_dev_print_status	16	static
+drivers/net/bcmbca/phy/phy_drv.c:272:12:phy_dev_get	0	static
+drivers/net/bcmbca/phy/phy_drv.c:299:12:phy_dev_add	16	static
+drivers/net/bcmbca/phy/phy_drv.c:335:5:phy_dev_del	32	static
+drivers/net/bcmbca/phy/phy_drv.c:347:12:phy_drv_find_device	64	static
+drivers/net/bcmbca/phy/phy_drv.c:365:5:phy_devices_internal_index	0	static
+drivers/net/bcmbca/phy/phy_drv.c:379:5:phy_priv_fun	128	static

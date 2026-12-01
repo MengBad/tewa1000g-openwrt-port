@@ -1,0 +1,8 @@
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:214:12:_phy_dev_add	0	static
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:221:12:_phy_dev_del	0	static
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:241:12:_phy_caps_get	0	static
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:248:12:_phy_caps_set	0	static
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:30:12:sgmii_probe	32	static
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:136:12:_phy_init	0	static
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:125:12:_phy_speed_set	0	static
+drivers/net/bcmbca/phy/phy_drv_6856_sgmii.c:228:12:_phy_drv_init	64	static

@@ -1,0 +1,6 @@
+drivers/net/bcmbca/phy/mdio_drv_impl5.c:94:13:mdio_cfg_type	0	static
+drivers/net/bcmbca/phy/mdio_drv_impl5.c:25:12:mdio_probe	32	static
+drivers/net/bcmbca/phy/mdio_drv_impl5.c:106:9:mdio_read_c22_register	16	static
+drivers/net/bcmbca/phy/mdio_drv_impl5.c:119:9:mdio_write_c22_register	16	static
+drivers/net/bcmbca/phy/mdio_drv_impl5.c:132:9:mdio_read_c45_register	16	static
+drivers/net/bcmbca/phy/mdio_drv_impl5.c:145:9:mdio_write_c45_register	16	static

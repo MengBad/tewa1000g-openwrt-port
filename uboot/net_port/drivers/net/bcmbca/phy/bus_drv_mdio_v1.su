@@ -1,0 +1,8 @@
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:33:12:bus_mdio_v1_int_c45_write	0	static
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:63:12:bus_mdio_v1_ext_c45_write	0	static
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:28:12:bus_mdio_v1_int_c45_read	0	static
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:58:12:bus_mdio_v1_ext_c45_read	0	static
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:23:12:bus_mdio_v1_int_c22_write	0	static
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:53:12:bus_mdio_v1_ext_c22_write	0	static
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:18:12:bus_mdio_v1_int_c22_read	0	static
+drivers/net/bcmbca/phy/bus_drv_mdio_v1.c:48:12:bus_mdio_v1_ext_c22_read	0	static

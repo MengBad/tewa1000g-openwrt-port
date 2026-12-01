@@ -1,0 +1,3 @@
+drivers/net/bcmbca/xrdp/bcmbca_xrdp_api.c:376:5:bcmbca_xrdp_init	32	static
+drivers/net/bcmbca/xrdp/bcmbca_xrdp_api.c:406:5:bcmbca_xrdp_send	128	static
+drivers/net/bcmbca/xrdp/bcmbca_xrdp_api.c:417:5:bcmbca_xrdp_recv	96	static

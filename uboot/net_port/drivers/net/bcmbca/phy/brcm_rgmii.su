@@ -1,0 +1,4 @@
+drivers/net/bcmbca/phy/brcm_rgmii.c:288:12:rgmii_probe	64	static
+drivers/net/bcmbca/phy/brcm_rgmii.c:72:13:bcm_misc_hw_xmii_pads_init	80	static
+drivers/net/bcmbca/phy/brcm_rgmii.c:139:5:rgmii_attach	32	static
+drivers/net/bcmbca/phy/brcm_rgmii.c:256:5:rgmii_ib_status_override	0	static
