@@ -1,0 +1,39 @@
+           CPU0       CPU1       
+  1:          0          0       GIC  29 Edge      arch_timer
+  2:      47264      50609       GIC  30 Edge      arch_timer
+  5:          0          0       GIC  61 Level     brcm_5
+  6:          0       1690       GIC  64 Level     serial
+  9:      16807          0       GIC  92 Level     bcm963xx-pcie, wl0
+ 10:      12814          0       GIC  93 Level     bcm963xx-pcie, wl1
+ 12:          0          0       GIC  43 Level     brcm_12
+ 13:          0          0       GIC  44 Level     brcm_13
+ 14:          0          0       GIC  45 Level     brcm_14
+ 15:        492          0       GIC  46 Level     brcm_15
+ 17:          0          0       GIC 214 Level     brcm_17
+ 19:          0          0       GIC 216 Level     brcm_19
+ 25:          0          0       GIC 116 Level     i2s_dma
+ 28:          0          0       GIC 137 Level     brcm_28
+ 29:          0          0       GIC 138 Level     brcm_29
+ 30:          0          0       GIC 139 Level     brcm_30
+ 34:        390          0       GIC 163 Level     brcm_34
+ 35:         37          0       GIC 164 Level     brcm_35
+ 36:          0          0       GIC 165 Level     brcm_36
+ 37:          0          0       GIC 166 Level     brcm_37
+ 38:        988          0       GIC 167 Level     brcm_38
+ 39:         26          0       GIC 168 Level     brcm_39
+ 41:          0          0       GIC 170 Level     brcm_41
+ 42:          0          0       GIC 171 Level     brcm_42
+ 47:          0          0       GIC 176 Level     brcm_47
+ 48:          0          0       GIC 177 Level     brcm_48
+ 49:          0       1122       GIC 178 Level     brcm_49
+ 64:          2          0       GIC 153 Level     xhci-hcd:usb1
+ 65:          1          0       GIC 156 Level     ohci_hcd:usb4
+ 66:          0          0       GIC 157 Level     ehci_hcd:usb3
+ 67:          1          0       GIC 154 Level     ohci_hcd:usb6
+ 68:          0          0       GIC 155 Level     ehci_hcd:usb5
+IPI0:      8264      20598       Rescheduling interrupts
+IPI1:        57        163       Function call interrupts
+IPI2:         0          0       CPU stop interrupts
+IPI3:         0          0       Timer broadcast interrupts
+IPI4:         0          0       IRQ work interrupts
+Err:          0

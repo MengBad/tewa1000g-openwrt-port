@@ -1,0 +1,46 @@
+--- Namespaces ---
+Namespaces: enabled
+Utsname namespace: enabled
+Ipc namespace: enabled
+Pid namespace: enabled
+User namespace: enabled
+Network namespace: enabled
+Multiple /dev/pts instances: enabled
+
+--- Control groups ---
+/bin/lxc-checkconfig: line 91: head: not found
+Cgroup: enabled
+Cgroup namespace: required
+Cgroup device: enabled
+Cgroup sched: enabled
+Cgroup cpu account: enabled
+Cgroup memory controller: enabled
+Cgroup cpuset: enabled
+
+--- Misc ---
+Veth pair device: enabled
+Macvlan: enabled
+Vlan: enabled
+Bridges: enabled
+Advanced netfilter: enabled
+CONFIG_NF_NAT_IPV4: enabled
+CONFIG_NF_NAT_IPV6: enabled
+CONFIG_IP_NF_TARGET_MASQUERADE: enabled
+CONFIG_IP6_NF_TARGET_MASQUERADE: missing
+CONFIG_NETFILTER_XT_TARGET_CHECKSUM: missing
+FUSE (for use with lxcfs): enabled
+
+--- Checkpoint/Restore ---
+checkpoint restore: missing
+CONFIG_FHANDLE: missing
+CONFIG_EVENTFD: enabled
+CONFIG_EPOLL: enabled
+CONFIG_UNIX_DIAG: missing
+CONFIG_INET_DIAG: missing
+CONFIG_PACKET_DIAG: missing
+CONFIG_NETLINK_DIAG: missing
+File capabilities: enabled
+
+Note : Before booting a new kernel, you can check its configuration
+usage : CONFIG=/path/to/config /bin/lxc-checkconfig
+

@@ -1,0 +1,25 @@
+00000000-0d7fffff : System RAM
+  00080000-006fb693 : Kernel code
+  00732000-008adfff : Kernel data
+10000000-1fffffff : System RAM
+8000c300-8000c3ff : ehci-platform.0
+  8000c300-8000c3ff : ehci-platform.0
+8000c400-8000c4ff : ohci-platform.0
+  8000c400-8000c4ff : ohci-platform.0
+8000c500-8000c5ff : ehci-platform.1
+  8000c500-8000c5ff : ehci-platform.1
+8000c600-8000c6ff : ohci-platform.1
+  8000c600-8000c6ff : ohci-platform.1
+8000d000-8000dfff : xhci-hcd.0
+  8000d000-8000dfff : xhci-hcd.0
+80040000-8004ffff : bcm963xx-pcie.0
+80050000-8005ffff : bcm963xx-pcie.1
+90000000-9fffffff : <BAD>
+  90000000-900fffff : PCI Bus 0000:01
+    90000000-90007fff : 0000:01:00.0
+a0000000-afffffff : <BAD>
+  a0000000-a00fffff : PCI Bus 0001:01
+    a0000000-a0007fff : 0001:01:00.0
+ff801800-ff801dff : nand
+ff802000-ff80200f : nand-int-base
+ff802100-ff80215f : /ubus@ff800000/i2c@ff802100

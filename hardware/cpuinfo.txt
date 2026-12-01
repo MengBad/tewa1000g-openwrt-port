@@ -1,0 +1,22 @@
+system type	: TY968560D9CT
+processor	: 0
+cpu model	: ARM
+BogoMIPS	: 100.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32
+CPU implementer	: 0x42
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0x100
+CPU revision	: 0
+
+system type	: TY968560D9CT
+processor	: 1
+cpu model	: ARM
+BogoMIPS	: 100.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32
+CPU implementer	: 0x42
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0x100
+CPU revision	: 0
+
