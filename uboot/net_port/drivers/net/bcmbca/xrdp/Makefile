@@ -12,6 +12,13 @@ obj-y += \
 	access_logging.o \
 	data_path_$(CHIP_ID).o
 
+# PMC/BPCM read-only inspection plus the gated Runner recovery gate.
+# Both are inert by default: the probe only reads, the recovery refuses
+# until a complete microcode set exists.
+obj-y += \
+	pmc_probe.o \
+	bcmbca_xrdp_rnr_recover.o
+
 ifdef CONFIG_BCMBCA_XRDP_PON
 KBUILD_CPPFLAGS += -DXRDP_SBPM -DGEN45
 obj-y += rdp_drv_sbpm.o
