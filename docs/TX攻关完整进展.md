@@ -435,3 +435,43 @@ U-Boot 网络的实际价值有限（CFE 自带可用 TFTP）。
 **建议以当前成果推进 OpenWrt 主线**：
 CFE TFTP 加载 → 写 mtd0/mtd1 → 启动 OpenWrt 内核，
 这才是「换掉光猫」目标的直接路径。U-Boot NIC 可作为后续课题。
+
+---
+
+# 第七轮：CFE pmc_init 逆向进展
+
+## BPCM/PMC 寄存器机制（从本地 pmc6856/ 源码完整提取）
+
+```
+PCMBUS_PHYS_BASE = 0x83058600
+Procmon.pmb      @ +0x20100
+PmbBus.keyhole   @ +0x0110
+keyhole: control/wr_data/mutex/rd_data (各 4 字节)
+
+keyhole.control = START(31) | BUS(20) | W/R(24) | (dev + reg)
+```
+
+`xrdp_pmb[]` 表（pmc_addr.h:163）:
+```
+xrdp     PMB_ADDR_XRDP(10|1<<12=0x100A) reset=0xfffffff8
+xrdp_rc0 PMB_ADDR_XRDP_RC0(0x100B)     reset=0xffffffff
+xrdp_rc1 0x100C ... xrdp_rc7 0x1012     reset=0xffffffff
+```
+
+`BPCM_ZONE.control` @ PMB reg index 32（zone 起始）。
+`ARM_CONTROL_REG` @ BPCM 普通 reg index 12，含 `start(31)/sw_done(30)/hw_done(29)`。
+
+## pmc_init CFE 代码逆向状态
+
+- CFE 代码未压缩，在 mtd0 `0xe1000-0xf4000`（aarch64 指令）
+- `pmc_init` 符号 @ mtd0 `0x0f37be`（字符串），运行时符号表 @ `0x130570`
+- 已确认 `0xe1000` 是有效的 aarch64 代码，但字符串引用用 adrp+add
+  未能直接匹配（代码区与文件偏移的映射未解出）
+- 符号表格式复杂（记录含 type/size/addr/nameoff），待进一步解析
+
+## 关键结论
+
+PMC 寄存器机制**已完整掌握**（PMB keyhole + xrdp_pmb 表 + BPCM zone 偏移）。
+`pmc.c` 探测代码已编译（c8abfa62），实测因 CFE loadb -21 未完成。
+下一步只需可靠加载该镜像到 U-Boot，即可读出 6 个 RC 电源域的实际状态，
+验证 "PowerOnDevice XRDP_RC0..RC5" 是否就是写 zone control = 0xffffffff。
