@@ -117,3 +117,66 @@ B 方案理论可行，但**不是简单替换 rootfs**：
 ### 建议
 先用选项 C（完整 LXC 启动）验证 OpenWrt 用户态完整性，
 再决定是否投入 B 方案的镜像构造工作。
+
+---
+
+## 七、CFE 镜像格式逆向（突破性进展）
+
+### mtd4/mtd5 (image/image_update) 结构
+
+CFE 引导镜像 = **UBI 容器**，卷布局：
+```
+vol 1,2 : UBI layout (PEB0, PEB1)
+vol 10  : 数据卷，PEB4 起 12 个 PEB
+```
+
+vol10 内的文件容器（Broadcom 定制格式，PEB4 起始）：
+```
+PEB4: 96856.dtb (设备树)
+      - header: size 0xb73, 文件类型 0x12
+      - 内含: Broadcom-v8A, cpus/cortex-a53, memory, reserved-memory,
+              nand-bcm63xx, brcm96xxx-wdt, chosen(pcie_bus_safe)
+PEB5+: aarch64 代码 (cferam.000 内容, kernel/loader)
+```
+
+卷表（block1, PEB1+2048）实测：
+```
+"committed"       - UBI 卷表标记
+"cferam.000"      - kernel + ramdisk 卷
+"squash"          - squashfs rootfs 卷
+```
+
+CFE 加载日志印证：
+```
+ubi_find_file: got 96856.dtb size 2905
+```
+
+### UBI 头格式（Broadcom 定制）
+
+```
+EC header  (PEB+0):    "UBI#" (0x55424923 BE), version=1, ec, crc
+VID header (PEB+2048): "UBI!" (0x55424921 BE), version=1,
+                       vol_id(+8 BE), lnum(+12 BE), ...
+```
+
+### 关键结论
+
+**CFE 能识别 UBI 并按文件名加载文件**（ubi_find_file）。
+所以理论上的 B 方案：
+1. 保留 96856.dtb + cferam.000 (kernel)
+2. 用 OpenWrt squashfs 替换 squash 卷
+3. 重建 UBI 写入 mtd1/mtd5
+4. CFE 切 image=1
+
+### 未完成的构造步骤
+
+- 提取原厂 squash 卷的完整内容和边界
+- 用 mksquashfs 构造 OpenWrt squashfs
+- 重建 Broadcom UBI 容器（需 ubinize 或自定义工具）
+- 内存测试 (loadb + go) 后再写 flash
+
+### 数据文件
+
+- `mtd4_2m.bin` : mtd4 前 2MB dump
+- `mtd4_blk1.bin` : 卷表区
+- `mtd4_head.bin` : 头部
