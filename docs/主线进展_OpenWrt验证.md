@@ -77,3 +77,43 @@ ubi3 (mtd8, 11MB):  frwk2 → /opt/upt/framework (squashfs ro)
 
 - `openwrt/openwrt-18.06.9-armvirt-64-default-rootfs.tar.gz` (本机)
 - 设备上: `/var/owrt.tgz`, `/var/lxc-test/rootfs/`
+
+---
+
+## 六、B 方案（写 A/B 分区）实测进展
+
+### 已完成
+1. ✅ OpenWrt rootfs 兼容性验证通过（LXC）
+2. ✅ root 权限 + mtd 设备可写 + FTP 绝对路径写入
+3. ✅ 完整 UBI 布局解析
+4. ✅ rootfs 已传设备 /var
+
+### 卡点：CFE 引导镜像格式
+
+```
+mtd4 (image) 和 mtd5 (image_update) 是 CFE 实际引导的镜像分区
+mtd4/mtd0 头部都是 UBI# magic（Broadcom 定制 UBI）
+```
+
+要从 Linux 内读 mtd4 失败（dd 返回空）——可能 mtd4 有读保护。
+
+### 前置条件（需先解决）
+1. 搞清楚 CFE 加载 mtd4 时的镜像结构：kernel 在哪个偏移、rootfs UBI 怎么组织
+2. 构造 CFE 可识别的镜像（kernel + OpenWrt squashfs/UBIFS）
+3. 用 CFE loadb + go 零风险内存测试
+4. 成功后写 mtd1/mtd5，CFE 切 Boot image
+
+### 风险
+- 写错 mtd1/mtd5 会导致无法启动
+- 必须先用 `go` 内存测试
+- 原厂 mtd0/mtd4 备份完好（383MB），可恢复
+
+### 关键结论
+B 方案理论可行，但**不是简单替换 rootfs**：
+- 原厂是 kernel(在 mtd4 image) + squashfs(只读) + UBI(数据)
+- OpenWrt rootfs 需要能作为 CFE 引导的根文件系统
+- 需要构造完整的 CFE 镜像，不是只换 rootfs
+
+### 建议
+先用选项 C（完整 LXC 启动）验证 OpenWrt 用户态完整性，
+再决定是否投入 B 方案的镜像构造工作。
