@@ -27,11 +27,24 @@
 #include <common.h>
 #include <asm/io.h>
 #include <linux/delay.h>
+#include <linux/errno.h>
 
 #include "bcmbca_xrdp_pmc_api.h"
 
-#define PCMBUS_PHYS_BASE	0x83058600UL
-#define PMB_BASE		(PCMBUS_PHYS_BASE + 0x20100UL)
+/*
+ * 6856_map_part.h:
+ *   PMC_PHYS_BASE       0xffb00000
+ *   PROC_MON_PHYS_BASE  0xffb20000   (PROC_MON_SIZE 0x1000)
+ *   PMB_OFFSET          0x0100
+ *   PMB_BASE = PROC_MON_PHYS_BASE + PMB_OFFSET = 0xffb20100
+ *
+ * 0x83058600 is PCMBUS_PHYS_BASE (the PCM audio bus), NOT the PMC.
+ * Procmon.pmb in pmc.h is only a layout description; its physical base is
+ * PROC_MON_PHYS_BASE, so the keyhole lives at 0xffb20110.
+ */
+#define PROC_MON_PHYS_BASE	0xffb20000UL
+#define PMB_OFFSET		0x0100UL
+#define PMB_BASE		(PROC_MON_PHYS_BASE + PMB_OFFSET)
 #define PMB_CONFIG		(PMB_BASE + 0x0000UL)
 #define PMB_KEYHOLE(r)		(PMB_BASE + 0x0110UL + ((r) * 0x10UL))
 #define PMB_KEYHOLE_CTRL	(PMB_BASE + 0x0110UL)
