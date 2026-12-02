@@ -1,0 +1,79 @@
+# OpenWrt 原生方案主线进展（2026-12-02）
+
+## 一、决定性验证：兼容性 ✅
+
+**OpenWrt 18.06.9 armvirt/64 rootfs 能在原厂 4.1.51 内核上运行。**
+
+验证方法：
+```
+FTP 上传 openwrt-18.06.9-armvirt-64-default-rootfs.tar.gz (2,065,234B) → /var/owrt.tgz
+tar xzf → /var/lxc-test/rootfs/
+lxc-execute -n owrt-test -- /bin/busybox echo LXC_OPENWRT_WORKS
+→ LXC_OPENWRT_WORKS
+lxc-execute -n owrt-test2 -- /bin/sh -c "uname -a"
+→ Linux 127.0.0.1 4.1.51 ... aarch64
+```
+
+rootfs 内容验证：
+- `/etc/banner`: OpenWrt 18.06.9, r8077-7cbbab7246 ✅
+- `/etc/os-release`: ID=openwrt, VERSION=18.06.9 ✅
+- `/bin/busybox`, `/sbin/init` 存在 ✅
+
+**结论**：原生 OpenWrt 方案可行，无需换内核（原厂 4.1.51 直接跑 OpenWrt 用户态）。
+
+## 二、设备访问能力（已验证）
+
+| 能力 | 状态 | 方法 |
+|---|---|---|
+| root shell | ✅ | telnet root/admin + `;`（虽然报语法错但 UID 变 0） |
+| telnet 用户 | root（UID 0 after `;`） | Web 8080 telandftpcfg.cmd 配置 |
+| FTP 上传任意路径 | ✅ | `STOR /var/filename`（支持绝对路径） |
+| FTP 读取 | 仅 /mnt | `cwd /mnt; RETR filename`（需先 cp 到 /mnt） |
+| mtd 设备 | ✅ 可读写 | `/dev/mtd1`, `/dev/mtdblock1` root:root 600 |
+| dd | ✅ | busybox dd 可用 |
+| 内存 | 456MB (275MB free) | /var 是 224MB tmpfs |
+| LXC | ✅ 完整工具集 | /bin/lxc-* + /sbin/init.lxc |
+
+## 三、存储架构（关键澄清）
+
+**不是纯 UBI rootfs，是 squashfs + UBI 混合：**
+
+```
+/dev/root  = squashfs (ro)  ← 内核外挂的只读根
+ubi0 (mtd10, 59MB):
+  - rootfs_ubifs (54MB, dynamic)   ← 实际文件系统
+  - METADATA (124KB)
+  - METADATACOPY (124KB)
+  - filestruct_full.bin (4MB, static)
+ubi1 (mtd9, 100MB): apps → /opt/upt/apps
+ubi2 (mtd7, 11MB):  frwk1
+ubi3 (mtd8, 11MB):  frwk2 → /opt/upt/framework (squashfs ro)
+```
+
+**CFE 启动镜像 mtd4/mtd0 头部都是 UBI# magic** —— 说明 CFE 加载的是 UBI 格式的镜像，不是老式 bcm963xx_fs_kernel 裸格式。
+
+## 四、下一步选项
+
+### 选项 A：LXC 长期运行（最快，已验证可行）
+- 在设备 /var 跑 OpenWrt LXC 容器
+- 用 lxc-execute 已验证
+- 需解决 init.lxc 动态库依赖
+- 优点：零风险，不动 flash
+- 缺点：非原生启动
+
+### 选项 B：构造 UBI 镜像写 A/B 分区
+- 用 ubinize 构造含 OpenWrt rootfs 的 UBI 镜像
+- 写入 mtd1 (rootfs_update)
+- CFE 切 Boot image=1
+- 失败切回 0
+- 需解决：CFE 能否直接引导 UBI rootfs
+
+### 选项 C：先解决 init.lxc 依赖，完整 LXC 启动
+- 复制原厂 /lib 的 .so 到 OpenWrt rootfs
+- lxc-start 完整启动 OpenWrt init
+- 这是选项 A 的完善版
+
+## 五、关键文件
+
+- `openwrt/openwrt-18.06.9-armvirt-64-default-rootfs.tar.gz` (本机)
+- 设备上: `/var/owrt.tgz`, `/var/lxc-test/rootfs/`
