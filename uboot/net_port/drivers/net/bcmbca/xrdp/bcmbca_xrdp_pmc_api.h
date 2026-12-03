@@ -83,4 +83,14 @@ int bcmbca_pmc_read_zone(u32 dev, u32 zone, u32 *out);
 int bcmbca_xrdp_tx_raw(const void *data, u32 length, u16 bn0, u16 bn1,
 		       u8 bns_num, u32 tx_port);
 
+/*
+ * Decode the TX descriptor and BB destination the way the hardware sees them
+ * (Runner SRAM is big-endian).  Any pointer may be NULL.
+ */
+void bcmbca_xrdp_tx_dump(u32 *pkt_len, u32 *last, u32 *bn_num, u32 *bn0,
+			 u32 *bn1, u32 *bb_dest, u32 *wakeup, u8 *egress);
+
+/* Big-endian dump of the TX ring table words. */
+void bcmbca_xrdp_tx_dump_words(u32 *out, int words);
+
 #endif /* __BCMBCA_XRDP_PMC_API_H__ */
