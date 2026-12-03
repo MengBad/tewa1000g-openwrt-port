@@ -758,3 +758,78 @@ CFE rodata 在 0x6ad000-0x6adfff 区:
 tftp/ub-cfe2.bin  md5=f6d6a251a2692317ba4570c205f9f491
 ```
 含 cfefind（CFE 独有字符串 + literal pool 搜索）。
+
+---
+
+## 十九、离线深度分析：编码错误修正 + 正确反汇编（2026-12-03）
+
+### 19.1 关键修正：之前的 swap 公式是错的
+
+用户指出要重新核对编码。用 objdump 权威验证：
+
+```
+RAW 文件 0x2000 字节: 03 d5 1f 20
+objdump 读 RAW       = 0x201fd503 (undefined)  <- 错
+objdump 读半字内交换 = 0x1f2003d5 (fnmadd)    <- 错
+正确: nop = 0xd503201f, LE 字节 = 1f 20 03 d5
+文件字节 03 d5 | 1f 20 -> 需要换成 1f 20 | 03 d5
+```
+
+**正确解码 = 两个 16 位半字交换位置: `out = b2,b3,b0,b1`**（不是半字内字节交换 b1,b0,b3,b2）。
+
+之前 `vmwork/tx_dis.py` 用的 `w=(b1<<24)|(b0<<16)|(b3<<8)|b2` **是错的**，
+这就是所有交叉引用 0 命中的真正根因！
+
+### 19.2 分段确认
+
+```
+cferam_vol10.bin 4.3MB:
+  0x0000-0x5dfff : .text 代码段, swap32(半字换位)解码
+  0x5de00-末尾    : .rodata/数据, 直接字节 (字符串 direct 可读)
+```
+
+用正确 swap32 解码代码段生成 `cfe_full_fixed.bin`（rodata 保持原样，字符串仍在 0x5de86）。
+
+### 19.3 正确反汇编成功
+
+传到 VM110 用 `aarch64-linux-gnu-objdump -D -b binary -m aarch64` 反汇编，
+**得到 104 万行合法 AArch64 反汇编**（`cfe.dis`）。
+
+验证：
+- 大量合法 adrp/add/ldr/str 指令
+- 找到 `0x82c00000/0x82c40000/0x82c80000/0x82cc0000` 地址表 @ `0x8d094` 等
+- 找到 RNR 相关立即数
+
+### 19.4 但字符串交叉引用仍 0 命中
+
+```
+grep "adrp.*0x5d000" cfe.dis  -> 0
+grep "add.*#0xe86"            -> 0
+```
+
+原因：CFE 代码是**位置无关 + 运行时重定位**，objdump 静态反汇编的 adrp 目标
+基于文件偏移 0 起始，而实际字符串地址带运行时基址（可能是 0xffb... 或 0x800...）。
+
+adrp 显示的目标页是 `0x408000`/`0x140c000`/`0x209f4000` 等——
+这些是"文件偏移 0 基准"下的目标，说明 CFE 链接基址不是 0。
+
+### 19.5 新的可用线索
+
+`cfe.dis` 是正确的反汇编，100 万行。里面：
+- `0x8d000` 起是 access_log 的寄存器地址范围表（0x82a80000-0x83500000）
+- 找到 `0x82c00000` 等 RNR 基址常量
+- 有完整的 bl/adrp/ldr 调用关系
+
+**下一步若继续**：可以在 cfe.dis 里搜 `net_stats` / `cpu_tx_ring_init` 的调用链，
+或搜 `0x82d99004`(SBPM) / `0x82c40780` 相关代码，配合 RNR 基址表定位 TX 函数。
+
+### 19.6 环境状态
+
+- PVE `10.0.0.99` 正常，VM110 running
+- `vmwork/xref.py`, `vmwork/extract_ubi.py`, `vmwork/find_refs.py` 等分析脚本
+- `cfe_full_fixed.bin` (正确解码) 和 `cfe.dis` (104万行反汇编) 在 Windows/PVE
+
+### 19.7 关键结论
+
+这轮终于拿到**正确的反汇编**——之前所有静态分析的 0 命中都是因为 swap 公式错。
+现在有了可靠基础，若要继续定位 TX 函数，应该在 cfe.dis 里系统搜索。
