@@ -76,4 +76,11 @@ int bcmbca_pmc_read_reg(u32 dev, u32 offset, u32 *out);
 /* Convenience wrapper: read zone N control. */
 int bcmbca_pmc_read_zone(u32 dev, u32 zone, u32 *out);
 
+/*
+ * Build a CPU-TX descriptor for SBPM buffer numbers and hand it to the BBH.
+ * Uses the GEN45 layout that BCM6856 is built with.
+ */
+int bcmbca_xrdp_tx_raw(const void *data, u32 length, u16 bn0, u16 bn1,
+		       u8 bns_num, u32 tx_port);
+
 #endif /* __BCMBCA_XRDP_PMC_API_H__ */
