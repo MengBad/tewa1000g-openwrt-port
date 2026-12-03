@@ -247,6 +247,32 @@ static int do_txsend2(struct cmd_tbl *cmdtp, int flag, int argc,
 	       be32_to_cpu(readl((void *)(d + 8))),
 	       be32_to_cpu(readl((void *)(d + 12))));
 
+	/*
+	 * Hand the descriptor over: plain little-endian register write, exactly
+	 * as rnr_regs_cfg_cpu_wakeup_set() does.  Without this the Runner never
+	 * looks at the ring.
+	 */
+	writel(1, (void *)TX_CPU_WAKEUP);
+	printf("txsend2: wakeup <- 1 (read back %08x)\n",
+	       readl((void *)TX_CPU_WAKEUP));
+
+	/* Give the Runner a chance to consume it. */
+	for (i = 0; i < 30; i++) {
+		u32 w1now;
+
+		udelay(1000);
+		w1now = be32_to_cpu(readl((void *)(d + 4)));
+		if (w1now != (((len & 0x3ff) << 22) | (bn & 0x3ffff)))
+			break;
+	}
+
+	printf("txsend2: after %d ms -> d0 = %08x %08x %08x %08x\n",
+	       i,
+	       be32_to_cpu(readl((void *)(d + 0))),
+	       be32_to_cpu(readl((void *)(d + 4))),
+	       be32_to_cpu(readl((void *)(d + 8))),
+	       be32_to_cpu(readl((void *)(d + 12))));
+
 	printf("txsend2: egress ports 0..3 = %u %u %u %u\n",
 	       readb((void *)(TX_EGRESS + 0)), readb((void *)(TX_EGRESS + 1)),
 	       readb((void *)(TX_EGRESS + 2)), readb((void *)(TX_EGRESS + 3)));
