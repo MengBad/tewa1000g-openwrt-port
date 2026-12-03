@@ -693,3 +693,68 @@ cferam 里的 AArch64 指令是 **16 位内部字节交换**存储：
 
 所有已确认事实见 15.5 节。第 4 个 TX 触发要素仍未找到。
 U-Boot TX 已完成"能做的静态与动态实验"，剩下的属于深度逆向工程范畴。
+
+---
+
+## 十八、方案 B（活体 DDR 定位 CFE 代码）结果（2026-12-03）
+
+### 18.1 成功确认 CFE RAM 映像在 DDR
+
+写了 `cfefind` 命令在 DDR 里 memcmp 搜索字符串，确认：
+
+```
+CFE rodata 在 0x6ad000-0x6adfff 区:
+  0x6ad000: "968360BSFF" / "968560XSV21" (板型字符串)
+  0x6ada70: "brcm_cfever"
+  0x6ada80: "Failed to retrieve boot CFE version from dtb!"
+  0x6adab0: "%s: %d.%d.%d-%d.%d"
+```
+
+**证明 CFE RAM 映像确实还驻留在 DDR 低区（0x6ad000）。**
+
+### 18.2 重要陷阱：字符串污染
+
+搜索 "TX packets"/"No active ports"/"Dropped packets" 时，
+命中的是**我们自己 U-Boot 镜像的字符串**（在 0x11a00000 区，U-Boot rodata），
+不是 CFE 的。因为我把这些字符串写进了 cfefind.c 的 needle 表。
+
+**唯一可靠的 CFE 独有字符串是 `brcm_cfever` @ 0x6ada70。**
+
+### 18.3 引用搜索全部失败
+
+对 `brcm_cfever @ 0x6ada70`：
+- ADRP+ADD 引用：0
+- literal pool 64 位指针：0
+
+说明 CFE 代码**既不用 ADRP+ADD 也不用 literal pool 引用 rodata 字符串**。
+可能用 ADR（单条页内），或 CFE 代码区本身是压缩的（0x640000/0x660000 是随机数据，
+疑似压缩区），运行时解压后才可执行。
+
+### 18.4 代码区位置不明
+
+扫描 DDR 低区：
+```
+0x400000-0x630000: 随机数据（疑似压缩的 CFE 代码）
+0x640000: e214ee08 3ef28767 ...（随机）
+0x660000: c463625f f9d0636d ...（随机）
+0x670000+: 字符串 rodata
+```
+
+没有找到明显的 AArch64 代码区（无 nop=0xd503201f 密集区）。
+推测 CFE 代码是压缩存储、运行时解压到某处执行，静态/内存扫描都难以定位。
+
+### 18.5 方案 B 结论
+
+- ✅ CFE RAM 驻留确认（0x6ad000 rodata）
+- ✅ 唯一 CFE 独有字符串定位（brcm_cfever @ 0x6ada70）
+- ❌ 引用它的代码定位失败（ADRP+ADD / literal pool / ADR 都不命中）
+- ❌ CFE 代码区位置不明（疑似压缩）
+
+**动态定位 CFE 发包代码的投入产出比也已很低。**
+
+### 18.6 镜像
+
+```
+tftp/ub-cfe2.bin  md5=f6d6a251a2692317ba4570c205f9f491
+```
+含 cfefind（CFE 独有字符串 + literal pool 搜索）。
