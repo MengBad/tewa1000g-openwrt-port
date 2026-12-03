@@ -898,3 +898,67 @@ CFE 代码:
 - 或 Broadcom 开源 CFE 源码对照
 
 否则需要 JTAG 抓运行时。
+
+---
+
+## 二十一、JTAG 打通！决定性突破（2026-12-03）
+
+### 21.1 硬件
+
+- 6 根 JTAG 线焊好: TCK1/TMS1/TDI1/TDO1/JTAG_TRST_L1/GND
+- ESP32-C3 做 remote_bitbang 探针, GPIO4=TCK/5=TMS/6=TDI/7=TDO/10=TRST
+- 固件: esp32_jtag_idcode (CDCOnBoot=cdc fqbn 关键!)
+- WiFi 不用了, 改 USB 串口 + TCP 桥 (Windows rbb_bridge.py 监听 2222 → COM3)
+- VM110 (10.0.0.110) 装 OpenOCD 0.12, 连 Windows 10.0.0.185:2222
+
+### 21.2 关键坑
+
+1. **CDCOnBoot=cdc** fqbn 参数必须带, 否则 USB CDC 无输出 (之前 JTAG 固件烧了没输出就是这个原因)
+2. **TDO 需要上拉**: 目标 TDO 高阻, 固件里改 INPUT_PULLUP 后 OpenOCD 才扫到
+3. 上拉关 → IR 全 0; 上拉开 → 链扫描成功
+
+### 21.3 决定性结果
+
+```
+OpenOCD scan_chain:
+JTAG tap: bcm6856.cpu tap/device found: 0x004000ad
+  (mfg: 0x056 (Brooktree/ARM), part: 0x0400, ver: 0x0)
+```
+
+**这是 ARM Cortex-A53/A72 的 CoreSight IDCODE (0x004000ad)!**
+说明 BCM6856 的 CPU JTAG 调试口**开放, 未被 OTP 熔断!**
+
+后面的 auto0-auto18 "invalid IDCODE" 是 OpenOCD 自动探测噪声(上拉造成的多余位),
+链上只有 1 个真实 TAP: 0x004000ad。
+
+### 21.4 意义
+
+之前 20 轮静态逆向(UBI提取/编码修正/objdump/交叉引用)都因 CFE PIE+重定位失败。
+现在有了 JTAG, 可以:
+1. halt CPU, dump 当前 PC/寄存器 → 直接知道运行时代码地址
+2. 读写任意内存 → dump CFE 运行时代码(已重定位, 无编码问题)
+3. 设断点, 单步跟踪 TX 路径
+4. 直接读 Runner/DDR 状态
+
+**第 4 个 TX 触发要素可以用 JTAG 动态调试直接定位!**
+
+### 21.5 待办
+
+oocd_halt.cfg 报错: aarch64 target 需要 -dap 参数(不是 -chain-position)。
+BCM6856 双核 A53 的 DAP 拓扑需正确配置:
+- 尝试 target create ... aarch64 -dap 或
+- 用 cortex_a target + dap
+- 或用 OpenOCD 的 bcm6856 现成配置(如果有)
+
+### 21.6 工具链状态
+
+```
+Windows: esp32_jtag_idcode固件, vmwork/rbb_bridge.py (TCP 2222→COM3)
+VM110: OpenOCD 0.12.0, oocd.cfg(扫链成功), oocd_halt.cfg(待修DAP)
+配置: remote_bitbang host 10.0.0.185 port 2222
+```
+
+### 21.7 当前 CPU 状态
+
+设备当前在 U-Boot (刚烧 JTAG 固件时没动设备), CFE 已加载过 ub-enum.bin。
+JTAG 扫链时 CPU 在运行态。
