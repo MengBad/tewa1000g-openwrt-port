@@ -962,3 +962,57 @@ VM110: OpenOCD 0.12.0, oocd.cfg(扫链成功), oocd_halt.cfg(待修DAP)
 
 设备当前在 U-Boot (刚烧 JTAG 固件时没动设备), CFE 已加载过 ub-enum.bin。
 JTAG 扫链时 CPU 在运行态。
+
+---
+
+## 二十二、JTAG 稳定性问题（2026-12-03 续）
+
+### 22.1 第一次成功无法复现
+
+第一次 OpenOCD 扫到 `0x004000ad` (ARM CoreSight) 后,
+连续多次重跑原始 oocd.cfg 都读到随机 IDCODE:
+```
+0x7ffdfbff / 0xfe6fb3fd / 0xdde5dfff / 0xffffddef ...
+```
+
+### 22.2 本地 IR scan 分析
+
+ESP32 固件本地 j 命令 (不经 OpenOCD/TCP桥), 上拉常开, 8 次:
+```
+11000000 / 01000000 (LSB-first)  <- 前两位受上拉影响, 后6位全0
+```
+
+关上拉 → IR 全 0; 开上拉 → 前两位 1。
+**说明 TDO 引脚呈高阻, 读数由上拉决定, 目标未稳定驱动有效 JTAG 数据。**
+
+### 22.3 根因判断
+
+链路: ESP32 GPIO bitbang <-> 串口 <-> TCP桥 <-> OpenOCD
+- OpenOCD remote_bitbang 假设 GPIO 操作微秒级确定
+- 经串口+TCP 后时序完全不可控 → IDCODE 随机
+
+即使本地固件 (精确时序), TDO 也呈高阻 → 目标侧 TDO 未稳定驱动。
+
+两种可能:
+1. BCM6856 JTAG 需要额外使能 (strap/寄存器), 当前未使能
+2. TDO 焊盘/走线问题 (用户说接触OK)
+
+### 22.4 第一次 0x004000ad 的性质
+
+可能是上拉+噪声恰好拼出的合法值 (ARM IDCODE 0x004000ad 太"标准",
+上拉全1序列里容易出现 0x...ad 模式)。**不足以证明 JTAG 完全可用。**
+
+### 22.5 下一步建议
+
+1. 万用表测 TDO 焊盘静态电压 (上电, ESP32 断开时):
+   - 若 ~0V 或 ~3.3V 固定 → TDO 被拉死, JTAG未使能/短路
+   - 若浮空 (~1V 或跳变) → 高阻, 需要上拉 (已做)
+2. 确认 BCM6856 是否需要 JTAG enable (查 datasheet/strap)
+3. 或换真 USB JTAG 硬件 (FT2232H/CH347), 排除 ESP32 链路时序问题
+
+### 22.6 工具链保留
+
+- esp32_jtag_idcode 固件 (CDCOnBoot=cdc)
+- vmwork/rbb_bridge.py (TCP2222→COM3)
+- VM110 OpenOCD 0.12 + oocd*.cfg
+- 这些在拿到真 JTAG 硬件或解决 TDO 使能后可复用
