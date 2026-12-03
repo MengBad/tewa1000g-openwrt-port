@@ -215,7 +215,7 @@ static int do_txsend4(struct cmd_tbl *cmdtp, int flag, int argc,
 static int do_txbdt(struct cmd_tbl *cmdtp, int flag, int argc,
 		    char *const argv[])
 {
-	u32 base = 0x82c40800;
+	uintptr_t base = 0x82c40800UL;
 	u32 words = 64;
 	u32 i;
 
@@ -224,13 +224,13 @@ static int do_txbdt(struct cmd_tbl *cmdtp, int flag, int argc,
 	if (argc >= 3)
 		words = simple_strtoul(argv[2], NULL, 16);
 
-	printf("txbdt: dump %08x..%08x (BE view)\n",
-	       base, base + words * 4);
+	printf("txbdt: dump %08lx..%08lx (BE view)\n",
+	       (unsigned long)base, (unsigned long)(base + words * 4));
 	for (i = 0; i < words; i++) {
 		u32 v = __builtin_bswap32(readl((void *)(base + i * 4)));
 
 		if (i % 6 == 0)
-			printf("  %08x:", base + i * 4);
+			printf("  %08lx:", (unsigned long)(base + i * 4));
 		printf(" %08x", v);
 		if (i % 6 == 5)
 			printf("\n");
