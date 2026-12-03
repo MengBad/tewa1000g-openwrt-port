@@ -1375,3 +1375,75 @@ set_dump             Dump all received packets
 phy / sm             读写内存或寄存器
 db/dh/dw/ddw         dump bytes/half/word/dword
 ```
+
+---
+
+## 二十九、CFE sar/vrpd 命令破解 Feed Ring（2026-12-03 重大进展）
+
+### 29.1 sar 命令输出（关键）
+
+```
+CFE> sar
+CPU RX Ring Queue = 0:
+  Number of entries = 1024, Size = 16 bytes
+  Ring Base = 0x000000200127e4c0
+  Ring Write index = 404 -> 456 (两次运行间增长)
+  Ring Read  index = 404 -> 456
+  Currently Queued = 0          <- RX 正常工作
+
+CPU Feed Ring Queue = 16:
+  Number of entries = 512, Size = 8 bytes
+  Ring Base = 0x0000002001175b80
+  Ring Write index = 403 -> 455
+  Ring Read  index = 404 -> 456
+  Currently Queued = 511        <- 恒为511, 从不消费!
+Feed Ring allocation failures: 0
+```
+
+### 29.2 Feed Ring 结构（dw 实测）
+
+每项 **8 字节 = {buffer物理地址, flags}**:
+
+```
+01175b80: c06b1701 00010000   <- 项0  buf=0x01176bc0 flags=0x00010000
+01175b88: 00741701 00010000   <- 项1  buf=0x01177400
+01175b90: 407c1701 00010000   <- 项2  buf=0x01177c40
+```
+
+- **buffer 步长 0x840 = 2112 字节**（2048 数据 + 64 头）
+- **flags 全部 = 0x00010000**（512 项都一样，包括从未用的项）
+
+### 29.3 核心结论
+
+**Feed Ring（CPU→Runner 的 TX 提交队列）处于死锁/未消费状态:**
+- 512 项环, Queued 恒为 511（几乎全满）
+- Read index 永远落后 Write 1 位，Runner 不推进
+- flags=0x00010000 是初始化默认值, 不是真实包描述符
+
+而 **RX Ring 工作正常**（Queued=0, 索引随流量推进）。
+
+### 29.4 这解释了 TX 不通的根本原因
+
+之前所有实验（写描述符/handshake/唤醒）都无效，因为:
+- 真正被 Runner 消费的是 **Feed Ring (0x01175b80)**, 不是 0x82c40780
+- Feed Ring 已满 511/512, Runner 完全不取
+- 我们写的 0x82c40780 是另一套（CFE CPU-TX ring）
+
+### 29.5 待验证
+
+1. Feed Ring 的 flags 正确格式（0x100 | len<<16 ?）
+2. Runner 为何不消费（端口未激活? Runner 线程停? 信用/credit 为0?）
+3. 能否手动构造一个 Feed Ring 项让 Runner 消费
+
+### 29.6 CFE 可用命令清单（重要工具）
+
+```
+otpcfg get mode      SoC 安全模式 -> unsecure
+sar                  Runner/CPU ring 状态 (已用, 极有价值)
+vrpd <ring> <pd>     查看 ring 描述符 (仅 ring 0)
+net_stats            UNIMAC 端口统计
+set_dump             抓收到的包
+phy / sm             读写内存或寄存器
+db/dh/dw/ddw         dump
+swrr/swrw/swrd       SWREG 读/写
+```
