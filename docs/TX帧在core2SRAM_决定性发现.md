@@ -279,3 +279,119 @@ c4 a1 51 0f 16 d2 | c0 a8 01 01                          <- ARP Reply (42B)
 0x82c40000 + 0x780 ~          描述符环 0x82c40780
 ```
 两者在同一 4KB 页内，`0x780` 之后可能是 buffer 描述符表。
+
+---
+
+## 十一、手工重放实验：未能发出（2026-12-03 收尾）
+
+### 11.1 实验步骤
+
+在 U-Boot 下用 `mw.l` 手工照抄 CFE 的一切：
+
+```
+1. 60 字节 gratuitous ARP 写入 0x82c40000（md.b 验证字节完全正确）
+   ff ff ff ff ff ff c4 a1 51 0f 16 d2 08 06 00 01
+   08 00 06 04 00 02 c4 a1 51 0f 16 d2 c0 a8 01 01
+   ...
+2. 描述符 d0 写入 0x82c40780:
+   +0  = 0x00000000
+   +4  = 0x3c008041     len=60(0x3c) << 22 | 0x8041
+   +8  = 0x00100014
+   +12 = 0x00000020
+3. 翻转 handshake 0x82c00800: 0x01000010 <-> 0x01000030, 共 8 次
+4. 也试了 wakeup 0x82d00004 = 1
+```
+
+### 11.2 结果：PC 端零响应
+
+```
+# 清 ARP 缓存后
+arp -a 192.168.1.1  ->  未找到 ARP 项
+# 发帧后等 3 秒
+arp -a 192.168.1.1  ->  未找到 ARP 项   ← 没收到 gratuitous ARP
+```
+
+raw socket 抓 IP 层 25 秒，0 个包。
+
+**手工重放失败。**
+
+### 11.3 说明什么
+
+`0x82c40780` 描述符 + `0x82c00800` 翻转 **不足以触发发送**。
+
+CFE 发包时这三处（帧 / 描述符 / handshake）都会变化，但**变化是结果，不是原因**。
+真正触发发送的机制在别处。
+
+### 11.4 对比：CFE 自己发包是成功的
+
+```
+清 ARP 缓存 -> ping 192.168.1.1 -> 立刻重新学到 c4-a1-51-0f-16-d2
+```
+
+CFE 的 ARP 应答正常，`net_stats` 显示 TX=1904 包。
+
+## 十二、剩余的不确定性
+
+### 12.1 可能的真实触发点
+
+1. **UNIMAC 的 TX 使能/启动寄存器**
+   - `net_stats` 的 TX/RX 计数来自 UNIMAC
+   - UNIMAC 在 `0x82d94000` 区（BBH_RX）或独立的 UNIMAC 块
+   - 之前 dump 的 BBH_RX0-5 结构一致但没找到计数器
+
+2. **描述符环有 producer index 寄存器**
+   - 不是 `0x82c00800`（那只是状态镜像）
+   - 可能在 `0x82c40000` 区内部偏移
+
+3. **CFE 走的是完全不同的 API 路径**
+   - 比如直接操作 UNIMAC 的 DMA 而不经过 Runner
+   - `0x82c40000` 只是临时缓冲区
+
+### 12.2 环境阻塞
+
+PVE（`10.0.0.99`）当前不可达（只有 `10.0.0.1`、`10.0.0.150` 在线），
+无法在 VM110 上编译新镜像（`txsend4` / `txbdt` 已写好但未编译）。
+
+## 十三、今天的完整成果清单
+
+### 已确认的事实
+
+| 项 | 值 | 验证方式 |
+|---|---|---|
+| 帧缓冲区位置 | `0x82c40000` | 发送前后 dump 抓到真实 ARP Reply + TFTP 请求 |
+| 描述符环 | `0x82c40780`，16B/条，**小端** | `md.b` 字节级验证 |
+| 描述符长度字段 | `w1[31:22]` | 42B→`0x2a`，75B→`0x4b` 实测 |
+| descriptor w2 | `0x00100014` | 固定 |
+| descriptor w3 | `0x20` = BB_ID_TX_LAN | 固定 |
+| handshake | `0x82c00800`，`0x01000010`↔`0x01000030` | 每次发送翻转 |
+| wakeup | `0x82d00004`，位图，只有 bit[3:0] | 写 1/2/4/8 读回，其余为 0 |
+| `0x82c00180` | **不是** egress 计数器（CFE 正常发包时也为 0） | 关键假阴性来源已排除 |
+| `0x82c00050`/`0x82c000dc` | 空（rdpa 表，CFE 不用） | |
+| PD FIFO entry 表 | `0x82c0063e`，值 0,8,10,18,20,28 | `data_path_6856.c` 最后 6 条 |
+| CFE TX 统计 | TX=1904 包，dropped=0 | `net_stats` |
+| Runner 状态 | PC_STS 持续变化 | `0x82d0005c` 多次采样 |
+
+### 未解决
+
+- 真正的 TX 触发点（描述符+handshake 不够）
+- PVE 不可达，无法编译新镜像
+
+### 代码产物
+
+```
+uboot/net_port/drivers/net/bcmbca/xrdp/
+  pmc_probe.c            只读 PMC/BPCM 探测 + pwr_up_req 试探
+  bcmbca_xrdp_rnr_recover.c  8 核审计 + 三重门禁
+  bcmbca_xrdp_pmc_api.h
+  xrdp_tx_sbpm.c         GEN45 位域 TX（小端修正后）
+  tx_cmd.c               txinfo/txbb/txsend/txsend2
+  tx_cmd3.c              txdesc/txread/txwake/txenum
+  tx_cmd4.c              txsend4/txbdt（未编译）
+```
+
+### 镜像
+
+```
+tftp/ub-enum.bin  md5=3befdd00b7aeaa2f1a5b3525e6f45dc0  (含 txdesc/txwake/txenum)
+tftp/ub-tx.bin    md5=19ab26ad8190d1b457d6be824a708edb
+```

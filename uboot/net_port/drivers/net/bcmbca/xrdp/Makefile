@@ -21,6 +21,7 @@ obj-y += \
 	pmc_cmd.o \
 	tx_cmd.o \
 	tx_cmd3.o \
+	tx_cmd4.o \
 	xrdp_tx_sbpm.o
 
 ifdef CONFIG_BCMBCA_XRDP_PON
