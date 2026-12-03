@@ -48,4 +48,32 @@ int bcmbca_xrdp_rnr_recovery_precheck(void);
  */
 int bcmbca_xrdp_rnr_recover(void);
 
+/*
+ * Controlled pwr_up_req probe on one domain's zone 0.
+ *
+ * Reads the current zone control, raises only pwr_up_req (plus the DPG/mem
+ * enables if they are somehow clear), leaves blk_reset_assert asserted, and
+ * polls pwr_on_state / pwr_good.  The original value is journalled so
+ * bcmbca_pmc_restore_last() can undo it.
+ *
+ * Returns 0 when the domain reports powered, -EAGAIN when nothing changed,
+ * or a negative errno on transfer failure.
+ */
+int bcmbca_pmc_powerup_probe(u32 dev, int verify_cycles);
+
+/* Same, but release_reset!=0 also clears blk_reset_assert. */
+int bcmbca_pmc_powerup_probe_ex(u32 dev, int verify_cycles, int release_reset);
+
+/* Undo the most recent bcmbca_pmc_powerup_probe(). */
+int bcmbca_pmc_restore_last(void);
+
+/* Enable verbose per-transaction PMB tracing. */
+void bcmbca_pmc_set_trace(int on);
+
+/* Read a BPCM register by absolute offset (0=ID 1=CAPS 4=CONTROL 32+z=zone). */
+int bcmbca_pmc_read_reg(u32 dev, u32 offset, u32 *out);
+
+/* Convenience wrapper: read zone N control. */
+int bcmbca_pmc_read_zone(u32 dev, u32 zone, u32 *out);
+
 #endif /* __BCMBCA_XRDP_PMC_API_H__ */

@@ -17,7 +17,8 @@ obj-y += \
 # until a complete microcode set exists.
 obj-y += \
 	pmc_probe.o \
-	bcmbca_xrdp_rnr_recover.o
+	bcmbca_xrdp_rnr_recover.o \
+	pmc_cmd.o
 
 ifdef CONFIG_BCMBCA_XRDP_PON
 KBUILD_CPPFLAGS += -DXRDP_SBPM -DGEN45

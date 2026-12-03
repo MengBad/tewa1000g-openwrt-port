@@ -46,10 +46,24 @@
 #define PMB_OFFSET		0x0100UL
 #define PMB_BASE		(PROC_MON_PHYS_BASE + PMB_OFFSET)
 #define PMB_CONFIG		(PMB_BASE + 0x0000UL)
-#define PMB_KEYHOLE(r)		(PMB_BASE + 0x0110UL + ((r) * 0x10UL))
-#define PMB_KEYHOLE_CTRL	(PMB_BASE + 0x0110UL)
-#define PMB_KEYHOLE_WR		(PMB_BASE + 0x0114UL)
-#define PMB_KEYHOLE_RD		(PMB_BASE + 0x011cUL)
+
+/*
+ * PmbBus.keyhole[] starts at +0x0110 from the PMB struct base, but PMB_BASE
+ * already includes PMB_OFFSET (0x0100), so the keyhole is only +0x0010 from
+ * here.  Getting this wrong lands on 0xffb20210, an unimplemented address
+ * that reads back 0x02020202 and silently swallows writes.
+ *
+ *   0xffb20100  PmbBus.config
+ *   0xffb20110  keyhole[0].control     <- PMB_BASE + 0x0010
+ *   0xffb20114  keyhole[0].wr_data     <- +0x0014
+ *   0xffb20118  keyhole[0].mutex       <- +0x0018
+ *   0xffb2011c  keyhole[0].rd_data     <- +0x001c
+ */
+#define PMB_KEYHOLE(r)		(PMB_BASE + 0x0010UL + ((r) * 0x10UL))
+#define PMB_KEYHOLE_CTRL	(PMB_BASE + 0x0010UL)
+#define PMB_KEYHOLE_WR		(PMB_BASE + 0x0014UL)
+#define PMB_KEYHOLE_MUTEX	(PMB_BASE + 0x0018UL)
+#define PMB_KEYHOLE_RD		(PMB_BASE + 0x001cUL)
 
 #define PMC_PMBM_START		BIT(31)
 #define PMC_PMBM_TIMEOUT	BIT(30)
@@ -126,6 +140,36 @@ static const struct xrdp_pmb_domain xrdp_domains[] = {
 /* Set once a probe has successfully decoded every XRDP BPCM. */
 static int pmc_domains_verified;
 
+/* Verbose per-transaction tracing, off unless a command enables it. */
+static int pmb_trace;
+
+void bcmbca_pmc_set_trace(int on)
+{
+	pmb_trace = on;
+}
+
+static int pmb_wait_done(u32 *status)
+{
+	int retry;
+
+	/*
+	 * Completion means the bridge cleared START.  BUSY alone is not
+	 * enough: it is not raised until START is sampled, so an early read
+	 * sees BUSY=0 on a request that has not started yet.
+	 */
+	for (retry = 0; retry < 10000; retry++) {
+		*status = readl((void *)PMB_KEYHOLE_CTRL);
+		if (!(*status & PMC_PMBM_START)) {
+			if (*status & (PMC_PMBM_TIMEOUT | PMC_PMBM_SLAVE_ERR))
+				return -EIO;
+			return 0;
+		}
+		udelay(1);
+	}
+
+	return -ETIMEDOUT;
+}
+
 static int pmb_wait_idle(u32 *status)
 {
 	int retry;
@@ -146,7 +190,7 @@ static int pmb_wait_idle(u32 *status)
 /* Mirrors Broadcom read_bpcm_reg_direct_keyhole()/write_bpcm_reg_direct_keyhole(). */
 static int pmb_xfer(u32 dev_addr, u32 word_offset, bool write, u32 *value)
 {
-	u32 cfg, status, num_regs, bus, address;
+	u32 cfg, status, num_regs, bus, address, ctrl, check;
 	int rc;
 
 	if (!value)
@@ -166,16 +210,58 @@ static int pmb_xfer(u32 dev_addr, u32 word_offset, bool write, u32 *value)
 	if (address & ~0xfffffU)
 		return -ERANGE;
 
-	/* Broadcom takes the keyhole mutex; a single U-Boot thread owns it. */
+	/*
+	 * Broadcom takes the keyhole mutex; a single U-Boot thread owns it.
+	 *
+	 * These writes must actually reach the PMB bridge.  On this part a
+	 * plain writel() followed by a load has been observed to read back an
+	 * unrelated value while the U-Boot "mw.l" command on the same address
+	 * works, so do the access through explicit volatile stores with a dsb
+	 * on either side and verify the control register took the value.
+	 */
 	if (write)
 		writel(*value, (void *)PMB_KEYHOLE_WR);
 
-	writel(PMC_PMBM_START | (bus << PMC_PMBM_BUS_SHIFT) |
-	       (write ? PMC_PMBM_WRITE : 0) | address,
-	       (void *)PMB_KEYHOLE_CTRL);
-	mb();
+	ctrl = PMC_PMBM_START | (bus << PMC_PMBM_BUS_SHIFT) |
+	       (write ? PMC_PMBM_WRITE : 0) | address;
 
-	rc = pmb_wait_idle(&status);
+	dsb();
+	__raw_writel(ctrl, (void *)PMB_KEYHOLE_CTRL);
+	dsb();
+
+	check = __raw_readl((void *)PMB_KEYHOLE_CTRL);
+
+	if (pmb_trace)
+		printf("PMB: dev=%04x off=%u bus=%u addr=%05x wrote=%08x readback=%08x\n",
+		       dev_addr, word_offset, bus, address, ctrl, check);
+
+	/*
+	 * START is self-clearing: the bridge drops it as soon as it accepts the
+	 * request, and on a fast bus it is already gone by the time we read
+	 * back.  Compare everything except START, and treat a set TIMEOUT or
+	 * SLAVE_ERR as the real failure.
+	 */
+	if ((check & ~(PMC_PMBM_START | PMC_PMBM_BUSY)) !=
+	    (ctrl & ~(PMC_PMBM_START | PMC_PMBM_BUSY))) {
+		printf("PMB: control write rejected (wrote=%08x read=%08x)\n",
+		       ctrl, check);
+		return -EIO;
+	}
+
+	if (check & (PMC_PMBM_TIMEOUT | PMC_PMBM_SLAVE_ERR)) {
+		printf("PMB: transaction error (ctrl=%08x)\n", check);
+		return -EIO;
+	}
+
+	/*
+	 * The PMB raises BUSY only after it samples START, so polling straight
+	 * away reads BUSY=0 and returns as if the transfer had completed,
+	 * leaving rd_data holding the previous transaction's value.  Wait for
+	 * START to be cleared instead, which is the real completion signal.
+	 */
+	udelay(10);
+
+	rc = pmb_wait_done(&status);
 	if (rc)
 		return rc;
 
@@ -265,4 +351,148 @@ int bcmbca_pmc_domains_verified(void)
 int bcmbca_rnr_microcode_complete(void)
 {
 	return 0;
+}
+
+/*
+ * Journal of what the power-up probe touched, so the state can be put back.
+ * Only one zone is exercised at a time by design.
+ */
+struct pmc_touch {
+	int  valid;
+	u32  dev;
+	u32  zone_reg;
+	u32  original;
+};
+
+static struct pmc_touch pmc_last_touch;
+
+/*
+ * Controlled power-up probe on one domain's zone 0.
+ *
+ * Reads the current zone control, then read-modify-writes it keeping every
+ * R/O status bit and every unrelated control bit untouched.
+ *
+ * release_reset == 0 (default): raise only pwr_up_req and leave
+ *   blk_reset_assert asserted, so a core that comes up stays held in reset
+ *   and cannot execute stray microcode.
+ *
+ * release_reset == 1: also clear blk_reset_assert on the same write, which is
+ *   what a real power-on looks like.  Only reachable when the caller asks for
+ *   it explicitly, because it lets the core run.
+ *
+ * The original value is journalled so bcmbca_pmc_restore_last() can undo it.
+ */
+int bcmbca_pmc_powerup_probe_ex(u32 dev, int verify_cycles, int release_reset)
+{
+	u32 zc = 0, want, now;
+	int rc, i, up = 0;
+
+	rc = pmb_xfer(dev, BPCM_ZONE0_CONTROL_REG, false, &zc);
+	if (rc) {
+		printf("PMC: powerup dev=%04x read failed rc=%d\n", dev, rc);
+		return rc;
+	}
+
+	printf("PMC: powerup dev=%04x original=%08x on=%u good=%u rst=%u\n",
+	       dev, zc, !!(zc & ZONE_PWR_ON_STATE), !!(zc & ZONE_PWR_GOOD),
+	       !!(zc & ZONE_BLK_RESET_ASSERT));
+
+	pmc_last_touch.valid = 1;
+	pmc_last_touch.dev = dev;
+	pmc_last_touch.zone_reg = BPCM_ZONE0_CONTROL_REG;
+	pmc_last_touch.original = zc;
+
+	want = zc | ZONE_DPG_CTL_EN | ZONE_MEM_PWR_CTL_EN | ZONE_PWR_UP_REQ;
+	want &= ~ZONE_PWR_DN_REQ;
+	if (release_reset)
+		want &= ~ZONE_BLK_RESET_ASSERT;
+
+	printf("PMC: powerup writing %08x (was %08x, release_reset=%d)\n",
+	       want, zc, release_reset);
+
+	rc = pmb_xfer(dev, BPCM_ZONE0_CONTROL_REG, true, &want);
+	if (rc) {
+		printf("PMC: powerup dev=%04x write failed rc=%d\n", dev, rc);
+		return rc;
+	}
+
+	if (verify_cycles <= 0)
+		verify_cycles = 50;
+
+	for (i = 0; i < verify_cycles; i++) {
+		rc = pmb_xfer(dev, BPCM_ZONE0_CONTROL_REG, false, &now);
+		if (rc)
+			continue;
+		up = !!(now & ZONE_PWR_ON_STATE);
+		if (up && (now & ZONE_PWR_GOOD))
+			break;
+		udelay(100);
+	}
+
+	rc = pmb_xfer(dev, BPCM_ZONE0_CONTROL_REG, false, &now);
+	if (rc)
+		now = 0;
+
+	printf("PMC: powerup dev=%04x after=%08x on=%u good=%u rst=%u state=%u\n",
+	       dev, now, !!(now & ZONE_PWR_ON_STATE), !!(now & ZONE_PWR_GOOD),
+	       !!(now & ZONE_BLK_RESET_ASSERT), (now >> 14) & 0x1f);
+
+	if (up)
+		printf("PMC: powerup dev=%04x RESULT=powered\n", dev);
+	else
+		printf("PMC: powerup dev=%04x RESULT=no-change\n", dev);
+
+	return up ? 0 : -EAGAIN;
+}
+
+int bcmbca_pmc_powerup_probe(u32 dev, int verify_cycles)
+{
+	return bcmbca_pmc_powerup_probe_ex(dev, verify_cycles, 0);
+}
+
+/* Put the last touched zone back to the value it had before the probe. */
+int bcmbca_pmc_restore_last(void)
+{
+	u32 v;
+	int rc;
+
+	if (!pmc_last_touch.valid)
+		return -EINVAL;
+
+	v = pmc_last_touch.original;
+	rc = pmb_xfer(pmc_last_touch.dev, pmc_last_touch.zone_reg, true, &v);
+
+	/* Report the value actually held by the register afterwards. */
+	{
+		u32 back = 0;
+
+		if (pmb_xfer(pmc_last_touch.dev, pmc_last_touch.zone_reg,
+			     false, &back) == 0)
+			v = back;
+	}
+
+	printf("PMC: restore dev=%04x -> %08x rc=%d\n",
+	       pmc_last_touch.dev, v, rc);
+
+	pmc_last_touch.valid = 0;
+	return rc;
+}
+
+/*
+ * Read an arbitrary BPCM register by absolute word offset.
+ * Offsets: 0=ID 1=CAPABILITIES 3=STATUS 4=CONTROL 32+z=zone z control.
+ */
+int bcmbca_pmc_read_reg(u32 dev, u32 offset, u32 *out)
+{
+	if (!out)
+		return -EINVAL;
+	return pmb_xfer(dev, offset, false, out);
+}
+
+/* Convenience wrapper: read zone N control of a domain. */
+int bcmbca_pmc_read_zone(u32 dev, u32 zone, u32 *out)
+{
+	if (!out)
+		return -EINVAL;
+	return pmb_xfer(dev, BPCM_ZONE0_CONTROL_REG + zone, false, out);
 }
