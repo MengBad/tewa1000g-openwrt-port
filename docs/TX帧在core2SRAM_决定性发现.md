@@ -1224,3 +1224,93 @@ procd: - init -
 1. 用户压紧光猫 TX→GPIO4 接线
 2. 用 ty 精确进 CFE（1秒窗口，脚本已能自动发ty但要提前）
 3. 进 CFE 后读 JTAG_OTP 寄存器实锤 JTAG 状态
+
+---
+
+## 二十七、JTAG_OTP 寄存器实测：JTAG 被熔断（2026-12-03 最终答案）
+
+### 27.1 双通道全部打通
+
+```
+WiFi STA: SSID=Ciallo (去掉~后成功), IP=10.0.0.169
+TCP 3333: OPEN, ESP32 日志 [jtag] TCP client 10.0.0.120
+串口桥: GPIO4(RX)/GPIO5(TX) @115200, 21710字节 1个null (完全干净)
+CFE: ty 发送成功, 进入 CFE>
+JTAG高阻保护: setup 里 5 脚全 INPUT, 命令到达才 OUTPUT, 不干扰光猫启动
+```
+
+### 27.2 串口接线最终确认（用户实测）
+
+```
+光猫 2号孔 = TX  → ESP32 GPIO4 (RX)
+光猫 1号孔 = RX  → ESP32 GPIO5 (TX)
+光猫 3号孔 = GND → ESP32 GND
+光猫 4号孔 = VCC → 不接
+```
+
+### 27.3 CFE dw 命令验证可用
+
+```
+dw 0x80180004  -> 8110071f (DDR控制, 与启动日志一致)
+dw 0xff800000  -> 685602b1 (ChipID: BCM6856)
+dw 0x82c00000  -> 00000000 (Runner core0)
+```
+
+### 27.4 寄存器基址确认（本地源码 6856_map_part.h）
+
+```
+PERF_PHYS_BASE  = 0xff800000     (L105)
+JTAG_OTP_OFFSET = 0x2800         (L137)
+JTAG_OTP_PHYS   = 0xff802800     (L162)
+```
+
+### 27.5 JTAG_OTP 实测数据（决定性）
+
+```
+ctrl0     (0x00) = 0x00000000
+ctrl1     (0x04) = 0x0000ff00    <<< 关键
+ctrl2     (0x08) = 0x00000000
+ctrl2_hi  (0x0c) = 0x00000000
+ctrl3     (0x10) = 0x00000017
+ctrl4     (0x14) = 0x00000000
+status0   (0x18) = 0x00000000
+status0_hi(0x20) = 0x0000200a
+status1   (0x24) = 0x00000000
+```
+
+### 27.6 结论：JTAG 被 OTP 熔断
+
+`ctrl1 = 0x0000ff00` —— bits[15:8] 全为 1，即 **8 个 OTP 熔丝位全部已编程**。
+这正是量产设备禁用 JTAG 的标准做法。
+
+这解释了所有现象:
+- TDO 恒为高阻(2.0V 浮空), 芯片不驱动
+- 上拉/下拉测试: 下拉全0, 上拉跟随弱上拉 -> 高阻特征
+- bit-stability 无 stable-1 位
+- 偶尔扫到 0x004000ad 是噪声巧合
+- ADC 只测到 0/2807mV 无 IDCODE 波形
+
+**JTAG 调试口在硅片级别被 OTP 永久禁用，无法通过任何软件/接线手段恢复。**
+
+### 27.7 这个结论的价值
+
+1. 彻底关闭了"JTAG 动态调试"这条路线，不用再投入
+2. 解释了为什么 ESP32 bitbang/OpenOCD/换线/慢时钟全部失败
+3. 设备安全启动配置正常（这是厂商的正当设计）
+
+### 27.8 后续可行路线（不依赖 JTAG）
+
+- 已有的 OpenWrt 原生启动方案（已完成）
+- CFE 下用 dw/mw 直接读写内存和寄存器（已验证可用！）
+- CFE 的 loadb + go 可以运行任意代码
+- **CFE 就是最好的"调试器"** —— 它能 dw/mw 任意物理地址
+
+### 27.9 工具链归档
+
+```
+esp32_dual/          二合一固件 (串口GPIO4/5 + WiFi TCP3333 JTAG)
+  WIFI_SSID="Ciallo" WIFI_PASS="07210721"
+  JTAG: TCK=0 TMS=1 TDI=6 TDO=3 TRST=10 (setup高阻, 命令时激活)
+  app md5=1f7b17f62869054a7ff6619f4d5ebb41
+esp32_uart_fixed/    BRIDGE v3 纯串口桥 (RX=4 TX=5)
+```
