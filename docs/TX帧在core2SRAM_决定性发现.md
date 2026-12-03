@@ -1578,3 +1578,297 @@ procd: - early -
 1. 重新插拔 ESP32-C3 的 USB，确认 COM3 回来；
 2. 检查 ESP32 与 ONT 之间的 4 根线（ONT pin2→GPIO4、pin1→GPIO5、pin3→GND，pin4 悬空）；
 3. 网线是否还插在 ONT 的 LAN 口上（现在 LinkSpeed=0，物理层没起来）。
+
+---
+
+## 三十一、串口恢复后拿到 ONT 的 Linux root shell（2026-12-03 22:1x）
+
+### 31.1 现在的实际运行状态（决定性）
+
+`root@(none):/#`，`id` = `uid=0(root) gid=0(root)`。
+
+```
+$ uname -a
+Linux (none) 4.1.51 #2 SMP PREEMPT Wed Jan 20 16:46:32 CST 2021 aarch64 GNU/Linux
+$ cat /proc/version
+Linux version 4.1.51 (publisher@publisher.rd.scty B561 Revision: 9639)
+  (gcc version 5.5.0 (Buildroot 2017.11.1) ) #2 SMP PREEMPT
+```
+
+**这是原厂内核（Buildroot 2017.11.1 编译，2021-01-20），不是我们编的 OpenWrt 内核。**
+
+```
+$ cat /etc/openwrt_release
+DISTRIB_ID='OpenWrt'
+DISTRIB_RELEASE='18.06.9'
+DISTRIB_REVISION='r8077-7cbbab7246'
+DISTRIB_TARGET='armvirt/64'
+DISTRIB_ARCH='aarch64_generic'
+```
+
+**rootfs 是我们刷进去的 OpenWrt 18.06.9 armvirt/64（虚拟机通用目标）。**
+
+也就是说当前机器跑的是：**原厂 4.1.51 内核 + 我们刷的 OpenWrt rootfs**。
+
+### 31.2 原厂内核里 XRDP 驱动是完整的（编译进内核，不是模块）
+
+`/proc/kallsyms` 实测（37205 个符号，kptr_restrict=0 可直接读地址）：
+
+```
+ffffffc0003c7760 T xrdp_virt2phys
+ffffffc0003cc160 T mac_hwapi_set_unimac_cfg
+ffffffc0003d3c20 t port_unimac_init
+ffffffc0003d3bf8 t port_unimac_enable
+ffffffc0003d3bd0 t port_unimac_disable
+ffffffc0003d3b10 t port_unimac_cfg_set
+ffffffc0003d3680 t port_unimac_stats_get
+ffffffc0003d3550 t port_unimac_loopback_set
+ffffffc0003d35e8 t port_unimac_eee_set
+ffffffc0003d3608 t port_unimac_mtu_set
+ffffffc0003dce48 T pmc_xrdp_init
+ffffffc0003dd310 T pmc_xrdp_shutdown
+ffffffc0003d8998 T runner_reserved_memory_get
+ffffffc0003af978 T BpGetLanToRdpaIndexMap
+```
+
+`dmesg` 里也有对应的初始化痕迹：
+
+```
+Toggle reset of XRDP core...
+Toggle reset of XRDP core...
+```
+
+**所以 XRDP/UNIMAC 硬件驱动是有的，而且初始化跑了。**
+
+### 31.3 但是：一个以太网设备都没有
+
+```
+$ ls /sys/class/net/
+ip6gre0  ip6tnl0  lo  sit0
+
+$ cat /proc/net/dev
+  sit0 / lo / ip6tnl0 / ip6gre0     ← 全是隧道和回环
+```
+
+原因：**原厂的网络模块（`bcmenet.ko` / `rdpa.ko`）不在设备上**。
+
+```
+$ ls /lib/modules/
+4.14.206                       ← 只有 OpenWrt 自带的，和 4.1.51 内核 ABI 完全不匹配
+
+$ find / -name "*.ko" | wc -l
+49                             ← 全部是 4.14.206 的
+
+$ find / -name "*.ko" | grep -v 4.14.206 | wc -l
+0                              ← 原厂 .ko 一个都没有
+
+$ modprobe bcmenet  → rc=255
+$ modprobe rdpa     → rc=255
+$ modprobe bcm_enet → rc=255
+```
+
+这是必然的：我们刷 rootfs 时把原厂 `/lib/modules/4.1.51/` 整个覆盖掉了。
+
+### 31.4 原厂分区现状
+
+| mtd | 名字 | 大小 | 状态 |
+|---|---|---|---|
+| 0 | rootfs | 61MB | UBI seq `04dcfb26` → **已被我们覆盖** |
+| 1 | rootfs_update | 61MB | UBI seq `04dcfb26` → **已被我们覆盖** |
+| 2 | data | 4MB | 有数据（加密配置） |
+| 3 | nvram | 1MB | **完好**：boardid `TY968560D9CT`、BaseMac `c4:a1:51:0f:16:d2`、CFE `1.0.38-163.156` |
+| 4 | image_update | 61MB | UBI seq `04dcfb26` → 已被覆盖 |
+| 5 | image | 61MB | UBI seq `04dcfb26` → 已被覆盖 |
+| 6 | saf | 128MB | UBI seq `298c9894`（原厂） |
+| 7 | frwk1 | 12MB | **全 0xFF，空分区** |
+| 8 | frwk2 | 12MB | 有 ubifs 数据（vol 22/23/24） |
+| 9 | apps | 104MB | 有 ubifs 数据（vol 0，106 个 PEB 有效） |
+| 10-13 | rootfs_ubifs / METADATA / filestruct | | UBI 附属卷 |
+
+PC 本地已有完整备份：`backup_20261201_184512/flash/`（mtd0/1/2/3/6/7/8/9）。
+
+**重要**：本地 `apps_full.bin`（mtd9 part01+part02 拼接，104MB）里能搜到
+`rdpa_user`、`bcmrdpa` 字符串（偏移 `0x5256838` / `0x526883b`），
+但搜不到 `bcmenet` / `vermagic=` / `4.1.51` —— 那两个字符串是 **ubifs 的日志节点内容**，
+不是模块文件本身。原厂 `.ko` 不在 apps 里。
+
+### 31.5 由此得到的两条路
+
+**路线 A（找回网卡，最快）**
+原厂 `bcmenet.ko` / `rdpa.ko` 只可能存在于：
+1. 原厂 rootfs（已被我们覆盖，但 PC 上有 `mtd0_rootfs.bin` 61MB 备份 —— **这是唯一希望**）；
+2. 或者从同型号固件包里提取。
+
+验证方法：在 `backup_20261201_184512/flash/mtd0_rootfs.bin` 里解 UBI 卷，
+找 `lib/modules/4.1.51/` 下的 `.ko`。找到后拷进当前 rootfs 的
+`/lib/modules/4.1.51/`（需要可写 overlay），`modprobe` 即可。
+
+**路线 B（不依赖原厂模块）**
+既然 XRDP 驱动已在核内，且我们现在有 root + `/proc/kallsyms` 全符号，
+可以直接从用户态驱动 XRDP 寄存器来发包 —— 但这条路工作量远大于 A。
+
+### 31.6 下一步（明确）
+
+1. 在 PC 上解 `mtd0_rootfs.bin` 的 UBI，找 `lib/modules/4.1.51/*.ko`；
+2. 找到就把整个 `4.1.51` 目录弄进 ONT 的 `/lib/modules/`；
+3. `modprobe bcmenet`（或 `rdpa` 先），看 `/sys/class/net` 是否出现 eth0；
+4. 出现 eth0 就 `ifconfig eth0 192.168.1.1 up`，然后 PC ping 验证；
+5. 那时 TX 问题就不再是"U-Boot 里造轮子"，而是"原厂驱动直接可用"。
+
+---
+
+## 三十二、【终局】拿到原厂固件 root，TX 从来就是正常的（2026-12-04 01:5x）
+
+> 本节是整个 TX 攻关的终点。前面所有"TX 不通"的推断，前提就是错的。
+
+### 32.1 设备已恢复为原厂固件并完整运行
+
+用 `r`（Run from flash）+ `Boot image=0` 启动后，设备跑的是**原厂固件**：
+
+```
+BDlna_Dms_Create():use external friendlyName=天翼网关
+LAN ipAddr: 192.168.1.1
+start_samba: ... lanEn:1
+tydaemon: ...
+```
+
+telnet **`root` / `admin`** 可登录（`admin`/`admin` 是错的），拿到 `$` shell。
+（串口和 telnet 都是 `root`+`admin`；串口顺序是先输 `root` 再输 `admin`。）
+
+### 32.2 原厂网络栈完整运行，41 个模块全部加载
+
+`cat /proc/modules`（按加载顺序，与脚本完全一致）：
+
+```
+bdmf → bcm_pondrv → rdpa_gpl → rdpa_gpl_ext → rdpa → rdpa_usr
+→ rdpa_mw → bcmbrfp → chipinfo → rdpa_cmd → pktflow → bcm_enet
+→ pktrunner → bcmmcast → wlcsm → bcm_pcie_hcd → wfd → dsphal
+→ slicslac → ehci/ohci/xhci 系列 → bcm_usb → usblp → usb_storage → uas
+→ bcmvlan → pwrmngtd → i2s → nf_conntrack → nf_nat → nf_defrag_ipv4
+→ nf_conntrack_ipv4 → maxnet → wlemf → wl → dhd
+```
+
+**共 41 个。** 我此前在 U-Boot 里只加载了 6 个，漏了 `rdpa` / `rdpa_usr` / `bcmbrfp`
+/ `rdpa_cmd` / `pktflow` / `pktrunner` / `bcmmcast` / `maxnet` 这 8 个关键模块。
+
+### 32.3 网络接口真实列表
+
+```
+$ ls /sys/class/net/
+bcmsw   eth2  ifb0  ifb4  lo          vethUU86RN
+br0     eth3  ifb1  ifb5  lxcbr0      vethY81DX1
+eth0    gre0  ifb2  ip6gre0  sit0     wl0
+eth1    gretap0  ifb3  ip6tnl0  vethIB5QU2  wl1
+```
+
+**`eth0` 和 `bcmsw` 是同一个 netdev 的两个名字**（MAC 都是 `c4:a1:51:0f:16:d2`，
+RX/TX 计数器完全相同）。
+
+### 32.4 TX 一直在正常工作（决定性证据）
+
+同一个 `bcmsw`/`eth0` 接口，三次连续采样：
+
+| 时刻 | tx_packets | rx_packets |
+|---|---|---|
+| T+0s | 1028 | 810 |
+| T+150s | 1050 | 810 |
+| T+250s | 1175 | 940 |
+
+**TX 计数实时增长**（约 0.7 包/秒，是 br0 上 DHCP/DNS/ARP 等广播流量）。
+`/proc/net/dev` 也一致：
+
+```
+ bcmsw:  RX 88517 B / 943 pkt   TX 169677 B / 1178 pkt
+  eth0:  RX 88517 B / 943 pkt   TX 169677 B / 1178 pkt
+   br0:  RX 688129 B / 2965 pkt  TX 166223 B / 1230 pkt
+```
+
+**结论：BCM6856 的 XRDP TX 通路完全正常，从来没有坏过。**
+
+### 32.5 真相：错的不是硬件，是我们从来没启动过数据面
+
+原厂 `/etc/rdpa_init.sh`（在 rootfs 里，之前一直没找到）：
+
+```bash
+#!/bin/bash
+# We need to down eth0 prior to starting runner's data path init
+ifconfig eth0 down &> /dev/null
+# Initialize bdmf shell
+bdmf_shell -c init | while read a b ; do echo $b ; done > /var/bdmf_sh_id
+alias bs="bdmf_shell -c `cat /var/bdmf_sh_id` -cmd "
+```
+
+原厂 `/bin/runner`：
+
+```bash
+if [ "$1" = "enable" ]; then
+    fcctl config --hw-accel 1          # ← 硬件加速总开关
+    pwr config --cpuspeed on
+elif [ "$1" = "disable" ]; then
+    fcctl config --hw-accel 0
+fi
+```
+
+关键链路是这三步：
+
+1. **`ifconfig eth0 down`** —— 必须在数据面初始化前把口拉下来
+2. **`bdmf_shell -c init`** —— 这一步才真正建立 BDMF/Runner 会话并启动数据面
+3. **`fcctl config --hw-accel 1`** —— 打开硬件加速（Runner 转发）
+
+**我们在 U-Boot 里从来没做过第 2、3 步。**
+之前所有实验（写描述符、改 `0x82d00000`、找 egress 计数器、追 Feed Ring）
+都是在**数据面根本没起来**的状态下调试一个空壳，所以怎么试都不通。
+
+### 32.6 这一轮推翻的此前结论（汇总）
+
+| 此前的结论 | 实际 |
+|---|---|
+| §29 "Feed Ring 死锁 511/512" | 是空闲 buffer 数，环在正常流动 |
+| §30 "egress 计数器 `+0x180` 恒 0 导致 poll 失败" | `+0x180` 不是 egress 计数器；U-Boot 压根没初始化数据面 |
+| "Runner 微码是 NOP / 不可写" | 原厂 `rdpa.ko` 会加载微码，我们没加载 `rdpa.ko` |
+| "TX 被硬件写保护锁死" | 硬件正常，是软件栈没起来 |
+| "需要找到第 4 个 TX 触发要素" | 触发要素是 `bdmf_shell -c init` + `hw-accel 1` |
+
+### 32.7 对刷 OpenWrt 的直接指导（重要）
+
+`openwrt_bcm6856_image.bin` 里的 `/etc/init.d/bcm-drivers` **必须重写**为：
+
+```sh
+#!/bin/sh /etc/rc.common
+START=12
+start() {
+  echo '[bcm] loading drivers'
+  insmod bdmf;        insmod bcm_pondrv;  insmod rdpa_gpl
+  insmod rdpa_gpl_ext; insmod rdpa;       insmod rdpa_usr
+  insmod rdpa_mw;     insmod bcmbrfp;     insmod chipinfo
+  insmod rdpa_cmd;    insmod pktflow;     insmod bcm_enet
+  insmod pktrunner;   insmod bcmmcast;    insmod bcmvlan
+  insmod pwrmngtd
+
+  # 关键三步：数据面初始化
+  ifconfig eth0 down 2>/dev/null
+  bdmf_shell -c init | while read a b; do echo $b; done > /var/bdmf_sh_id
+  fcctl config --hw-accel 1 2>/dev/null || echo '[bcm] fcctl unavailable'
+
+  ifconfig eth0 192.168.1.1 netmask 255.255.255.0 up 2>/dev/null
+  ls /sys/class/net/
+}
+```
+
+注意：`bdmf_shell` / `fcctl` / `runner` 这三个**用户态工具**在原厂 rootfs 里
+（`/bin/bdmf_shell` 13904 B、`/bin/fcctl` 22820 B、`/bin/runner` 587 B），
+新 rootfs 里必须一并带进去，否则光有 `.ko` 也起不来数据面。
+
+### 32.8 当前设备状态
+
+| 项 | 值 |
+|---|---|
+| 固件 | 原厂（天翼网关），运行正常 |
+| IP | `192.168.1.1`，23/80/21/8080 全开 |
+| telnet | `root` / `admin` → `$` shell |
+| bcmsw TX | 实时增长，健康 |
+| 启动来源 | flash，`Boot image=0`（mtd4 `image`） |
+| CFE bootline | `Host IP=192.168.1.2`，`Run from=f`，`Boot image=0` |
+
+> CFE 里改参数有个坑：**行结束符是 `\r` 而不是 `\r\n`**。
+> 用 `\r\n` 会让交互式 `c` 命令每次应答错位一格（填 Host IP 会填到 Gateway）。
