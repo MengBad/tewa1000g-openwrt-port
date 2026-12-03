@@ -1314,3 +1314,64 @@ esp32_dual/          二合一固件 (串口GPIO4/5 + WiFi TCP3333 JTAG)
   app md5=1f7b17f62869054a7ff6619f4d5ebb41
 esp32_uart_fixed/    BRIDGE v3 纯串口桥 (RX=4 TX=5)
 ```
+
+---
+
+## 二十八、【重要修正】JTAG 未被熔断！SoC 处于 unsecure mode
+
+### 28.1 用官方 CFE 命令验证（权威）
+
+CFE 有内置 `otpcfg` 命令（help 里: "Reading/fusing potp/sotp bits"）：
+
+```
+CFE> otpcfg get mode
+SoC is in unsecure mode
+```
+
+**连续 3 次稳定复现。**
+
+### 28.2 推翻 27 节的错误结论
+
+27 节我根据 `ctrl1 = 0x0000ff00` 推断"JTAG 被 OTP 熔断"——**这个结论是错的**：
+
+| 项 | 27节错误结论 | 实际（otpcfg 权威） |
+|---|---|---|
+| JTAG | OTP 熔断, 硅片级永久禁用 | **未熔断, unsecure mode** |
+| ctrl1=0xff00 | 8个熔丝已编程 | 只是 OTP 控制器默认配置位 |
+
+`ctrl1` 的 bits[15:8] 在源码里**没有定义**，我把它当成熔丝位是过度解读。
+
+### 28.3 TDO 高阻的真实原因
+
+JTAG 可用 → TDO 读不到就是**硬件问题**：
+1. TDO 焊盘虚焊/走线不通
+2. TDO1 丝印焊盘可能不是真正的 TDO 信号
+3. 杜邦线过长/接触不良
+
+而且**第一次 OpenOCD 扫到的 0x004000ad (ARM CoreSight IDCODE) 不是噪声，是真实信号**——
+只是 TDO 接触不稳定，大多数时候读不到。
+
+### 28.4 修正后的下一步
+
+JTAG 路线**重新打开**，值得继续：
+1. 重焊 TDO 焊盘（确认焊牢）
+2. 用万用表确认 TDO1 焊盘到芯片的通断
+3. 换短杜邦线
+4. 用二合一固件的 TCP 通道重测 IDCODE
+
+### 28.5 关键教训
+
+寄存器位定义必须查源码确认，不能凭数值猜。
+CFE 自带的官方命令（otpcfg/net_stats/vrpd/sar）比手工解析寄存器可靠得多。
+
+### 28.6 附带发现：CFE 有用的调试命令
+
+```
+otpcfg get mode      SoC 安全模式（已用）
+net_stats            UNIMAC 端口统计（TX/RX 计数）
+vrpd                 View Ring packet descriptor  <- TX 攻关有用!
+sar                  Show available Runner to CPU rings
+set_dump             Dump all received packets
+phy / sm             读写内存或寄存器
+db/dh/dw/ddw         dump bytes/half/word/dword
+```
