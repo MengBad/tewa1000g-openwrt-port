@@ -1872,3 +1872,180 @@ start() {
 
 > CFE 里改参数有个坑：**行结束符是 `\r` 而不是 `\r\n`**。
 > 用 `\r\n` 会让交互式 `c` 命令每次应答错位一格（填 Host IP 会填到 Gateway）。
+
+---
+
+## 三十三、OpenWrt 刷入 mtd5 全流程打通 + bcm_enet panic 根因定位（2026-12-04）
+
+### 33.1 【重要】项目里已有的提权漏洞（我自己没先查，绕了远路）
+
+`vuln-repo/README.md` 早就记录了 TEWA-1000G 的 root 提权：
+
+```
+telnet 192.168.1.1
+Login: root
+Password: admin          # 注意: 不是 admin/admin
+$ ;
+sh: syntax error: unexpected ";"
+$ echo $USER
+root
+```
+
+**telnetd 前挂了一个指令过滤包装层，遇到非法语法 `;` 时异常退出但不回退权限上下文**，
+之后所有命令以 `uid=0` 执行，`CapEff=0000003fffffffff`。
+
+实测确认（提权前 → 提权后）：
+
+```
+Uid: 100 100 100 100   →   Uid: 0 0 0 0
+CapEff: 0              →   CapEff: 0000003fffffffff
+USER=(空)              →   USER=root
+```
+
+> 教训：动手前先翻项目里已有的漏洞文档，不要凭空试。
+
+### 33.2 刷写路径（FTP 只有 16KB，必须绕开）
+
+原厂固件下 `$` shell 是 `uid=100`，且各个提权路径的细节：
+
+| 途径 | 结果 |
+|---|---|
+| `/dev/mtd5` (600 root) | dd 拒绝 |
+| `/bin/bcm_flasher`、`/bin/flash_erase`、`/opt/scripts/fw` | 750 root，执行被拒 |
+| SAF 容器内 `mtd` 工具 | 容器 `/dev` 里没有 mtd 节点 |
+| setuid/setgid 文件 | 一个都没有 |
+| `/var/passwd` (600 root) | 不可写 |
+
+**FTP 的坑**：`/mnt` 是 **16KB 的 tmpfs**（`mount` 显示 `size=16k`），
+上传 61MB 会被截断成 12KB。而 FTP 被 chroot 在 `/mnt`，只能落在这里。
+
+**最终可行链路**：
+
+```
+1. PC 起 HTTP 服务 (python http.server, 端口 8000)
+2. ONT 上 cd /var && wget -O owrt.img http://192.168.1.2:8000/owrt_v3_image.bin
+   （/var 是 224MB tmpfs，可写，uid=100 也有权限）
+3. telnet 输入 ";" 提权到 root
+4. dd if=/var/owrt.img of=/dev/mtd5 bs=131072 conv=fsync
+5. sync
+```
+
+实测：61MB 写入约 4~5 分钟，`md5sum /dev/mtd5` 与镜像完全一致
+（`2abe8427bb900e52971689e5a1e20cb8`）。
+
+### 33.3 切换启动分区
+
+CFE 里改 bootline：
+
+```
+Run from flash/host/tftp (f/h/c)  : f
+Boot image (0=latest, 1=previous) : 1     ← 1 = 从 mtd5 (previous) 启动
+```
+
+> **CFE 交互式 `c` 命令的行结束符是 `\r` 而不是 `\r\n`**。
+> 发 `\r\n` 会让每次应答错位一格（填 Host IP 会填空到 Gateway），
+> 这个坑在前面 §30 已经踩过一次。
+
+### 33.4 启动结果：内核正常，`bcm_enet` panic
+
+`Boot image=1` 后串口日志：
+
+```
+Loading from previous image (address 0x03e00000, flash offset 0x03e00000) ...
+ubi_find_file: got vmlinux.lz  size 2817099
+Linux version 4.1.51 ... #2 SMP PREEMPT
+init: Console is alive
+init: - preinit -
+Press the [f] key and hit [enter] to enter failsafe mode
+```
+
+**内核完全正常**，甚至进了 failsafe 提示。崩在用户态加载模块：
+
+```
+kthread_stop+0x18/0xa0
+dynamic_meters_uninit+0x18/0x30 [bcm_enet]
+enetxapi_queues_uninit+0x2c/0xf8 [bcm_enet]
+bcm_enet_exit+0x68/0xa8 [bcm_enet]
+init_module+0x198/0x248 [bcm_enet]
+Kernel panic - not syncing: Fatal exception
+```
+
+### 33.5 panic 根因：静态反汇编定位到具体行号
+
+我把 `bcm_enet.ko` 的 `.init.text`（文件偏移 `0xc6a8`，长 `0xb60`）逐步解出来：
+
+```
+0178: bl enet_proc_init
+017c: cbz w0, 0x1b4        ← w0==0 就正常返回成功
+0180: adrp x19, .rodata.str1.8
+0184: mov w2, #0x741       ← 行号 1857
+0188: adrp x0, .rodata.str1.8
+018c: add  x1, x19, #0x3d8
+0190: bl printk            ← "failed to %sinitialize %s"
+0194: bl bcm_enet_exit     ← 调用自己的清理函数回滚
+0198: adrp x1, ...
+019c: add  x3, x19, #0x428
+01a0: adrp x0, ...
+01a4: mov w2, #0x743       ← 行号 1859
+01a8: bl printk            ← "BUG: failure at %s:%d/%s()!"
+01ac: adrp x0, ...
+01b0: bl panic             ← 然后 panic
+01b4: 恢复寄存器, ret
+```
+
+**结论**：`init_module` 里 `enet_proc_init()` 返回非 0 时，先走
+`bcm_enet_exit()` 回滚，然后在 `bcm_enet.c:1859` 用 `BUG_ON` 直接 panic。
+
+`bcm_enet_exit` → `enetxapi_queues_uninit` → `dynamic_meters_uninit` → `kthread_stop`
+这条调用链是**回滚路径**，它在一个还没完整初始化的队列上做 uninit，
+触碰了未初始化的 kthread → 空指针 → `Fatal exception`。
+
+所以真正失败点是 **`enet_proc_init()`**（创建 `/proc` 目录那一步），
+后面那条 trace 只是回滚时的二次伤害。
+
+### 33.6 排除掉的假设（都不是原因）
+
+| 假设 | 验证方法 | 结论 |
+|---|---|---|
+| 缺 `bdmf_shell -c init` | 原厂 `bcm-base-drivers.sh` 里 `rdpa_init.sh` 在**第 121 行**、`insmod bcm_enet` 在**第 57 行** | ❌ 原厂也是先 insmod 全家桶、后 init |
+| `.ko` 文件不一致 | 12 个核心模块逐个 md5 对比 | ❌ **全部 SAME**，二进制完全相同 |
+| 加载顺序错 | 逐行对比原厂脚本 | ❌ **前 15 项一字不差** |
+| 缺 `/dev/brcmboard` 节点 | `mount` 显示 `/dev` 是 devtmpfs，内核注册即建节点 | ❌ 不需要手工 mknod |
+| 缺 `BpGetBoardId` 等符号 | `/proc/kallsyms` 有 `__ksymtab_BpGetBoardId` | ❌ 内核已导出 |
+| MAC 地址读不到 | 原厂 dmesg 里 `gaddr_data=00:00:...` 全 0 也照样成功 | ❌ 不是关键 |
+| 目录结构（`extra/` vs 平铺） | 已改成 `extra/` 与原厂一致 | ⚠️ 已修正，未验证 |
+
+### 33.7 下一版安全镜像（owrt_v3）
+
+`owrt_v3_image.bin`，61MB，md5 `3a3f120c7374361cf95232216981a2c6`。相对 v2 的改动：
+
+**1. 目录结构与原厂一致**
+```
+/lib/modules/4.1.51/extra/*.ko     ← 36 个模块全部移到 extra/
+```
+
+**2. 自动加载只到 `rdpa_cmd` 为止，`bcm_enet` 不再自动加载**
+```sh
+# /etc/init.d/bcm-drivers   (START=45)
+L bdmf; L bcm_pondrv; L rdpa_gpl; L rdpa_gpl_ext; L rdpa
+L rdpa_usr; L rdpa_mw; L bcmbrfp; L chipinfo; L rdpa_cmd
+# 到此为止 —— bcm_enet 留手动
+```
+
+**3. 新增分步调试脚本 `/usr/sbin/load_bcm.sh`**
+```sh
+sh /usr/sbin/load_bcm.sh 1   # 加载基础模块 bdmf..rdpa_cmd
+sh /usr/sbin/load_bcm.sh 2   # bdmf_shell -c init 数据面初始化
+sh /usr/sbin/load_bcm.sh 3   # insmod bcm_enet（关键步骤，单独观察）
+sh /usr/sbin/load_bcm.sh 4   # pktrunner + bcmmcast
+sh /usr/sbin/load_bcm.sh 5   # fcctl --hw-accel 1
+```
+每步都会 `dmesg | tail -5`，失败当场可见。
+
+**4. 日志落盘** `/var/log/bcm-load.log`，`dmesg` 丢了也能查。
+
+**5. `START` 从 12 改到 45**（原厂是 `S45bcm-base-drivers`），
+让 devtmpfs、proc、sysfs 都已就绪后再加载。
+
+这样即使 `bcm_enet` 还是失败，**系统也能正常进 shell**，
+可以从容执行 `load_bcm.sh 3` 看具体报错，不用每次 panic 都回滚重刷 61MB。
