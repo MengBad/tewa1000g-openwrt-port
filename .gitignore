@@ -1,3 +1,16 @@
 __pycache__/
 *.pyc
+*.pyo
 *.log
+*.squashfs
+*_image.bin
+*.tar
+*.tar.gz
+*.tar.xz
+*.ipk
+work/
+backups/
+extracted/
+build_tmp/
+.DS_Store
+Thumbs.db

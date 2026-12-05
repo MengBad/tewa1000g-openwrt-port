@@ -1,219 +1,64 @@
-# TEWA-1000G OpenWrt/GPON 移植工程
+# TEWA-1000G (Broadcom BCM6856) 原生 OpenWrt 21.02.7 移植工程
 
-> 设备：天邑 TEWA-1000G（BCM6856 / BCM96856）
-> 目标：OpenWrt 用户态 + 保留 GPON 光口 + 反制运营商拦截
-> 状态：**信息采集完成，进入实施阶段**
+> **设备**：天邑 TEWA-1000G（`TY968560D9CT`，Broadcom BCM6856 双核 Cortex-A53 @ 1.5GHz + 512MB RAM + 256MB NAND）  
+> **当前状态**：🎉 **OpenWrt `21.02.7` 全硬件（4 口千兆 LAN + 双频 WiFi + USB Host/存储/共享网络 + NAT 防火墙 + 中文 LuCI + JFFS2 真持久化）双次无干预冷启动 100% 验证通过**｜⏳ **下一阶段**：XGPON1/GPON 光口直连推进中
 
-## 设备概况
+---
 
-| 项目 | 值 |
-|---|---|
-| 型号 | TEWA-1000G（SCTY 天邑） |
-| 设备标识 | C4A151-3D845C4A1510F16D2 |
-| SoC | Broadcom BCM6856（Board: TY968560D9CT, BCM68560_B1） |
-| CPU | ARM Cortex-A53 双核 aarch64 @ 1.5GHz（RDP 1400MHz） |
-| 内存 | 512MB DDR3-933（Micron 9MP45D9SHD LPDDR） |
-| Flash | Micron MT29F2G08ABA NAND 256MB（TSOP48, BCH-8 ECC, 2KB page） |
-| WiFi | BCM4360（PCIe 14e4:4360）+ 14e4:a8db |
-| 内核 | Linux 4.1.51 #2 SMP PREEMPT aarch64 |
-| Bootloader | **CFE 1.0.38-163.156** for BCM96856 |
-| 固件版本 | Tianyi_V1.0.2 |
+## 一、核心硬件与功能支持矩阵（实机冷启动实测）
 
-## 关键技术数据
+| 模块 / 功能 | 状态 | 技术方案与实测证据 |
+| :--- | :---: | :--- |
+| **原生 OpenWrt 用户态** | ✅ 已通 | 官方 **OpenWrt `21.02.7`** (`armvirt/64`，现代 JS LuCI 简体中文 + `firewall3` + `dnsmasq 2.85` + `opkg`) |
+| **4 口千兆有线 LAN (`eth0..3`)** | ✅ 已通 | 修复 `brctl addif`、`bcmsw down`、8×RDPA `ingress_filter`、`cpu int_enabled[3]=yes`、`tmctl` 8 发送队列；双向 `ping` 0% 丢包 / ≤1ms |
+| **可选电口 WAN (`eth3` DHCP/PPPoE)** | ✅ 已通 | `/usr/sbin/set-eth-wan.sh` 一键将 `eth3` 拆出 `br0` 作为独立千兆 WAN 口（含 `fw3 MASQUERADE` NAT） |
+| **双频 WiFi (`wl0` 5G + `wl1` 2.4G)** | ✅ 已通 | 静态 64 位 [`taskset.c`](openwrt/src/taskset/taskset.c) + `/etc/wlan/` 固件 + `wlemf/wl/wlct`，零 panic 自动拉起并桥接进 `br0` |
+| **USB Host + 存储 + USB 共享网络** | ✅ 已通 | 6 组 USB 控制器 + `uas`/`usb-storage` + 交叉编译 GPL `4.1.51` 模块（`mii`/`usbnet`/`cdc_ether`/`rndis_host`/`cdc_ncm`），预置 `wan_usb` (`usb0`) |
+| **NAT 防火墙 (`fw3`)** | ✅ 已通 | 交叉编译并实测 **28 个 Linux `4.1.51` Netfilter/NAT 模块**，`iptables -t nat` `MASQUERADE` 全通 |
+| **JFFS2 真持久化** | ✅ 已通 | 挂载 `/dev/mtdblock2` (`jffs2`) 至 `/data` 并 `mount --bind /data/owrt/etc_config /etc/config`，UCI 修改及 Dropbear/HTTPS 密钥跨冷重启保留 |
+| **去运营商后门 + 安全回退** | ✅ 已通 | 零 `/bin/smd` / TR069 / SAF；`mtd4`（原厂）与 `mtd0` 全程只读未改写，CFE 改回 `Boot image = 0` 秒回原厂 |
+| **光口 PON (`XGPON1`)** | 🚧 攻关中 | 已查明 `XGPON1` 驱动链（`pmd`+`laser_dev`+`ngponstack`+`bcmgpon`+`wanconf`+`omcid`），下一步重点剥离 `smd` 联调 |
 
-### 串口
-```
-接口: ttyS0（已焊接引出）
-波特率: 115200 8N1
-中断CFE口令: ty（在 "Press 'ty' to stop auto run" 时输入）
-```
+---
 
-### 内核 ABI
-```
-vermagic: 4.1.51 SMP preempt mod_unload aarch64
-（36 个模块全部一致）
-```
+## 二、关键技术突破总结
 
-### 原厂源码路径线索
-```
-/lib/modules/4.1.51/source -> /home/publisher/Works/gpon/gponct10g/kernel/linux-4.1
-→ 平台工程名: gponct10g（Broadcom BCM6856 GPON）
-```
+1. **有线 LAN 零包收发破解**：OpenWrt `ip link set ethX master br0` 会静默失效，且缺少 `bdmf_shell` 的 8 项 `ingress_filter[...]=host` 与 `tmctl 8-queue` 配置时，XRDP/Runner 会将所有 ARP 与数据包直接丢弃或触发 `tx_stat.invalid_queue`。
+2. **双频 WiFi (`wl.ko`) 启动崩溃定位**：内核通过 `call_usermodehelper` 硬编码调用 `/usr/bin/taskset` 绑定无线 `kthread` 核亲和性；缺失该程序导致 `-ENOENT` → `wl_attach` 失败清理 → `wfd_unbind` 空指针崩溃。补齐 64 位静态 `/usr/bin/taskset` 与 `/etc/wlan` 后零崩溃。
+3. **Linux `4.1.51` 模块生态补齐**：基于原厂完整配置（[hardware/kernel_config.txt](hardware/kernel_config.txt)，`CONFIG_MODVERSIONS=n`），用 `gcc-11-aarch64-linux-gnu` + `HOSTCFLAGS=-fcommon` 成功为 `4.1.51` 补全 33 个 `usbnet` 与 Netfilter/NAT 模块，使原生 `firewall3` 完全工作。
+4. **`overlayfs` 下层不可见绕行**：针对 Broadcom `4.1.51` 下 `overlayfs + JFFS2` 挂载后无法读取下层文件的问题，改用 `S05bcm-data-mount` 执行 `mount --bind /data/owrt/etc_config /etc/config`，实测跨冷重启 100% 可靠持久化。
 
-### CFE Boot Line
-```
-Board IP address                  : 192.168.1.1:ffffff00
-Host IP address                   : 192.168.1.100   ← TFTP刷机用
-Run from flash/host/tftp (f/h/c)  : f
-Default host flash file name      : bcm963xx_fs_kernel
-Boot delay (0-9 seconds)          : 1
-Board Id                          : TY968560D9CT
-Base MAC Address                  : c4:a1:51:0f:16:d2
-Partition 1 Size (MB)             : 128M
-Partition 4 Size (MB) (Data)      : 4M
-```
+---
 
-### Flash 布局（实测 offset）
-```
-mtd3 nvram          0x00000000   1MB
-mtd0 rootfs         0x00100000  61MB
-mtd1 rootfs_update  0x03E00000  61MB
-mtd6 saf            0x07B00000 128MB
-mtd7 frwk1          0x07B00000  12MB
-mtd8 frwk2          0x08700000  12MB
-mtd9 apps           0x09300000 104MB
-mtd2 data           0x0FB00000   4MB
-总计                          256MB
-```
+## 三、快速复现与刷机
 
-## 核心方案
+请阅读完整分步教程：👉 **[TEWA-1000G 原生 OpenWrt 编译与刷机指南](docs/OPENWRT_FLASH_GUIDE.md)**
 
-**不换内核，只换用户态：**
-
-```
-原厂 Linux 4.1.51 内核（完全保留）
-  ├── GPON 模块（bcmgpon/ngponstack/gponstack/bcm_pondrv）→ 光口正常
-  ├── rdpa/bdmf（Runner 数据面）→ 以太网/NAT/硬件加速正常
-  └── OpenWrt 用户态（LXC 容器 或 替换 rootfs）→ opkg/防火墙/DNS/代理
-```
-
-**为什么必须这样**：OpenWrt 官方内核是 6.x，原厂 .ko 是 4.1.51，ABI 不兼容。保留原厂内核是唯一能保住 GPON 的路。
-
-## 仓库结构
-
-```
-├── README.md                          本文件
+### 仓库核心目录
+```text
+├── README.md
 ├── docs/
-│   ├── CFE完整信息档案.md               CFE命令/bootline
-│   ├── 硬件档案.md                      CPU/内存/Flash/分区
-│   ├── GPON移植计划.md                  分阶段执行计划
-│   ├── 硬破可行性实测报告.md            五层能力分析
-│   └── BSP移植可行性分析.md             驱动依赖分析
-├── hardware/                          硬件原始数据
-│   ├── kernel_config.txt               完整内核.config (79KB) ★
-│   ├── vermagic.txt                    全模块vermagic
-│   ├── lsmod.txt                       运行中模块
-│   ├── kallsyms_gpon.txt               GPON符号表
-│   ├── iomem.txt                       内存映射
-│   ├── interrupts.txt                  中断表
-│   ├── net_devices.txt                 网络设备
-│   ├── device_tree.txt                 设备树结构
-│   ├── mtd.txt                         分区表
-│   ├── ubiinfo.txt                     UBI卷信息
-│   └── cpuinfo.txt                     CPU信息
-├── modules/                           原厂驱动模块（36个，17.4MB）★
-│   └── *.ko
-├── poc/                               工具脚本
-│   ├── backup_all.py                   完整备份工具
-│   ├── gpon_info_collect.py            GPON信息采集
-│   ├── serial_daemon.py                串口守护进程
-│   ├── cfe_console.py                  串口交互终端
-│   └── cfe_ty2.py                      CFE中断脚本
-└── backup/                            备份清单（不含大文件）
-    └── 备份清单.md
+│   ├── OPENWRT_FLASH_GUIDE.md         # 面向所有用户的提取/构建/刷机/回退完整教程
+│   ├── FINAL_REPORT_owrt_v12.md       # 21.02.7 双次冷启动与持久化实测报告
+│   └── FINAL_REPORT_owrt_v13.md       # 中文发布基线实测验收报告
+├── openwrt/
+│   ├── src/taskset/taskset.c          # 原生 64 位静态 taskset 源码
+│   ├── kmods-4.1.51/
+│   │   ├── build_usbnet.sh            # 5 个 USB 共享网络驱动复现脚本
+│   │   ├── build_netfilter.sh         # 28 个 Netfilter/NAT 模块复现脚本
+│   │   └── prebuilt/*.ko              # 33 个 GPL-2.0 预编译 4.1.51 .ko（不含任何原厂闭源驱动）
+│   ├── rootfs-overlay/                # bcm-data-mount、bcm-drivers、start-wifi.sh、set-eth-wan.sh、中文 UCI 配置
+│   └── scripts/
+│       ├── extract_from_stock.py      # 从用户自己的原厂机器提取闭源模块与固件
+│       ├── build_owrt_image.sh        # 自动合成 OpenWrt 21.02.7 中文 RootFS
+│       ├── inject_ubi_image.py        # 注入 mtd4 底座生成安全 mtd5 刷机包
+│       ├── flash_mtd5.py              # 只刷 mtd5 并强校验 100% 读回 MD5
+│       └── cfe_switch_boot.py         # CFE 启动槽位切换工具（1=OpenWrt / 0=原厂）
+└── hardware/                          # 原厂内核 .config、vermagic、MTD/UBI、设备树档案
 ```
 
-## 分阶段计划
+---
 
-| 阶段 | 时间 | 内容 | 状态 |
-|---|---|---|---|
-| 0 | 完成 | 信息采集 + 完整备份 | ✅ |
-| 1 | 1-2天 | LXC 容器跑 OpenWrt | ⬜ |
-| 2 | 2-4周 | 替换 rootfs（A/B双系统） | ⬜ |
-| 3 | 1周并行 | 反制运营商 | ⬜ |
+## 四、免责声明
 
-## GPON 依赖树（实测）
-
-```
-bcmgpon.ko       295KB  depends: bdmf,rdpa_gpl,bcm_enet,pmd,gponstack,rdpa,rdpa_gpl_ext,bcm_pondrv
-ngponstack.ko    845KB  depends: bcm_pondrv,bdmf,pmd
-gponstack.ko    1036KB  depends: bcm_pondrv,bdmf,pmd
-bcm_pondrv.ko    393KB  depends: bdmf
-laser_dev.ko      10KB  depends: (无)
-chipinfo.ko        5KB  depends: (无)
-
-基础依赖:
-bdmf.ko          337KB  顶层框架
-pmd.ko            79KB  物理层
-rdpa.ko         5.27MB  Runner数据面
-rdpa_gpl.ko       67KB
-rdpa_gpl_ext.ko    5KB
-rdpa_cmd.ko      199KB
-rdpa_mw.ko        65KB
-rdpa_usr.ko       91KB
-bcm_enet.ko      152KB
-bcm_enet_ingress.ko 54KB
-bcmvlan.ko       169KB
-pktrunner.ko      57KB
-pktflow.ko       251KB
-redirect.ko        8KB
-bcm_pcie_hcd.ko   51KB
-bcm_usb.ko         9KB
-```
-
-## CFE 命令速查（重要）
-
-### 安全只读
-```
-p                打印 boot line + 板级参数 ★
-help [cmd]       命令帮助
-meminfo          内存布局
-db/dh/dw/ddw     dump 内存（字节/半字/字/双字）
-find/comp/fb     NAND 查找/比较/坏块
-dn               dump NAND 内容
-sar/vrpd         Runner 环/描述符
-net_stats       网络端口状态
-swrp/swrd/swrr  电源/SWREG 读
-pmdio/spi       外部交换芯片访问
-ddr             DDR 配置
-```
-
-### 危险（写操作）
-```
-w/ws/wp          写镜像到 flash ★极危★
-e                擦除 NAND ★极危★
-i                擦除持久存储（**不是"设备信息"！**）
-x                改额外分区大小（**不是 hexdump！**）
-kernp            更新内核参数（已知会崩溃）
-sm/phy           写内存/寄存器
-swrw             写 SWREG
-otpcfg           烧 OTP（不可逆）
-b/c/ddr/a        改板级参数/bootline/DDR/AFE
-```
-
-### 执行
-```
-go [address]                        跳到地址执行
-loadb op addr [[hostip:]filename]   加载二进制（n=网络 s=串口 f=bootfs）
-r                                   从 flash/host 运行
-force                               跳过 chipid 检查
-```
-
-## LXC 能力验证（实测）
-
-```
-Namespaces:  enabled（Uts/Ipc/Pid/User/Network 全开）
-Cgroups:     enabled（device/sched/cpu/memory/cpuset）
-Veth pair:   enabled
-Bridged:     enabled
-Netfilter+NAT: enabled
-FUSE:        enabled
-```
-**→ 阶段 1 的 LXC 方案完全可行**
-
-## 反制运营商手段
-
-| 手段 | 做法 | 效果 |
-|---|---|---|
-| 删 TR069 | 移除 `1_TR069_VOICE_R_VID_46` | 无法远程管理 |
-| 改 ACS 地址 | 改 psi 里的 TR069 URL | 假响应 ITMS |
-| 自建 DNS | AdGuard Home | 防劫持 |
-| 关 SNMP | 停 snmpd | 防探测 |
-| 自定义 PPPoE | 自己拨号 | 绕过拨号限制 |
-| 改 SN | CFE otpcfg | 换机不受限 |
-
-**注意**：GPON 物理层（PLOAM 注册）绕不开，业务层完全自主。
-
-## 免责声明
-
-本仓库仅用于**自有设备**的技术研究与学习。所有数据采集自本人合法拥有的设备。
+本项目所有代码与文档仅用于**个人合法自有设备**的技术研究与学习。刷写嵌入式固件存在一定风险，请务必先完整备份自己的 `mtd2`/`mtd3`/`mtd4` 分区再操作。

@@ -1,0 +1,177 @@
+#!/bin/sh /etc/rc.common
+START=45
+
+EXP=/lib/modules/4.1.51/extra
+KD=/lib/modules/4.1.51/kernel
+NF=/lib/modules/4.1.51/netfilter
+LOG=/var/log/bcm-load.log
+
+L() {
+	M="$1"
+	[ -f "$M" ] || { echo "[bcm] MISSING $M" >> $LOG; return 1; }
+	out=$(insmod "$M" 2>&1); rc=$?
+	[ -n "$out" ] && echo "$out" >> $LOG
+	if [ $rc -eq 0 ]; then echo "[bcm] OK $(basename $M)" >> $LOG
+	else echo "[bcm] FAIL $(basename $M) rc=$rc" >> $LOG; fi
+	return $rc
+}
+
+start() {
+	mkdir -p /var/log; : > $LOG
+	echo '[bcm] ===== start (owrt_v13 / 21.02.7 zh-cn) =====' | tee -a $LOG
+
+	# --- /data (JFFS2, never overwrite with tmpfs) ---
+	mkdir -p /data 2>/dev/null
+	if ! grep -q ' /data ' /proc/mounts; then
+		mount -t jffs2 /dev/mtdblock2 /data 2>/dev/null \
+			|| mount -t tmpfs -o size=8M tmpfs /data 2>/dev/null
+	fi
+	mkdir -p /data/owrt/etc_config /data/owrt/dropbear 2>/dev/null
+	if ! grep -q ' /etc/config ' /proc/mounts; then
+		mount --bind /data/owrt/etc_config /etc/config 2>/dev/null
+	fi
+	touch /data/scratchpad 2>/dev/null && echo '[bcm] /data OK' | tee -a $LOG
+
+	# --- RDPA Core ---
+	L $EXP/bdmf.ko || return 1
+	L $EXP/bcm_pondrv.ko
+	L $EXP/rdpa_gpl.ko
+	L $EXP/rdpa_gpl_ext.ko
+	L $EXP/rdpa.ko
+	L $EXP/rdpa_usr.ko
+	L $EXP/rdpa_mw.ko
+	L $EXP/bcmbrfp.ko
+	L $EXP/chipinfo.ko
+	L $EXP/rdpa_cmd.ko
+	L $EXP/pktflow.ko
+
+	# --- bcm_enet ---
+	L $EXP/bcm_enet.ko
+	L $EXP/pktrunner.ko
+	L $EXP/bcmmcast.ko
+
+	# --- wlcsm / PCIe / wfd ---
+	L $EXP/wlcsm.ko
+	L $EXP/bcm_pcie_hcd.ko
+	L $EXP/wfd.ko
+
+	# --- USB Host + Storage ---
+	for m in ehci-hcd ehci-platform ehci-pci ohci-hcd ohci-platform ohci-pci xhci-hcd xhci-plat-hcd; do
+		L $KD/drivers/usb/host/$m.ko
+	done
+	L $EXP/bcm_usb.ko
+	L $KD/drivers/usb/class/usblp.ko
+	L $KD/drivers/usb/storage/usb-storage.ko
+	L $KD/drivers/usb/storage/uas.ko
+
+	# --- bcmvlan & keepalive ---
+	L $EXP/bcmvlan.ko
+	L $EXP/pwrmngtd.ko
+	L $EXP/i2s.ko
+
+	# --- Device nodes ---
+	[ -e /dev/pwrmngt ]       || mknod /dev/pwrmngt       c 3000 0 2>/dev/null
+	[ -e /dev/fcache ]        || mknod /dev/fcache        c 3002 0 2>/dev/null
+	[ -e /dev/bcmarl ]        || mknod /dev/bcmarl        c 3005 0 2>/dev/null
+	[ -e /dev/chipinfo ]      || mknod /dev/chipinfo      c 3006 0 2>/dev/null
+	[ -e /dev/pktrunner ]     || mknod /dev/pktrunner     c 3009 0 2>/dev/null
+	[ -e /dev/laser_dev ]     || mknod /dev/laser_dev     c 3014 0 2>/dev/null
+	[ -e /dev/opticaldetect ] || mknod /dev/opticaldetect c 3020 0 2>/dev/null
+	[ -e /dev/bdmf_shell ]    || mknod /dev/bdmf_shell    c 3021 0 2>/dev/null
+	[ -e /dev/bcmvlan ]       || mknod /dev/bcmvlan       c 3023 0 2>/dev/null
+	[ -e /dev/bcmtm ]         || mknod /dev/bcmtm         c 3027 0 2>/dev/null
+	[ -e /dev/bcm ]           || mknod /dev/bcm           c 3031 0 2>/dev/null
+	[ -e /dev/bcmrdpa ]       || mknod /dev/bcmrdpa       c 3037 0 2>/dev/null
+	[ -e /dev/blog ]          || mknod /dev/blog          c 3038 0 2>/dev/null
+	[ -e /dev/wantypedetect ] || mknod /dev/wantypedetect c 3040 0 2>/dev/null
+	echo '[bcm] nodes created' | tee -a $LOG
+
+	# --- bdmf session ---
+	if [ -x /usr/sbin/bdmf_shell ]; then
+		SID=$(/usr/sbin/bdmf_shell -c init 2>/dev/null | tail -1 | tr -dc '0-9')
+		echo "[bcm] bdmf session = $SID" | tee -a $LOG
+		[ -n "$SID" ] && echo "$SID" > /var/bdmf_sh_id
+	fi
+
+	# --- br0 + LAN ports (respect optional eth3 WAN split) ---
+	WAN_DEV=$(uci -q get network.wan.device 2>/dev/null)
+	ip link set bcmsw down 2>/dev/null
+	for i in eth0 eth1 eth2 eth3; do ip link set $i up 2>/dev/null; done
+	ip link add name br0 type bridge 2>/dev/null || brctl addbr br0 2>/dev/null
+	for i in eth0 eth1 eth2 eth3; do
+		[ "$i" = "$WAN_DEV" ] && continue
+		[ -e /sys/class/net/$i ] && brctl addif br0 $i 2>/dev/null
+	done
+	ip link set br0 up 2>/dev/null
+	ip link set br0 allmulticast on 2>/dev/null
+	ip addr flush dev eth0 2>/dev/null
+	ip addr replace 192.168.1.1/24 dev br0 2>/dev/null
+	echo 0 > /sys/class/net/br0/bridge/stp_state 2>/dev/null
+	echo "[bcm] br0 = 192.168.1.1/24 (wan_dev=${WAN_DEV:-none})" | tee -a $LOG
+
+	# --- RDPA ingress_filter x8 + CPU RX queue 3 + TM 8-queue ---
+	SID=$(cat /var/bdmf_sh_id 2>/dev/null | tr -dc '0-9')
+	[ -n "$SID" ] || SID=$(bdmf_shell -c init 2>/dev/null | tail -1 | tr -dc '0-9')
+	IFATTRS='{ingress_filter[etype_arp]={enabled=yes,action=host},ingress_filter[bcast]={enabled=yes,action=host},ingress_filter[dhcp]={enabled=yes,action=host},ingress_filter[igmp]={enabled=yes,action=host},ingress_filter[mld]={enabled=yes,action=host},ingress_filter[etype_udef_0]={enabled=yes,action=host},ingress_filter[etype_udef_3]={enabled=yes,action=host},ingress_filter[etype_802_1ag_cfm]={enabled=yes,action=host}}'
+	for p in lan0 lan1 lan2 lan3; do
+		[ -n "$SID" ] && bdmf_shell -c "$SID" -cmd "/b/c port/index=$p $IFATTRS" 2>/dev/null
+	done
+	echo '[bcm] ingress_filter x8 on lan0..3' | tee -a $LOG
+	[ -n "$SID" ] && bdmf_shell -c "$SID" -cmd '/b/c cpu/index=host int_enabled[3]=yes' 2>/dev/null
+	for i in eth0 eth1 eth2 eth3; do
+		tmctl porttminit --devtype 0 --if $i --flag 1 --numqueues 8 2>/dev/null
+	done
+	echo '[bcm] tmctl 8-queue x4' | tee -a $LOG
+
+	# --- USB shared-network drivers ---
+	for m in mii usbnet cdc_ether rndis_host cdc_ncm; do
+		L $EXP/$m.ko
+	done
+	echo '[bcm] usbnet drivers x5 loaded' | tee -a $LOG
+
+	# --- Netfilter/NAT 4.1.51 modules (skip built-in x_tables) ---
+	for m in \
+		nf_defrag_ipv4 nf_conntrack nf_conntrack_ipv4 nf_conntrack_ftp \
+		nf_nat nf_nat_ipv4 nf_nat_masquerade_ipv4 nf_nat_redirect \
+		nf_reject_ipv4 nf_log_common \
+		ip_tables iptable_filter iptable_nat iptable_mangle iptable_raw \
+		ipt_MASQUERADE ipt_REJECT \
+		xt_state xt_conntrack xt_tcpudp xt_TCPMSS xt_comment \
+		xt_limit xt_mac xt_multiport xt_mark xt_nat xt_LOG; do
+		L $NF/$m.ko
+	done
+	echo '[bcm] netfilter modules loaded' | tee -a $LOG
+
+	# --- Dual-band WiFi ---
+	if [ -x /usr/sbin/start-wifi.sh ]; then
+		/usr/sbin/start-wifi.sh >>$LOG 2>&1
+		echo '[bcm] wifi wl0/wl1 started' | tee -a $LOG
+	fi
+
+	# --- Sync OpenWrt network/firewall/dnsmasq/dropbear/uhttpd ---
+	ubus call network reload >/dev/null 2>&1
+	sleep 1
+	WAN_DEV=$(uci -q get network.wan.device 2>/dev/null)
+	for i in eth0 eth1 eth2 eth3 wl0 wl1; do
+		[ "$i" = "$WAN_DEV" ] && continue
+		[ -e /sys/class/net/$i ] && brctl addif br0 $i 2>/dev/null
+	done
+	ip link set br0 up 2>/dev/null
+	ip link set br0 allmulticast on 2>/dev/null
+	ip addr show dev br0 2>/dev/null | grep -q '192.168.1.1' || ip addr add 192.168.1.1/24 dev br0 2>/dev/null
+
+	/etc/init.d/firewall restart >>$LOG 2>&1 || fw3 -q restart >>$LOG 2>&1
+	/etc/init.d/dnsmasq restart >>$LOG 2>&1
+
+	if ! netstat -lnt 2>/dev/null | grep -q ':22 '; then
+		/etc/init.d/dropbear restart >>$LOG 2>&1 || {
+			[ -f /data/owrt/dropbear/dropbear_rsa_host_key ] || dropbearkey -t rsa -f /data/owrt/dropbear/dropbear_rsa_host_key >/dev/null 2>&1
+			dropbear -r /data/owrt/dropbear/dropbear_rsa_host_key -p 22 2>/dev/null
+		}
+	fi
+	if ! netstat -lnt 2>/dev/null | grep -q ':80 '; then
+		/etc/init.d/uhttpd restart >>$LOG 2>&1
+	fi
+
+	echo '[bcm] ===== done =====' | tee -a $LOG
+}
