@@ -2,7 +2,7 @@ diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts b/arch/a
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,411 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * Tianyi TEWA-1000G (Broadcom BCM6856 / TY968560D9CT) Device Tree
@@ -23,14 +23,14 @@ new file mode 100644
 +
 +/ {
 +	model = "Tianyi TEWA-1000G (BCM6856)";
-+	compatible = "scty,tewa-1000g", "brcm,bcm6856", "brcm,bcmbca";
++	compatible = "tianyi,tewa-1000g", "brcm,bcm6856", "brcm,bcmbca";
 +
 +	aliases {
 +		serial0 = &uart0;
 +	};
 +
 +	chosen {
-+		bootargs = "earlycon console=ttyS0,115200n8 ignore_loglevel loglevel=8";
++		bootargs = "coherent_pool=4M cpuidle_sysfs_switch pci=pcie_bus_safe ubi.mtd=rootfs ubi.block=0,rootfs root=/dev/ubiblock0_0 rootfstype=squashfs rootwait earlycon console=ttyS0,115200n8 ignore_loglevel loglevel=8";
 +		stdout-path = "serial0:115200n8";
 +	};
 +
@@ -64,8 +64,8 @@ new file mode 100644
 +		 * these pages to the buddy allocator, or the Runner would DMA into
 +		 * recycled memory and the driver would read freed pages.
 +		 */
-+		cfe_rx_ring: reserved@11aa000 {
-+			reg = <0x0 0x011aa000 0x0 0x00216000>; /* 2.125 MiB */
++		xrdp_cfe_pool: xrdp-cfe-pool@01000000 {
++			reg = <0x0 0x01000000 0x0 0x01000000>; /* 16 MiB 0x01000000..0x02000000 */
 +			no-map;
 +		};
 +
@@ -378,7 +378,12 @@ new file mode 100644
 +		#address-cells = <1>;
 +		#size-cells = <1>;
 +
-+		/* All partitions marked read-only during Milestone 1 RAM-boot bringup */
++		/*
++		 * nvram / saf / data stay read-only: nvram holds the factory MAC
++		 * and wlan calibration, and we never want to touch it.
++		 * rootfs and rootfs_update are writable so the UBI rootfs_data
++		 * overlay (config + apk add) survives a reboot.
++		 */
 +		partition@0 {
 +			label = "nvram";
 +			reg = <0x00000000 0x00100000>;
@@ -388,13 +393,11 @@ new file mode 100644
 +		partition@100000 {
 +			label = "rootfs_update";
 +			reg = <0x00100000 0x03d00000>;
-+			read-only;
 +		};
 +
 +		partition@3e00000 {
 +			label = "rootfs";
 +			reg = <0x03e00000 0x03d00000>;
-+			read-only;
 +		};
 +
 +		partition@7b00000 {
@@ -412,9 +415,12 @@ new file mode 100644
 +
 +};
 diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
-@@ -10,4 +10,5 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -10,5 +10,6 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
  				bcm963158.dtb \
  				bcm96858.dtb \
  				bcm963146.dtb \
-+				bcm96856.dtb bcm6856-tewa-1000g.dtb \
+ 				bcm96856.dtb \
++				bcm6856-tewa-1000g.dtb \
  				bcm96813.dtb

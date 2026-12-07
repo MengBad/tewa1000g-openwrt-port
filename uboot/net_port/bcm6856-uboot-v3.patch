@@ -1,0 +1,625 @@
+diff --git a/arch/arm/dts/bcm96856-u-boot.dtsi b/arch/arm/dts/bcm96856-u-boot.dtsi
+--- a/arch/arm/dts/bcm96856-u-boot.dtsi	1970-01-01 00:00:00.000000000 +0000
++++ b/arch/arm/dts/bcm96856-u-boot.dtsi	2026-12-07 10:58:25.763829459 +0000
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * TEWA-1000G (BCM6856 / BCM96856) U-Boot overlay.
++ *
++ * Three things the upstream reference DTS gets wrong for this board:
++ *   - memory is 512 MiB, not 128 MiB, and U-Boot itself is loaded at
++ *     0x10000000 by the CFE (TEXT_BASE == 0x10000000);
++ *   - there is no GPIO controller node at all on bcm6856, so the Reset
++ *     key cannot be read (bcm4908.dtsi has the same block at 0x500/0x528);
++ *   - the XRDP ethernet controller has no node.
++ */
++
++/ {
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x0 0x0 0x20000000>;
++	};
++
++	aliases {
++		ethernet0 = &xrdp_eth;
++	};
++
++	xrdp_eth: ethernet@82c40000 {
++		compatible = "brcm,bcm6856-xrdp-eth";
++		reg = <0x0 0x82c40000 0x0 0x00100000>;
++		status = "okay";
++	};
++};
++
++&{/bus@ff800000} {
++	gpio0: gpio-controller@500 {
++		compatible = "brcm,bcm6345-gpio";
++		reg-names = "dirout", "dat";
++		reg = <0x500 0x28>, <0x528 0x28>;
++		#gpio-cells = <2>;
++		gpio-controller;
++	};
++};
+diff --git a/arch/arm/mach-bcmbca/bcm6856/mmu_table.c b/arch/arm/mach-bcmbca/bcm6856/mmu_table.c
+--- a/arch/arm/mach-bcmbca/bcm6856/mmu_table.c	2025-10-06 19:13:09.000000000 +0000
++++ b/arch/arm/mach-bcmbca/bcm6856/mmu_table.c	2026-12-07 10:58:25.763724777 +0000
+@@ -14,6 +14,25 @@
+ 						PTE_BLOCK_INNER_SHARE
+ 		},
+ 		{
++				/*
++				 * XRDP core0/core2, Runner global registers,
++				 * UNIMAC, MIB counters and the DMA/RQ blocks
++				 * all live inside this 32 MiB window:
++				 *   0x82c00000  Runner core0
++				 *   0x82c40000  Runner core2 (CFE TX ring)
++				 *   0x82d00000  Runner global
++				 *   0x82da0000  UNIMAC + MIB
++				 *   0x83064000  DMA0
++				 *   0x83080000  RQ0
++				 */
++				.virt = 0x82000000UL,
++				.phys = 0x82000000UL,
++				.size = 0x02000000UL,
++				.attrs = PTE_BLOCK_MEMTYPE(MT_DEVICE_NGNRNE) |
++						PTE_BLOCK_NON_SHARE |
++						PTE_BLOCK_PXN | PTE_BLOCK_UXN
++		},
++		{
+ 				/* SoC peripheral */
+ 				.virt = 0xff800000UL,
+ 				.phys = 0xff800000UL,
+diff --git a/board/broadcom/bcmbca/board.c b/board/broadcom/bcmbca/board.c
+--- a/board/broadcom/bcmbca/board.c	2025-10-06 19:13:09.000000000 +0000
++++ b/board/broadcom/bcmbca/board.c	2026-12-07 11:05:13.749640324 +0000
+@@ -4,6 +4,13 @@
+  */
+ 
+ #include <fdtdec.h>
++#if defined(CONFIG_TARGET_BCM96856)
++#include <asm/io.h>
++#include <env.h>
++#include <linux/delay.h>
++#include <vsprintf.h>
++#endif
++
+ 
+ int dram_init(void)
+ {
+@@ -27,3 +34,87 @@
+ __weak void reset_cpu(void)
+ {
+ }
++
++#if defined(CONFIG_TARGET_BCM96856)
++
++/*
++ * TEWA-1000G Reset key.
++ *
++ * The stock CFE and the vendor Linux tree never expose which SoC pin the
++ * Reset button sits on, and bcm6856.dtsi has no GPIO controller at all, so
++ * the pin cannot simply be hardcoded.  Two mechanisms are provided:
++ *
++ *   reset_gpio=<pin>      read pin <pin> of the 0xff800528 data register
++ *   reset_gpio_act=0|1    0 = pressed reads 0 (default), 1 = pressed reads 1
++ *
++ * With reset_gpio unset the code prints the raw data register once and does
++ * nothing, which is exactly what a first bring-up boot needs: press the key,
++ * read the log, then set the variable.
++ */
++static unsigned long tewa_gpio_data(void)
++{
++	return readl((const volatile void *)(uintptr_t)0xff800528UL);
++}
++
++static unsigned long tewa_gpio_dir(void)
++{
++	return readl((const volatile void *)(uintptr_t)0xff800500UL);
++}
++
++static int tewa_reset_key_pressed(void)
++{
++	const char *pin_s = env_get("reset_gpio");
++	unsigned long pin, act, d1, d2, dir;
++
++	if (!pin_s || !*pin_s) {
++		printf("[TEWA-1000G] Reset key: unpinned. GPIO dir=0x%08lx data=0x%08lx\n",
++		       tewa_gpio_dir(), tewa_gpio_data());
++		printf("[TEWA-1000G] Reset key: hold the button, note which bit moves, then set reset_gpio=<pin>\n");
++		return 0;
++	}
++
++	pin = simple_strtoul(pin_s, NULL, 0);
++	act = env_get_ulong("reset_gpio_act", 10, 0);
++	if (pin > 31) {
++		printf("[TEWA-1000G] Reset key: reset_gpio=%lu out of range\n", pin);
++		return 0;
++	}
++
++	dir = tewa_gpio_dir();
++	/* Force the pin to input: 0 in the direction register means input. */
++	if (dir & (1UL << pin)) {
++		writel(dir & ~(1UL << pin),
++		       (volatile void *)(uintptr_t)0xff800500UL);
++	}
++
++	d1 = (tewa_gpio_data() >> pin) & 1UL;
++	mdelay(30);
++	d2 = (tewa_gpio_data() >> pin) & 1UL;
++
++	printf("[TEWA-1000G] Reset key: pin=%lu act=%lu read=%lu/%lu dir=0x%08lx\n",
++	       pin, act, d1, d2, dir);
++
++	if (d1 != d2)
++		return 0;		/* bouncing, treat as released */
++
++	return act ? (int)d1 : (int)!d1;
++}
++
++int board_late_init(void)
++{
++	if (!tewa_reset_key_pressed())
++		return 0;
++
++	printf("[TEWA-1000G] Reset button pressed -> entering recovery\n");
++	printf("[TEWA-1000G] tftp server %s, load 0x02000000 then bootm, nothing is written\n",
++	       env_get("serverip") ? env_get("serverip") : "unset");
++
++	env_set("bootdelay", "10");
++	env_set("bootcmd",
++		"echo [TEWA-1000G] recovery: dhcp; tftpboot 0x02000000 image.itb; bootm 0x02000000");
++	env_set("bootargs",
++		"console=ttyS0,115200 earlycon=uart8250,mmio32,0xff800640");
++
++	return 0;
++}
++#endif
+diff --git a/configs/bcm96856_defconfig b/configs/bcm96856_defconfig
+--- a/configs/bcm96856_defconfig	2025-10-06 19:13:09.000000000 +0000
++++ b/configs/bcm96856_defconfig	2026-12-07 11:05:41.378668599 +0000
+@@ -1,21 +1,22 @@
+ CONFIG_ARM=y
+ CONFIG_COUNTER_FREQUENCY=50000000
+ CONFIG_ARCH_BCMBCA=y
+-CONFIG_TEXT_BASE=0x01000000
++CONFIG_TEXT_BASE=0x10000000
+ CONFIG_SYS_MALLOC_LEN=0x2000000
+ CONFIG_SYS_MALLOC_F_LEN=0x8000
+ CONFIG_BCM6856=y
+ CONFIG_TARGET_BCM96856=y
+-CONFIG_NR_DRAM_BANKS=2
++CONFIG_NR_DRAM_BANKS=1
+ CONFIG_HAS_CUSTOM_SYS_INIT_SP_ADDR=y
+-CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x2000000
++CONFIG_CUSTOM_SYS_INIT_SP_ADDR=0x11000000
+ CONFIG_DEFAULT_DEVICE_TREE="broadcom/bcmbca/bcm96856"
+-CONFIG_SYS_LOAD_ADDR=0x01000000
+-CONFIG_IDENT_STRING=" Broadcom BCM6856"
++CONFIG_SYS_LOAD_ADDR=0x10000000
++CONFIG_IDENT_STRING=" Broadcom BCM6856 TEWA-1000G"
+ CONFIG_ENV_VARS_UBOOT_CONFIG=y
+ CONFIG_OF_STDOUT_VIA_ALIAS=y
+ CONFIG_DISPLAY_BOARDINFO_LATE=y
+ # CONFIG_BOARD_INIT is not set
++CONFIG_BOARD_LATE_INIT=y
+ CONFIG_HUSH_PARSER=y
+ CONFIG_CMD_NAND=y
+ CONFIG_CMD_CACHE=y
+@@ -26,3 +27,22 @@
+ CONFIG_MTD_RAW_NAND=y
+ CONFIG_NAND_BRCMNAND=y
+ CONFIG_NAND_BRCMNAND_BCMBCA=y
++
++# Driver model
++CONFIG_DM=y
++CONFIG_DM_GPIO=y
++CONFIG_BCM6345_GPIO=y
++
++# Network
++# host tool needs gnutls, not needed for a plain network bootloader
++# CONFIG_TOOLS_MKEFICAPSULE is not set
++CONFIG_NET=y
++CONFIG_DM_ETH=y
++CONFIG_BCM6856_XRDP_ETH=y
++CONFIG_CMD_NET=y
++CONFIG_CMD_PING=y
++CONFIG_CMD_TFTPBOOT=y
++CONFIG_CMD_DHCP=y
++CONFIG_NET_RANDOM_ETHADDR=y
++CONFIG_PROT_TCP=y
++CONFIG_PROT_UDP=y
+diff --git a/drivers/net/Kconfig b/drivers/net/Kconfig
+--- a/drivers/net/Kconfig	2025-10-06 19:13:09.000000000 +0000
++++ b/drivers/net/Kconfig	2026-12-07 10:58:25.763541791 +0000
+@@ -1081,3 +1081,12 @@
+ 	  SoCs.
+ 
+ endif # NETDEVICES
++
++config BCM6856_XRDP_ETH
++	bool "Broadcom BCM6856 XRDP CPU-TX ethernet"
++	depends on BCM6856 && DM_ETH
++	help
++	  Re-use the CPU-TX descriptor ring that the CFE bootloader left
++	  behind in the Runner core and send frames by flipping the
++	  0x82c00800 handshake word.  Enables tftpboot/ping over the
++	  10G/2.5G XRDP port on BCM6856 based CPE boards.
+diff --git a/drivers/net/Makefile b/drivers/net/Makefile
+--- a/drivers/net/Makefile	2025-10-06 19:13:09.000000000 +0000
++++ b/drivers/net/Makefile	2026-12-07 10:58:25.763647734 +0000
+@@ -110,3 +110,4 @@
+ obj-y += phy/
+ obj-y += qe/
+ obj-y += ti/
++obj-$(CONFIG_BCM6856_XRDP_ETH) += bcm6856_xrdp.o
+diff --git a/drivers/net/bcm6856_xrdp.c b/drivers/net/bcm6856_xrdp.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/bcm6856_xrdp.c
+@@ -0,0 +1,366 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Broadcom BCM6856 / BCM96856 (TEWA-1000G) XRDP CPU-TX Ethernet driver.
++ *
++ * v3.0: exact port of the Linux 6.12 "0% packet loss" TX protocol:
++ *   - 8-slot OWN sync at start (GTPKT % 8)
++ *   - per-slot 2048B DMA-coherent frame buffer, flush_dcache_range
++ *   - len padded to >= 60 B
++ *   - four BE-written descriptor words (w2=0x14001000, w3=0x20000000,
++ *     w1=((phys&0x3ffff)<<14)|len, w0=(phys>>18)&0x3fffff)
++ *   - writew(0x000c, pd+0)   == ((0x30+port0)<<6), the proven control fix
++ *   - OWN spin-wait (readb(pd+0)&0x80), then writeb(0x8c, pd+0)
++ *   - handshake doorbell flip at 0x82c00800
++ *   - RX recycle never clears w0 (writes rest w1/w2/w3 only)
++ *
++ * The CFE bootloader leaves the Runner microcode running and has already
++ * created the CPU-TX ring, the CPU-RX ring and the SBPM/PSRAM pools. U-Boot
++ * reuses exactly what CFE built; no XRDP re-init and no Flash access.
++ */
++
++#include <cpu_func.h>
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <env.h>
++#include <malloc.h>
++#include <miiphy.h>
++#include <net.h>
++#include <vsprintf.h>
++#include <asm/io.h>
++#include <linux/byteorder/generic.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++
++/* ---- XRDP / Runner register map ------------------------------------- */
++#define XRDP_CORE0_PHYS		0x82c00000UL
++#define XRDP_CORE2_PHYS		0x82c40000UL
++#define XRDP_GLOBAL_PHYS	0x82d00000UL
++#define XRDP_MIB_PHYS		0x82da8000UL
++
++#define XRDP_TX_PD_OFF		0x780	/* core2 + 0x780 == 0x82c40780 */
++#define XRDP_PD_SLOTS		8
++#define XRDP_PD_SZ		16
++
++#define XRDP_HS_OFF		0x800	/* core0 + 0x800 == 0x82c00800 */
++#define XRDP_HS_A		0x01000010U
++#define XRDP_HS_B		0x01000030U
++#define XRDP_GLOBAL_WAKEUP_OFF	0x004
++#define XRDP_MIB_GTPKT_OFF	0x0a8	/* 0x82da80a8 */
++
++/* BE-written descriptor constants (LE readl sees 0x00100014 / 0x00000020). */
++#define CFE_PD_W2_CONST		0x14001000U
++#define CFE_PD_W3_CONST		0x20000000U
++#define CFE_PD_LEN_MAX		0x3fffU
++#define CFE_PD_ADDR_HI_MASK	0x003fffffU
++#define CFE_PD_CTRL		0x000cU	/* ((0x30+port0)<<6) LE16 image at pd+0..1 */
++#define CFE_PD_OWN		0x80U
++#define CFE_PD_PUBLISH		0x8cU	/* OWN(0x80) | ctrl(0x0c) */
++#define CFE_PD_BUF_SZ		2048U
++
++/* ---- CPU-RX ring left behind by CFE -------------------------------- */
++#define XRDP_RX_RING_PHYS	0x0127e4c0UL
++#define XRDP_RX_ENTRIES		1024
++#define XRDP_RX_ENTRY_SZ	16
++#define XRDP_RX_LEN_MAX		1600
++#define XRDP_RX_POOL_PHYS	0x011aa000UL
++#define XRDP_RX_POOL_SIZE	0x216000UL
++#define XRDP_FPM_POOL_PHYS	0x0e000000UL
++#define XRDP_FPM_POOL_SIZE	0x02000000UL
++
++#define XRDP_TX_LEN_MAX		1600
++#define XRDP_TX_LEN_MIN		60
++
++/* 8 independent 2 KiB frame buffers (one per PD slot), DMA-coherent. */
++static u8 xrdp_tx_frame[XRDP_PD_SLOTS][CFE_PD_BUF_SZ] __aligned(ARCH_DMA_MINALIGN);
++
++struct bcm6856_xrdp_priv {
++	bool tx_dumped;
++	u32 tx_hs_state;
++	u32 tx_slot_idx;
++	u32 tx_ingress;
++	u32 tx_w0_last;
++
++	/* RX rest fingerprint */
++	bool rx_have_rest;
++	u32 rx_rest_w0, rx_rest_w1, rx_rest_w2, rx_rest_w3;
++	u32 rx_idx;
++	u32 rx_dumped;
++	uchar rx_pkt[XRDP_RX_LEN_MAX + 32] __aligned(ARCH_DMA_MINALIGN);
++};
++
++static void __iomem *xrdp_core0(void) { return (void __iomem *)XRDP_CORE0_PHYS; }
++static void __iomem *xrdp_core2(void) { return (void __iomem *)XRDP_CORE2_PHYS; }
++static void __iomem *xrdp_global(void) { return (void __iomem *)XRDP_GLOBAL_PHYS; }
++static void __iomem *xrdp_mib(void) { return (void __iomem *)XRDP_MIB_PHYS; }
++
++static u32 xrdp_gtpkt(void) { return readl(xrdp_mib() + XRDP_MIB_GTPKT_OFF); }
++static u32 xrdp_hs_read(void) { return readl(xrdp_core0() + XRDP_HS_OFF); }
++
++static void xrdp_hs_flip(struct bcm6856_xrdp_priv *priv)
++{
++	u32 cur = xrdp_hs_read();
++	u32 nv = (cur == XRDP_HS_A) ? XRDP_HS_B : XRDP_HS_A;
++
++	writel(nv, xrdp_core0() + XRDP_HS_OFF);
++	mb();
++	priv->tx_hs_state = nv;
++}
++
++static void xrdp_wr_be32(void __iomem *p, u32 v) { writel(cpu_to_be32(v), p); }
++
++static void xrdp_dump_raw_slots(void)
++{
++	void __iomem *pd = xrdp_core2() + XRDP_TX_PD_OFF;
++	int i;
++
++	printf("XRDP v3 RAW ring@82c40780: handshake@82c00800=%08x GTPKT=%08x\n",
++	       xrdp_hs_read(), xrdp_gtpkt());
++	for (i = 0; i < XRDP_PD_SLOTS; i++) {
++		void __iomem *e = pd + i * XRDP_PD_SZ;
++		printf("XRDP v3 slot%d: %08x %08x %08x %08x\n", i,
++		       readl(e + 0), readl(e + 4), readl(e + 8), readl(e + 12));
++	}
++}
++
++/* 8-slot sync: locate the Runner's current polling slot from GTPKT. */
++static void xrdp_sync_tx_slot(struct bcm6856_xrdp_priv *priv)
++{
++	u32 g = xrdp_gtpkt();
++	priv->tx_slot_idx = g & (XRDP_PD_SLOTS - 1);
++	printf("XRDP v3: 8-slot sync GTPKT=%08x -> tx_slot=%u\n", g, priv->tx_slot_idx);
++}
++
++/* ---- TX (the proven 0%-loss protocol) -------------------------------- */
++static void xrdp_tx_publish_cfe(struct bcm6856_xrdp_priv *priv, const void *data,
++				u32 data_len, u32 len)
++{
++	u32 slot = priv->tx_slot_idx & (XRDP_PD_SLOTS - 1);
++	void __iomem *pd = xrdp_core2() + XRDP_TX_PD_OFF + slot * XRDP_PD_SZ;
++	u8 *frame = xrdp_tx_frame[slot];
++	u32 phys = (u32)(uintptr_t)frame;
++	u32 w0, w1;
++	int spin;
++
++	if (len > CFE_PD_LEN_MAX)
++		len = CFE_PD_LEN_MAX;
++	if (len < XRDP_TX_LEN_MIN)
++		len = XRDP_TX_LEN_MIN;	/* <60 B padded to 60 */
++	if (data_len > len)
++		data_len = len;
++
++	memset(frame, 0, len);
++	memcpy(frame, data, data_len);
++	flush_dcache_range((unsigned long)(uintptr_t)frame,
++			   (unsigned long)(uintptr_t)frame + CFE_PD_BUF_SZ);
++
++	w1 = ((phys & 0x3ffffU) << 14) | (len & CFE_PD_LEN_MAX);
++	w0 = (phys >> 18) & CFE_PD_ADDR_HI_MASK;
++
++	/* Never overwrite a slot the Runner still owns. */
++	for (spin = 0; (readb(pd + 0) & CFE_PD_OWN) && spin < 1000; spin++)
++		udelay(1);
++
++	/* Four descriptor words, big-endian written. */
++	xrdp_wr_be32(pd + 12, CFE_PD_W3_CONST);
++	xrdp_wr_be32(pd + 8,  CFE_PD_W2_CONST);
++	xrdp_wr_be32(pd + 4,  w1);
++	xrdp_wr_be32(pd + 0,  w0);
++
++	/* v0.14 key fix: strh the LE16 control image into pd+0..1. */
++	writew(CFE_PD_CTRL, pd + 0);
++	mb();
++
++	/* Publish: OWN(0x80) | ctrl(0x0c) == 0x8c at byte 0. */
++	writeb(CFE_PD_PUBLISH, pd + 0);
++	mb();
++	priv->tx_w0_last = readl(pd + 0);
++
++	xrdp_hs_flip(priv);
++
++	priv->tx_slot_idx = (slot + 1) & (XRDP_PD_SLOTS - 1);
++	priv->tx_ingress++;
++
++	if (!priv->tx_dumped) {
++		priv->tx_dumped = true;
++		printf("XRDP v3 TX: len=%u slot=%u phys=%08x w0=%08x w1=%08x ctrl=%04x own=%02x GTPKT=%08x\n",
++		       len, slot, phys, w0, w1, CFE_PD_CTRL, CFE_PD_PUBLISH,
++		       xrdp_gtpkt());
++		xrdp_dump_raw_slots();
++	}
++}
++
++/* ---- RX ------------------------------------------------------------ */
++static u32 xrdp_rx_entry_off(u32 i) { return XRDP_RX_RING_PHYS + i * XRDP_RX_ENTRY_SZ; }
++
++static void xrdp_rx_fingerprint(struct bcm6856_xrdp_priv *priv)
++{
++	u32 matches = 0, i;
++
++	priv->rx_rest_w0 = readl((void __iomem *)(uintptr_t)xrdp_rx_entry_off(0) + 0);
++	priv->rx_rest_w1 = readl((void __iomem *)(uintptr_t)xrdp_rx_entry_off(0) + 4);
++	priv->rx_rest_w2 = readl((void __iomem *)(uintptr_t)xrdp_rx_entry_off(0) + 8);
++	priv->rx_rest_w3 = readl((void __iomem *)(uintptr_t)xrdp_rx_entry_off(0) + 12);
++
++	for (i = 0; i < XRDP_RX_ENTRIES; i++) {
++		void __iomem *e = (void __iomem *)(uintptr_t)xrdp_rx_entry_off(i);
++		if (readl(e + 4) == priv->rx_rest_w1 &&
++		    readl(e + 8) == priv->rx_rest_w2 &&
++		    readl(e + 12) == priv->rx_rest_w3)
++			matches++;
++	}
++	priv->rx_have_rest = (matches * 2 > XRDP_RX_ENTRIES);
++	priv->rx_idx = 0;
++	printf("XRDP RX ring@0127e4c0: %u/%u empty, fingerprint=%s (%08x %08x %08x %08x)\n",
++	       matches, XRDP_RX_ENTRIES, priv->rx_have_rest ? "yes" : "no",
++	       priv->rx_rest_w0, priv->rx_rest_w1, priv->rx_rest_w2, priv->rx_rest_w3);
++}
++
++static const u8 *xrdp_rx_resolve(u32 paddr, u32 need)
++{
++	u32 mask;
++	if (paddr >= XRDP_RX_POOL_PHYS &&
++	    paddr + need <= XRDP_RX_POOL_PHYS + XRDP_RX_POOL_SIZE)
++		return (const u8 *)(uintptr_t)paddr;
++	for (mask = 0x0fffffffU; ; mask >>= 4) {
++		u32 c = paddr & mask;
++		if (c >= XRDP_FPM_POOL_PHYS &&
++		    c + need <= XRDP_FPM_POOL_PHYS + XRDP_FPM_POOL_SIZE)
++			return (const u8 *)(uintptr_t)c;
++		if (!mask) break;
++	}
++	return NULL;
++}
++
++/* ---- DM eth ops ---------------------------------------------------- */
++static int bcm6856_xrdp_start(struct udevice *dev)
++{
++	struct bcm6856_xrdp_priv *priv = dev_get_priv(dev);
++
++	priv->tx_ingress = 0;
++	priv->tx_dumped = false;
++	printf("XRDP v3: reusing CFE CPU-TX ring, no re-init, no Flash access\n");
++	xrdp_dump_raw_slots();
++	printf("XRDP MIB GTPKT=%08x handshake=%08x wakeup@82d00004=%08x\n",
++	       xrdp_gtpkt(), xrdp_hs_read(),
++	       readl(xrdp_global() + XRDP_GLOBAL_WAKEUP_OFF));
++	xrdp_sync_tx_slot(priv);
++	xrdp_rx_fingerprint(priv);
++	return 0;
++}
++
++static void bcm6856_xrdp_stop(struct udevice *dev) { (void)dev; }
++
++static int bcm6856_xrdp_send(struct udevice *dev, void *packet, int length)
++{
++	struct bcm6856_xrdp_priv *priv = dev_get_priv(dev);
++
++	if (length <= 0 || length > XRDP_TX_LEN_MAX) {
++		printf("XRDP: refusing to send %d bytes (limit %u)\n",
++		       length, (u32)XRDP_TX_LEN_MAX);
++		return -EINVAL;
++	}
++	xrdp_tx_publish_cfe(priv, packet, (u32)length, (u32)length);
++	return 0;
++}
++
++static int bcm6856_xrdp_recv(struct udevice *dev, int flags, uchar **packetp)
++{
++	struct bcm6856_xrdp_priv *priv = dev_get_priv(dev);
++	u32 scanned;
++
++	(void)flags;
++	for (scanned = 0; scanned < XRDP_RX_ENTRIES; scanned++) {
++		u32 i = priv->rx_idx;
++		void __iomem *e = (void __iomem *)(uintptr_t)xrdp_rx_entry_off(i);
++		u32 r0, r1, r2, r3, w1, w2, paddr, plen, off;
++		const u8 *src;
++
++		priv->rx_idx = (priv->rx_idx + 1) & (XRDP_RX_ENTRIES - 1);
++		r0 = readl(e + 0);
++		r1 = readl(e + 4);
++		r2 = readl(e + 8);
++		r3 = readl(e + 12);
++
++		if (priv->rx_have_rest && r0 == priv->rx_rest_w0 &&
++		    r1 == priv->rx_rest_w1 && r2 == priv->rx_rest_w2 &&
++		    r3 == priv->rx_rest_w3)
++			continue;
++
++		w1 = be32_to_cpu(r1);
++		w2 = be32_to_cpu(r2);
++		plen = (w1 >> 2) & 0x3fff;
++		off = (w2 >> 6) & 0x7f;
++		if (!(w2 & 0x80000000U)) continue;
++		if (!plen || plen > XRDP_RX_LEN_MAX) continue;
++
++		paddr = be32_to_cpu(r0);
++		src = xrdp_rx_resolve(paddr, off + plen);
++		if (!src) continue;
++
++		invalidate_dcache_range((unsigned long)(uintptr_t)(src + off),
++					(unsigned long)(uintptr_t)(src + off) + plen);
++		memcpy(priv->rx_pkt, src + off, plen);
++
++		if (!priv->rx_dumped) {
++			priv->rx_dumped = 1;
++			printf("XRDP RX: len=%u off=%u phys=%08x dst=%pM src=%pM type=%04x\n",
++			       plen, off, paddr, priv->rx_pkt, priv->rx_pkt + 6,
++			       plen >= 14 ? ((u16)priv->rx_pkt[12] << 8) | priv->rx_pkt[13] : 0);
++		}
++
++		/* Hand the buffer back to the Runner: PRESERVE w0, rewrite rest. */
++		writel(r0, e + 0);	/* never clear w0 */
++		if (priv->rx_have_rest) {
++			writel(priv->rx_rest_w1, e + 4);
++			writel(priv->rx_rest_w2, e + 8);
++			writel(priv->rx_rest_w3, e + 12);
++		}
++		*packetp = priv->rx_pkt;
++		return (int)plen;
++	}
++	return -EAGAIN;
++}
++
++static int bcm6856_xrdp_write_hwaddr(struct udevice *dev)
++{
++	(void)dev;
++	return -ENOSYS;
++}
++
++static const struct eth_ops bcm6856_xrdp_eth_ops = {
++	.start		= bcm6856_xrdp_start,
++	.stop		= bcm6856_xrdp_stop,
++	.send		= bcm6856_xrdp_send,
++	.recv		= bcm6856_xrdp_recv,
++	.write_hwaddr	= bcm6856_xrdp_write_hwaddr,
++};
++
++static int bcm6856_xrdp_probe(struct udevice *dev)
++{
++	struct eth_pdata *pdata = dev_get_plat(dev);
++	static const u8 mac[ARP_HLEN] = { 0xc4, 0xa1, 0x51, 0x0f, 0x16, 0xd2 };
++
++	if (!pdata) return -ENOMEM;
++	if (!is_valid_ethaddr(pdata->enetaddr))
++		memcpy(pdata->enetaddr, mac, ARP_HLEN);
++	printf("XRDP eth v3.0: BCM6856 CPU-TX ring probe (doorbell 0x82c00800)\n");
++	return 0;
++}
++
++static const struct udevice_id bcm6856_xrdp_ids[] = {
++	{ .compatible = "brcm,bcm6856-xrdp-eth" },
++	{ /* sentinel */ }
++};
++
++U_BOOT_DRIVER(bcm6856_xrdp) = {
++	.name		= "bcm6856_xrdp",
++	.id		= UCLASS_ETH,
++	.of_match	= bcm6856_xrdp_ids,
++	.probe		= bcm6856_xrdp_probe,
++	.ops		= &bcm6856_xrdp_eth_ops,
++	.priv_auto	= sizeof(struct bcm6856_xrdp_priv),
++	.plat_auto	= sizeof(struct eth_pdata),
++	.flags		= DM_FLAG_ALLOC_PRIV_DMA,
++};

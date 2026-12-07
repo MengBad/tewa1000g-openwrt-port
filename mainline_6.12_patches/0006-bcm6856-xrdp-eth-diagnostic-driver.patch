@@ -86,6 +86,21 @@ finally proven correct.  Two problems remained, both fixed in v0.11:
      & 0x3fffff, w1=(phys&0x3ffff)<<14|len); no field was found missing, so
      none was changed.
 
+v0.12.0 (Milestone 3): single-port MIB only -- kill the 0x82dac0a8 external abort.
+
+boot40 (v0.11) root-caused: xrdp_mib_scan_ports() swept six UNIMAC ports
+(0x82da0000 + p*0x1000); at p=4 it read 0x82da8000+4*0x1000+0xa8 =
+0x82dac0a8, outside the valid bus window -> synchronous external abort
+(ESR 96000210, MACHINE_CHECK) in bcm6856_xrdp_xmit+0x4c0.
+
+v0.12.0 removes ALL p>=1 MIB/CMD accesses: UNIMAC_MIB_PORT_COUNT 6 -> 1, so only
+the verified-safe port 0 is touched (MIB 0x82da8000 + {GTPKT@a8, GTPOK@b8,
+GTFCS@94, GTBCA@8c, GTOVR@a4}, CMD 0x82da0008) and both ioremap windows
+shrink to 0x1000.  The v0.10 0x26fa memcpy_toio NULL/ERR_PTR panic stays
+fixed (tx_low_ok guard).  Kept: 8-slot byte0 SWEEP with owned_cleared,
+PROBE A post slot readback + owned_cleared, legal 60-byte ARP-broadcast test
+frame.  Version bumped to v0.12.0.
+
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
@@ -167,10 +182,10 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,2223 @@
+@@ -0,0 +1,2491 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v0.11.0
++ * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v0.12.0
 + *
 + * TEWA-1000G (BCM6856) carries its 5-port Gigabit data path in the XRDP
 + * (Runner) subsystem, NOT in a BCM4908-style unimac/sf2 or a bgmac.  The
@@ -337,9 +352,24 @@ new file mode 100644
 +#include <linux/timer.h>
 +#include <linux/jiffies.h>
 +#include <linux/byteorder/generic.h>
++#include <linux/hrtimer.h>
++
++/* v1.0.0: high-frequency diagnostic logs are OFF by default.
++ * Enable with: modprobe bcm6856_xrdp_eth xrdp_debug=1  (or echo 1 > /sys/module/.../parameters/xrdp_debug)
++ */
++static bool xrdp_debug;
++module_param(xrdp_debug, bool, 0644);
++MODULE_PARM_DESC(xrdp_debug, "Enable verbose per-packet/ring debug logs (default off)");
++
++/* Gated info log: only emits when xrdp_debug is set. netdev_warn is NOT gated. */
++#define xinfo(dev, fmt, ...)                    \
++    do {                                        \
++        if (unlikely(xrdp_debug))               \
++            netdev_info(dev, fmt, ##__VA_ARGS__);\
++    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v0.11.0"
++#define DRV_VERSION "v1.0.0"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -713,20 +743,20 @@ new file mode 100644
 +#define CPU_WAKEUP_THREAD	1u
 +
 +/* UNIMAC MIB counters: UNIMAC_MIB_BASE(0x82da8000) + index * MIB_STEP(1) */
-+/* v0.11: full UNIMAC port MIB sweep + command register.  BCM6856 has six
++/* v0.12: full UNIMAC port MIB sweep + command register.  BCM6856 has six
 + * UNIMAC ports at 0x82da0000 + p*0x1000, with the MIB window at +0x8000. */
-+#define UNIMAC_MIB_GTFCS	0x4bc	/* Transmit FCS Error */
-+#define UNIMAC_MIB_GTBCA	0x4b0	/* Transmit Broadcast Packets */
-+#define UNIMAC_MIB_GTOVR	0x4c0	/* Transmit Oversize Packets */
++#define UNIMAC_MIB_GTFCS	0x094	/* Transmit FCS Error */
++#define UNIMAC_MIB_GTBCA	0x08c	/* Transmit Broadcast Packets */
++#define UNIMAC_MIB_GTOVR	0x0a4	/* Transmit Oversize Packets */
 +#define UNIMAC_MIB_GTUND	0x4e4	/* Transmit Underrun (GTJBRalias) */
 +#define UNIMAC_MIB_PORT_STRIDE	0x1000u
-+#define UNIMAC_MIB_PORT_COUNT	6
++#define UNIMAC_MIB_PORT_COUNT	1
 +#define UMC_CMD_REG		0x008
 +#define  UMC_CMD_TX_EN		BIT(0)
 +#define  UMC_CMD_RX_EN		BIT(1)
 +#define UNIMAC_MIB_GTPKT	0x0a8	/* Transmit Packet Counter */
 +#define UNIMAC_MIB_GTBYT	0x0e8	/* Transmit Byte Counter */
-+#define UNIMAC_MIB_GTPOK	0x0ec	/* Transmit Good Packet Counter */
++#define UNIMAC_MIB_GTPOK	0x0b8	/* Transmit Good Packet Counter */
 +#define UNIMAC_MIB_GTUC		0x0f0	/* Transmit Unicast Packet Counter */
 +
 +static bool tx_gen45_ring;
@@ -742,6 +772,13 @@ new file mode 100644
 +		 "Publish the GEN45 32-byte PD at core0+0x50 instead of the CFE 16-byte PD ring at core2+0x780");
 +
 +static int tx_fmt;
++/* v0.13: CFE cpu_tx_send() rev16() control bits in the pd+0 low halfword.
++ * 0 = off (v0.12 behaviour); nonzero OR-ed into w0 before the OWN poke.
++ * PROBE cycles candidates and locks whichever moves GTPKT. */
++static unsigned int tx_w0_ctrl = 0x000c;/* v0.14: LE16 image of pd+0..1 */
++module_param(tx_w0_ctrl, uint, 0644);
++MODULE_PARM_DESC(tx_w0_ctrl, "v0.14 pd+0..1 LE16 image (0x000c=port0, 0x400c=port1, ...)");
++
 +module_param(tx_fmt, int, 0644);
 +MODULE_PARM_DESC(tx_fmt,
 +		 "CPU-TX descriptor format: 0 = autoprobe by GTPKT (default), 1 = tx_cmd4 little-endian, 2 = CFE big-endian staging");
@@ -770,6 +807,7 @@ new file mode 100644
 +	u32 rx_rest_w1;
 +	u32 rx_rest_w2;
 +	u32 rx_rest_w3;
++	u32 rx_slot_buf[RX_RING_ENTRIES];	/* v0.18.1: w0 buffer addr sampled at open */
 +	bool rx_dumped;
 +	unsigned int tx_ingress;	/* descriptors published, per port 0 */
 +	unsigned int tx_last_egress;
@@ -786,6 +824,16 @@ new file mode 100644
 +	u32 tx_phys_override;	/* non-zero = publish from the CFE low window */
 +	void __iomem *cfe_tx;	/* CFE low TX window 0x10000..0x17fff (NULL if failed) */
 +	bool tx_low_ok;		/* true only when cfe_tx is a real mapping */
++	int tx_xmit_dbg;/* v0.16: log first 10 regular xmit packets */
++	int rx_dbg_cnt;		/* v0.16: log first 10 RX frames */
++	unsigned int rx_retired_bad;	/* v0.17: dead slots retired */
++	unsigned int rx_retired_ok;	/* v0.17: delivered slots retired */
++	unsigned int rx_hol_slot;	/* v0.17: first slot that was wedged */
++	bool rx_hol_reported;		/* v0.17: one-shot HOL report */
++	unsigned int rx_probe_cnt;	/* v0.18: probe dumps emitted */
++	u32 rx_probe_grpkt;		/* v0.18: last GRPKT seen by probe */
++	bool tx_own_stuck;	/* v0.16: OWN never cleared warning */
++	int tx_w0_cand;/* v0.13 candidate index for w0 control sweep */
 +	u32 tx_probe_a_w0;	/* PROBE A post-send w0 of the published slot */
 +	void __iomem *unimac_all;	/* 0x82da0000..0x82da5fff, all 6 ports */
 +	u32 tx_hs_state;		/* last 0x82c00800 value we wrote */
@@ -798,6 +846,7 @@ new file mode 100644
 +	u32 tx_cfe_fifo;		/* last FIFO index we wrote */
 +	u32 tx_cfe_gtpkt;		/* GTPKT baseline taken at open() */
 +	struct timer_list rx_timer;
++	struct hrtimer rx_hrtimer;
 +	struct napi_struct napi;
 +};
 +
@@ -817,34 +866,34 @@ new file mode 100644
 +{
 +	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
 +
-+	netdev_info(ndev, "XRDP GLOBAL_CTRL=0x%08x CPU_WAKEUP=0x%08x DDR_CFG=0x%08x\n",
++	xinfo(ndev, "XRDP GLOBAL_CTRL=0x%08x CPU_WAKEUP=0x%08x DDR_CFG=0x%08x\n",
 +		    readl(priv->global + GLOBAL_CTRL),
 +		    readl(priv->global + GLOBAL_CPU_WAKEUP),
 +		    readl(priv->global + GLOBAL_DDR_CFG));
-+	netdev_info(ndev, "XRDP CORE0 pd@0x50=%08x bb_dest@0xdc=%08x egress@0x180=%02x\n",
++	xinfo(ndev, "XRDP CORE0 pd@0x50=%08x bb_dest@0xdc=%08x egress@0x180=%02x\n",
 +		    readl(priv->core0 + RNR_BBH_TX_PD),
 +		    readl(priv->core0 + RNR_BB_DEST_TBL),
 +		    readb(priv->core0 + RNR_EGRESS_CNT));
-+	netdev_info(ndev, "XRDP ring hdr @0x800 (raw LE): %08x %08x %08x %08x\n",
++	xinfo(ndev, "XRDP ring hdr @0x800 (raw LE): %08x %08x %08x %08x\n",
 +		    readl(priv->core0 + RNR_CFE_RX_RING + 0),
 +		    readl(priv->core0 + RNR_CFE_RX_RING + 4),
 +		    readl(priv->core0 + RNR_CFE_RX_RING + 8),
 +		    readl(priv->core0 + RNR_CFE_RX_RING + 12));
-+	netdev_info(ndev, "XRDP ring hdr @0x800 (be32): %08x %08x %08x %08x\n",
++	xinfo(ndev, "XRDP ring hdr @0x800 (be32): %08x %08x %08x %08x\n",
 +		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 0),
 +		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 4),
 +		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 8),
 +		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 12));
-+	netdev_info(ndev, "XRDP SBPM alloc=0x%08x rply=0x%08x free_rply=0x%08x\n",
++	xinfo(ndev, "XRDP SBPM alloc=0x%08x rply=0x%08x free_rply=0x%08x\n",
 +		    readl(priv->sbpm + SBPM_BN_ALLOC),
 +		    readl(priv->sbpm + SBPM_BN_ALLOC_RPLY),
 +		    readl(priv->sbpm + SBPM_BN_FREE_RPLY));
-+	netdev_info(ndev, "XRDP SBPM[0]=0x%08x PSRAM[0]=0x%08x UNIMAC[0]=0x%08x\n",
++	xinfo(ndev, "XRDP SBPM[0]=0x%08x PSRAM[0]=0x%08x UNIMAC[0]=0x%08x\n",
 +		    readl(priv->sbpm + 0),
 +		    readl(priv->psram + 0),
 +		    readl(priv->unimac + 0));
 +	if (priv->mib)
-+		netdev_info(ndev, "XRDP MIB GRPKT=0x%08x GRBYT=0x%08x GRFLR=0x%08x\n",
++		xinfo(ndev, "XRDP MIB GRPKT=0x%08x GRBYT=0x%08x GRFLR=0x%08x\n",
 +			    readl(priv->mib + 0x28),
 +			    readl(priv->mib + 0x2c),
 +			    readl(priv->mib + 0x4c));
@@ -883,11 +932,13 @@ new file mode 100644
 +		u32 w3 = be32_to_cpu(r3);
 +		u32 plen = (w1 >> 2) & 0x3fff;
 +
++		priv->rx_slot_buf[i] = w0;	/* v0.18.1: remember this slot's buffer */
++
 +		if (r1 == cand1 && r2 == cand2 && r3 == cand3)
 +			matches++;
 +
 +		if (dumped < 6) {
-+			netdev_info(ndev,
++			xinfo(ndev,
 +				    "XRDP rx[%u] raw=%08x %08x %08x %08x | be32 buf=%08x w1=%08x w2=%08x w3=%08x plen=%u\n",
 +				    i, readl(ent + 0), r1, r2, r3,
 +				    w0, w1, w2, w3, plen);
@@ -935,7 +986,7 @@ new file mode 100644
 +	priv->rx_live = live;
 +	priv->rx_idx = (first < RX_RING_ENTRIES) ? first : 0;
 +
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP CFE RX-ring: %u/%lu non-rested slots, rest-fingerprint=%s (%08x %08x %08x, %u/%lu match), scan starts at %u\n",
 +		    live, (unsigned long)RX_RING_ENTRIES,
 +		    priv->rx_have_rest ? "yes" : "no",
@@ -1172,27 +1223,27 @@ new file mode 100644
 +	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
 +
 +	if (priv->rnr_a)
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP RNR 82d80000: pd@+50=%08x/%08x bb_dest@+dc=%08x egress@+180=%08x\n",
 +			    readl(priv->rnr_a + RNR_BBH_TX_PD_OFF + 0),
 +			    readl(priv->rnr_a + RNR_BBH_TX_PD_OFF + 4),
 +			    readl(priv->rnr_a + RNR_BB_DEST_OFF),
 +			    readl(priv->rnr_a + RNR_EGRESS_OFF));
 +	if (priv->rnr_b)
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP RNR 82d90000: pd@+50=%08x/%08x bb_dest@+dc=%08x egress@+180=%08x\n",
 +			    readl(priv->rnr_b + RNR_BBH_TX_PD_OFF + 0),
 +			    readl(priv->rnr_b + RNR_BBH_TX_PD_OFF + 4),
 +			    readl(priv->rnr_b + RNR_BB_DEST_OFF),
 +			    readl(priv->rnr_b + RNR_EGRESS_OFF));
 +	if (priv->core0)
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP RNR 82c00000: pd@+50=%08x/%08x bb_dest@+dc=%08x egress@+180=%08x\n",
 +			    readl(priv->core0 + RNR_BBH_TX_PD + 0),
 +			    readl(priv->core0 + RNR_BBH_TX_PD + 4),
 +			    readl(priv->core0 + RNR_BB_DEST_TBL),
 +			    readl(priv->core0 + RNR_EGRESS_CNT));
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP wakeup@82d00004 now=%08x (self-clearing command register)\n",
 +		    readl(priv->global + GLOBAL_CPU_WAKEUP));
 +}
@@ -1211,7 +1262,7 @@ new file mode 100644
 +		return;
 +	}
 +
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP CFE-TX ring@82c40780 (be32): %08x %08x %08x %08x fifo@82c00800=%08x\n",
 +		    xrdp_rd_be32(priv->core2 + RNR_CFE_TX_PD + 0),
 +		    xrdp_rd_be32(priv->core2 + RNR_CFE_TX_PD + 4),
@@ -1220,7 +1271,7 @@ new file mode 100644
 +		    readl(priv->core0 + RNR_CFE_PD_FIFO));
 +
 +	if (priv->mib)
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP MIB TX GTPKT=0x%08x GTBYT=0x%08x GTPOK=0x%08x GTUC=0x%08x\n",
 +			    readl(priv->mib + UNIMAC_MIB_GTPKT),
 +			    readl(priv->mib + UNIMAC_MIB_GTBYT),
@@ -1273,7 +1324,7 @@ new file mode 100644
 +}
 +
 +/*
-+ * v0.11.0 -- read every UNIMAC port's GTPKT into an array and print a full
++ * v0.12.0 -- read every UNIMAC port's GTPKT into an array and print a full
 + * per-port TX snapshot.  The v0.10 SWEEP HIT proved the Runner consumes the
 + * descriptor (owned_cleared=1) yet port-0 GTPKT stayed at 0xd802.  Either the
 + * frame went to another UNIMAC port, or a MIB error counter recorded a drop;
@@ -1302,8 +1353,8 @@ new file mode 100644
 +		u32 cmd = priv->unimac_all ?
 +			readl(priv->unimac_all + p * UNIMAC_MIB_PORT_STRIDE + UMC_CMD_REG) : 0;
 +
-+		netdev_info(ndev,
-+			    "XRDP v0.11 MIB[%s] p%d GTPKT=%08x(d+%d) GTPOK=%08x GTFCS=%08x GTBCA=%08x GTOVR=%08x UNIMAC_CMD=%08x(TX%d/RX%d)\n",
++		xinfo(ndev,
++			    "XRDP v0.12 MIB[%s] p%d GTPKT=%08x(d+%d) GTPOK=%08x GTFCS=%08x GTBCA=%08x GTOVR=%08x UNIMAC_CMD=%08x(TX%d/RX%d)\n",
 +			    when, p, g, (int)(g - before[p]),
 +			    readl(b + UNIMAC_MIB_GTPOK), readl(b + UNIMAC_MIB_GTFCS),
 +			    readl(b + UNIMAC_MIB_GTBCA), readl(b + UNIMAC_MIB_GTOVR),
@@ -1330,14 +1381,14 @@ new file mode 100644
 +		return;
 +
 +	hs = priv->core0 ? readl(priv->core0 + RNR_CFE_PD_FIFO) : 0;
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP v0.7 RAW ring@82c40780 (readl only, no bswap): handshake@82c00800=%08x GTPKT=%08x\n",
 +		    hs, xrdp_mib_gtpkt(priv));
 +	for (i = 0; i < CFE_PD_SLOTS; i++) {
 +		void __iomem *pd = priv->core2 + RNR_CFE_TX_PD +
 +				   i * RNR_CFE_TX_PD_SZ;
 +
-+		netdev_info(ndev, "XRDP v0.7 RAW slot%d: %08x %08x %08x %08x\n",
++		xinfo(ndev, "XRDP v0.7 RAW slot%d: %08x %08x %08x %08x\n",
 +			    i, readl(pd + 0), readl(pd + 4),
 +			    readl(pd + 8), readl(pd + 12));
 +	}
@@ -1471,11 +1522,11 @@ new file mode 100644
 +		for (i = 0; i < 16; i++)
 +			save[s][i] = readb(base + s * RNR_CFE_TX_PD_SZ + i);
 +
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP v0.10 SWEEP: %u slots, GTPKT base=%08x handshake@82c00800=%08x\n",
 +		    CFE_PD_SLOTS, xrdp_mib_gtpkt(priv), xrdp_tx_handshake_read(priv));
 +	for (s = 0; s < CFE_PD_SLOTS; s++)
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP v0.10 SWEEP slot%u: %08x %08x %08x %08x\n", s,
 +			    readl(base + s * RNR_CFE_TX_PD_SZ + 0),
 +			    readl(base + s * RNR_CFE_TX_PD_SZ + 4),
@@ -1494,7 +1545,7 @@ new file mode 100644
 +			mdelay(2);
 +			g1 = xrdp_mib_gtpkt(priv);
 +			if (g1 != g0 || !(readb(p) & 0x80)) {
-+				netdev_info(ndev,
++				xinfo(ndev,
 +					    "XRDP v0.10 SWEEP HIT! pass=byte%u slot=%u gtpkt_delta=%u w0=%08x owned_cleared=%d\n",
 +					    b, s, g1 - g0,
 +					    readl(base + s * RNR_CFE_TX_PD_SZ),
@@ -1526,7 +1577,7 @@ new file mode 100644
 +			mdelay(2);
 +			g1 = xrdp_mib_gtpkt(priv);
 +			if (g1 != g0 || !(readb(p) & 0x80)) {
-+				netdev_info(ndev,
++				xinfo(ndev,
 +					    "XRDP v0.10 SWEEP HIT! pass=byte%u+hs slot=%u gtpkt_delta=%u w0=%08x owned_cleared=%d\n",
 +					    b, s, g1 - g0,
 +					    readl(base + s * RNR_CFE_TX_PD_SZ),
@@ -1549,7 +1600,7 @@ new file mode 100644
 +	netdev_warn(ndev,
 +		    "XRDP v0.10 SWEEP: no OWN position moved GTPKT on any of the %u slots; the CPU-TX thread is not polling this ring\n",
 +		    CFE_PD_SLOTS);
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP v0.10 SWEEP PC: global@82d00000+5c=%08x core0@82c00000+5c=%08x core2@82c40000+5c=%08x candA@82d80000+5c=%08x candB@82d90000+5c=%08x\n",
 +		    priv->global ? readl(priv->global + RNR_PC_STS) : 0,
 +		    readl(priv->core0 + RNR_PC_STS),
@@ -1557,14 +1608,14 @@ new file mode 100644
 +		    priv->rnr_a ? readl(priv->rnr_a + RNR_PC_STS) : 0,
 +		    priv->rnr_b ? readl(priv->rnr_b + RNR_PC_STS) : 0);
 +	for (s = 0; s < 4; s++)
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP v0.10 SWEEP cursor %03x: %08x %08x %08x %08x\n",
 +			    0x700 + s * 16,
 +			    readl(priv->core2 + 0x700 + s * 16 + 0),
 +			    readl(priv->core2 + 0x700 + s * 16 + 4),
 +			    readl(priv->core2 + 0x700 + s * 16 + 8),
 +			    readl(priv->core2 + 0x700 + s * 16 + 12));
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP v0.10 SWEEP wakeup@82d00004=%08x bb_dest@82c000dc=%08x egress@82c00180=%08x\n",
 +		    priv->global ? readl(priv->global + GLOBAL_CPU_WAKEUP) : 0,
 +		    readl(priv->core0 + RNR_BB_DEST_TBL),
@@ -1575,7 +1626,7 @@ new file mode 100644
 +		for (i = 0; i < 16; i++)
 +			writeb(save[s][i], base + s * RNR_CFE_TX_PD_SZ + i);
 +	wmb();
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP v0.10 SWEEP: ring restored, hits=%d sweep_slot=%d own_byte=%u GTPKT=%08x\n",
 +		    hits, priv->tx_sweep_slot, priv->tx_own_byte,
 +		    xrdp_mib_gtpkt(priv));
@@ -1595,7 +1646,7 @@ new file mode 100644
 + * working with the best guess and says so once, loudly.
 + */
 +/*
-+ * v0.11.0 -- one legal 60-byte ARP broadcast frame, four measurements, and a
++ * v0.12.0 -- one legal 60-byte ARP broadcast frame, four measurements, and a
 + * full-port MIB answer.  The probe no longer forwards the caller's skb; a
 + * byte-exact ARP request (broadcast dst, our MAC, EtherType 0x0806) removes
 + * "the test frame was garbage" from the list of explanations for delta=0.
@@ -1621,7 +1672,7 @@ new file mode 100644
 +	void __iomem *ppd;
 +
 +	if (!priv->tx_buf || !priv->core2) {
-+		netdev_warn(ndev, "XRDP v0.11 PROBE: no TX buffer, nothing to probe\n");
++		netdev_warn(ndev, "XRDP v0.14 PROBE: no TX buffer, nothing to probe\n");
 +		priv->tx_fmt = 1;
 +		return;
 +	}
@@ -1634,30 +1685,44 @@ new file mode 100644
 +	if (priv->tx_sweep_slot >= 0)
 +		priv->tx_slot_idx = (u32)priv->tx_sweep_slot;
 +
-+	/* ---- A: our own coherent buffer ---- */
-+	priv->tx_phys_override = 0;
-+	priv->tx_fmt = 2;
-+	slot = priv->tx_slot_idx & (CFE_PD_SLOTS - 1);
-+	xrdp_mib_read_ports(priv, before);
-+	netdev_info(ndev,
-+		    "XRDP v0.11 PROBE A start: slot=%u frame=%08x len=60 ARP-bcast own_byte=%u\n",
-+		    slot, (u32)priv->tx_buf_phys, priv->tx_own_byte);
-+	xrdp_tx_publish_cfe(priv, data, data_len, len);
-+	/* wait 2 ms, then read back the slot we actually published */
-+	mdelay(2);
-+	ppd = priv->core2 + RNR_CFE_TX_PD + slot * RNR_CFE_TX_PD_SZ;
-+	priv->tx_probe_a_w0 = readl(ppd);
-+	netdev_info(ndev,
-+		    "XRDP v0.11 PROBE A post: slot=%u w0=%08x w1=%08x w2=%08x w3=%08x owned_cleared=%d GTPKT=%08x\n",
-+		    slot, readl(ppd + 0), readl(ppd + 4), readl(ppd + 8),
-+		    readl(ppd + 12), !(readb(ppd + (priv->tx_own_byte & 3)) & 0x80),
-+		    xrdp_mib_gtpkt(priv));
-+	xrdp_mib_read_ports(priv, after);
-+	xrdp_mib_scan_ports(ndev, "PROBE-A", before);
-+	if (after[0] != before[0]) {
-+		netdev_info(ndev, "XRDP v0.11 PROBE: LOCKED format A (coherent, own_byte=%u)\n",
-+			    priv->tx_own_byte);
-+		goto done;
++	/* ---- A: coherent buffer, cycle CFE pd+0 control candidates ---- */
++	{
++static const unsigned int cands[6] = {
++			/* port0..4: be16((0x30+port)<<6); port5: le16 sanity */
++			0x000cu, 0x400cu, 0x800cu, 0xc00cu, 0x000du, 0x0c00u
++		};
++		int c;
++
++		priv->tx_phys_override = 0;
++		priv->tx_fmt = 2;
++		for (c = 0; c < 6; c++) {
++			tx_w0_ctrl = cands[c];
++			priv->tx_w0_cand = c;
++			slot = priv->tx_slot_idx & (CFE_PD_SLOTS - 1);
++			xrdp_mib_read_ports(priv, before);
++			xinfo(ndev,
++				    "XRDP v0.14 PROBE A: cand=%d ctrl=%04x slot=%u frame=%08x len=60 ARP-bcast own_byte=%u\n",
++				    c, tx_w0_ctrl, slot, (u32)priv->tx_buf_phys,
++				    priv->tx_own_byte);
++			xrdp_tx_publish_cfe(priv, data, data_len, len);
++			mdelay(2);
++			ppd = priv->core2 + RNR_CFE_TX_PD + slot * RNR_CFE_TX_PD_SZ;
++			priv->tx_probe_a_w0 = readl(ppd);
++			xinfo(ndev,
++"XRDP v0.14 PROBE A post: cand=%d ctrl=%04x w0_pre=%08x bytes=%02x%02x%02x%02x owned_cleared=%d GTPKT=%08x\n",
++				    c, tx_w0_ctrl, readl(ppd + 0),
++				    readb(ppd + 0), readb(ppd + 1), readb(ppd + 2), readb(ppd + 3),
++				    !(readb(ppd + (priv->tx_own_byte & 3)) & 0x80),
++				    xrdp_mib_gtpkt(priv));
++			xrdp_mib_read_ports(priv, after);
++			xrdp_mib_scan_ports(ndev, "PROBE-A", before);
++			if (after[0] != before[0]) {
++				xinfo(ndev,
++					    "XRDP v0.14 PROBE: LOCKED format A (coherent, ctrl=%04x, own_byte=%u)\n",
++					    tx_w0_ctrl, priv->tx_own_byte);
++				goto done;
++			}
++		}
 +	}
 +
 +	/* ---- B: CFE's own low window -- only when the mapping is real ---- */
@@ -1665,30 +1730,30 @@ new file mode 100644
 +		priv->tx_phys_override = 1;
 +		slot = priv->tx_slot_idx & (CFE_PD_SLOTS - 1);
 +		xrdp_mib_read_ports(priv, before);
-+		netdev_info(ndev,
-+			    "XRDP v0.11 PROBE B start: slot=%u frame=%08x len=60 ARP-bcast\n",
++		xinfo(ndev,
++			    "XRDP v0.14 PROBE B start: slot=%u frame=%08x len=60 ARP-bcast\n",
 +			    slot, (u32)(CFE_TX_BUF_BASE + slot * CFE_TX_BUF_STRIDE));
 +		xrdp_tx_publish_cfe(priv, data, data_len, len);
 +		mdelay(2);
 +		xrdp_mib_read_ports(priv, after);
 +		xrdp_mib_scan_ports(ndev, "PROBE-B", before);
 +		if (after[0] != before[0]) {
-+			netdev_info(ndev, "XRDP v0.11 PROBE: LOCKED format B (CFE low window, own_byte=%u)\n",
++			xinfo(ndev, "XRDP v0.14 PROBE: LOCKED format B (CFE low window, own_byte=%u)\n",
 +				    priv->tx_own_byte);
 +			goto done;
 +		}
 +	} else {
 +		netdev_warn(ndev,
-+			    "XRDP v0.11 PROBE B skipped: CFE low window not mapped (0x26fa panic fixed)\n");
++			    "XRDP v0.14 PROBE B skipped: CFE low window not mapped (0x26fa panic fixed)\n");
 +	}
 +
 +	netdev_warn(ndev,
-+		    "XRDP v0.11 PROBE: no UNIMAC port moved GTPKT on either frame (p0 stuck at %08x); see per-port MIB above\n",
++		    "XRDP v0.14 PROBE: no UNIMAC port moved GTPKT on either frame (p0 stuck at %08x); see per-port MIB above\n",
 +		    after[0]);
 +
 +done:
-+	netdev_info(ndev,
-+		    "XRDP v0.11 PROBE result: tx_fmt=%d slot=%u own_byte=%u low=%u A_w0=%08x GTPKT=%08x\n",
++	xinfo(ndev,
++		    "XRDP v0.14 PROBE result: tx_fmt=%d slot=%u own_byte=%u low=%u A_w0=%08x GTPKT=%08x\n",
 +		    priv->tx_fmt, priv->tx_slot_idx, priv->tx_own_byte,
 +		    priv->tx_phys_override, priv->tx_probe_a_w0, xrdp_mib_gtpkt(priv));
 +	xrdp_tx_dump_raw_slots(ndev);
@@ -1716,6 +1781,8 @@ new file mode 100644
 +		return;
 +	if (len > TX_MAX_LEN)
 +		len = TX_MAX_LEN;
++	if (len < TX_MIN_LEN)
++		len = TX_MIN_LEN;	/* v0.16: always >= 60 B */
 +	if (data_len > len)
 +		data_len = len;
 +
@@ -1732,7 +1799,7 @@ new file mode 100644
 +	 * v0.10 measures both instead of arguing about which one is reachable.
 +	 */
 +	/*
-+	 * v0.11.0 -- the 0x26fa panic fix.
++	 * v0.12.0 -- the 0x26fa panic fix.
 +	 *
 +	 * devm_memremap() returns ERR_PTR(-ENOMEM) on failure, NOT NULL.  v0.10
 +	 * stored that cookie in cfe_tx and its `if (!priv->cfe_tx)` test let it
@@ -1756,16 +1823,17 @@ new file mode 100644
 +		}
 +		if (ndev && !priv->tx_cfe_dumped)
 +			netdev_warn(ndev,
-+				    "XRDP v0.11: low frame %08x outside window; using coherent buffer\n",
++				    "XRDP v0.12: low frame %08x outside window; using coherent buffer\n",
 +				    phys);
 +	}
-+	/* default and every fallback path: the DMA-coherent buffer */
-+	phys = (u32)priv->tx_buf_phys;
++	/* v0.16: per-slot DMA-coherent buffer (8 x 2048 B): a burst can no
++	 * longer overwrite a frame the Runner has not DMAd yet. */
++	phys = (u32)(priv->tx_buf_phys + slot * CFE_TX_BUF_SZ);
 +	if (!priv->tx_buf)
 +		return;
-+	memcpy(priv->tx_buf, data, data_len);
-+	if (len > data_len)
-+		memset((u8 *)priv->tx_buf + data_len, 0, len - data_len);
++	frame = (u8 *)priv->tx_buf + slot * CFE_TX_BUF_SZ;
++	memset(frame, 0, len);
++	memcpy(frame, data, data_len);
 +	dma_wmb();
 +low_ok:
 +
@@ -1791,9 +1859,33 @@ new file mode 100644
 +	xrdp_wr_be32(pd + 12, CFE_PD_W3_CONST);
 +	xrdp_wr_be32(pd + 8, CFE_PD_W2_CONST);
 +	xrdp_wr_be32(pd + 4, w1);
++	/* v0.14: be32 address first, then CFE strh rev16(temp16) into pd+0..1. */
 +	xrdp_wr_be32(pd + 0, w0);
++	if (tx_w0_ctrl) {
++		writew((u16)tx_w0_ctrl, pd + 0);/* ctrl is the LE16 memory image */
++		wmb();
++	}
 +	wmb();
-+	/* one byte, the measured position, last: this is the hand-over */
++	/* v0.16: never hand over a slot the Runner still owns. */
++	{
++		unsigned int _own_off = priv->tx_own_byte & 3u;
++		int _spin = 0;
++		while ((readb(pd + _own_off) & own) && _spin++ < 1000)
++			udelay(1);
++		dma_wmb();
++		if ((readb(pd + _own_off) & own) && ndev && !priv->tx_own_stuck) {
++			priv->tx_own_stuck = true;
++			netdev_warn(ndev,
++				    "XRDP v0.16 slot %u OWN still set after %d us; publishing anyway\n",
++				    slot, _spin);
++		}
++	}
++	if (!priv->tx_cfe_dumped && ndev)
++		xinfo(ndev,
++			    "XRDP v0.14 w0_written: ctrl=%04x pre=%08x bytes=%02x%02x%02x%02x\n",
++			    tx_w0_ctrl, readl(pd + 0),
++			    readb(pd + 0), readb(pd + 1), readb(pd + 2), readb(pd + 3));
++
 +	writeb((u8)(readb(pd + (priv->tx_own_byte & 3u)) | own),
 +	       pd + (priv->tx_own_byte & 3u));
 +	wmb();
@@ -1806,11 +1898,11 @@ new file mode 100644
 +
 +	if (!priv->tx_cfe_dumped && ndev) {
 +		priv->tx_cfe_dumped = true;
-+		netdev_info(ndev,
-+			    "XRDP v0.10 CFE-TX: slot=%u len=%u data=%u frame=%08x w0=%08x w1=%08x own_byte=%u low=%u\n",
-+			    slot, len, data_len, phys, w0, w1,
++		xinfo(ndev,
++			    "XRDP v0.14 CFE-TX: slot=%u len=%u data=%u frame=%08x w0=%08x w1=%08x ctrl=%04x own_byte=%u low=%u\n",
++			    slot, len, data_len, phys, w0, w1, tx_w0_ctrl,
 +			    priv->tx_own_byte, priv->tx_phys_override);
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP v0.10 CFE-TX pd readl=%08x/%08x/%08x/%08x GTPKT=%08x\n",
 +			    priv->tx_dump_b[0], priv->tx_dump_b[1],
 +			    priv->tx_dump_b[2], priv->tx_dump_b[3],
@@ -1858,13 +1950,13 @@ new file mode 100644
 +	for (i = 0; i < 16; i++)
 +		w[i] = readl(priv->global + i * 4);
 +
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP RNR-REG[%s] 00=%08x 04=%08x 08=%08x 0c=%08x 10=%08x 14=%08x 18=%08x 1c=%08x\n",
 +		    when, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-+	netdev_info(ndev,
++	xinfo(ndev,
 +		    "XRDP RNR-REG[%s] 20=%08x 24=%08x 28=%08x 2c=%08x 30=%08x 34=%08x 38=%08x 3c=%08x\n",
 +		    when, w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
-+	netdev_info(ndev, "XRDP RNR-REG[%s] GLOBAL_CTRL=%08x PC_STS@5c=%08x\n",
++	xinfo(ndev, "XRDP RNR-REG[%s] GLOBAL_CTRL=%08x PC_STS@5c=%08x\n",
 +		    when, w[0], readl(priv->global + RNR_PC_STS));
 +}
 +
@@ -1886,7 +1978,7 @@ new file mode 100644
 +		d = readl(priv->core2 + off + 12);
 +		if (!a && !b && !c && !d)
 +			continue;
-+		netdev_info(ndev, "XRDP core2 +%03x: %08x %08x %08x %08x\n",
++		xinfo(ndev, "XRDP core2 +%03x: %08x %08x %08x %08x\n",
 +			    off, a, b, c, d);
 +	}
 +
@@ -1897,7 +1989,7 @@ new file mode 100644
 +		b = readl(priv->core2 + off + 4);
 +		c = readl(priv->core2 + off + 8);
 +		d = readl(priv->core2 + off + 12);
-+		netdev_info(ndev, "XRDP core2 +%03x: %08x %08x %08x %08x%s\n",
++		xinfo(ndev, "XRDP core2 +%03x: %08x %08x %08x %08x%s\n",
 +			    off, a, b, c, d,
 +			    (off == RNR_CFE_TX_PD) ? "  <- CFE PD slot 0" :
 +			    (off == RNR_CFE_TX_PD + RNR_CFE_TX_PD_SZ) ?
@@ -1928,9 +2020,9 @@ new file mode 100644
 +	priv->tx_last_egress = readb(priv->core0 + RNR_EGRESS_CNT);
 +	priv->tx_cfe_gtpkt = priv->mib ?
 +		readl(priv->mib + UNIMAC_MIB_GTPKT) : 0;
-+	mod_timer(&priv->rx_timer, jiffies + msecs_to_jiffies(100));
-+	netdev_info(ndev, "XRDP eth0 opened (%s, BE descriptors, SBPM TX)\n",
-+		    DRV_VERSION);
++	hrtimer_start(&priv->rx_hrtimer, ns_to_ktime(1000000LL), HRTIMER_MODE_REL);
++	netdev_info(ndev, "XRDP eth0 opened (%s, BE descriptors, SBPM TX, xrdp_debug=%d)\n",
++		    DRV_VERSION, xrdp_debug);
 +	return 0;
 +}
 +
@@ -1938,6 +2030,7 @@ new file mode 100644
 +{
 +	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
 +
++	hrtimer_cancel(&priv->rx_hrtimer);
 +	del_timer(&priv->rx_timer);
 +	napi_disable(&priv->napi);
 +	netif_stop_queue(ndev);
@@ -1967,7 +2060,7 @@ new file mode 100644
 +		ndev->stats.tx_dropped++;
 +		if (!priv->tx_fail_dumped) {
 +			priv->tx_fail_dumped = true;
-+			netdev_info(ndev,
++			xinfo(ndev,
 +				    "XRDP TX: SBPM alloc failed (%d) alloc=%08x rply=%08x free_rply=%08x getnext_rply=%08x bn0=%u bn1=%u bns=%u\n",
 +				    rc,
 +				    readl(priv->sbpm + SBPM_BN_ALLOC),
@@ -1996,6 +2089,24 @@ new file mode 100644
 +		return NETDEV_TX_OK;
 +	}
 +
++	/* v0.15: diagnose the first 5 regular TX packets. */
++	if (!tx_gen45_ring && priv->tx_fmt == 2 && priv->tx_xmit_dbg < 10) {
++		priv->tx_xmit_dbg++;
++		{
++			u16 et = (skb->len >= 14) ?
++				((u16)skb->data[12] << 8 | skb->data[13]) : 0;
++			xinfo(ndev,
++				    "XRDP v0.18.1 TX#%d len=%u ethertype=%04x dst=%pM GTPKT=%08x GTBYT=%08x GTUC=%08x GTBCA=%08x GRPKT=%08x w0ctrl=%04x slot=%u\n",
++				    priv->tx_xmit_dbg, skb->len, et, skb->data,
++				    xrdp_mib_gtpkt(priv),
++				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTBYT) : 0,
++				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTUC) : 0,
++				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTBCA) : 0,
++				    priv->mib ? readl(priv->mib + 0x28) : 0, tx_w0_ctrl,
++				    priv->tx_slot_idx & (CFE_PD_SLOTS - 1));
++		}
++	}
++
 +	if (tx_gen45_ring)
 +		xrdp_tx_publish(priv, bn0, bn1, bns_num, len, 0);
 +	else if (priv->tx_fmt == 2)
@@ -2010,7 +2121,7 @@ new file mode 100644
 +	if (!priv->tx_post_dumped) {
 +		priv->tx_post_dumped = true;
 +		xrdp_rnr_global_dump(ndev, "post-tx");
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP RNR PC_STS moved: open=%08x post-tx=%08x%s\n",
 +			    priv->rnr_pc_first,
 +			    priv->global ? readl(priv->global + RNR_PC_STS) : 0,
@@ -2021,7 +2132,7 @@ new file mode 100644
 +
 +	if (!priv->tx_dumped) {
 +		priv->tx_dumped = true;
-+		netdev_info(ndev,
++		xinfo(ndev,
 +			    "XRDP first TX: %u bytes bn0=%u bn1=%u bns=%u egress_before=%02x egress_now=%02x pd=%08x/%08x/%08x/%08x bb_dest=%08x wakeup=%08x\n",
 +			    len, bn0, bn1, bns_num,
 +			    priv->tx_last_egress,
@@ -2036,14 +2147,20 @@ new file mode 100644
 +	return NETDEV_TX_OK;
 +}
 +
-+/* No RX IRQ is wired on this diagnostic path: kick NAPI periodically. */
-+static void bcm6856_xrdp_timer(struct timer_list *t)
++/* legacy no-op timer callback (timer_setup still references it) */
++static void bcm6856_xrdp_timer(struct timer_list *t) { }
++
++/* v1.0.0: 1 ms hrtimer drives NAPI for sub-3ms RTT (CONFIG_HZ=100 makes
++ * jiffies-based timers 10 ms minimum, too slow). */
++static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
 +{
-+	struct bcm6856_xrdp_priv *priv = from_timer(priv, t, rx_timer);
++	struct bcm6856_xrdp_priv *priv =
++		container_of(hrt, struct bcm6856_xrdp_priv, rx_hrtimer);
 +
 +	if (netif_running(priv->ndev))
 +		napi_schedule(&priv->napi);
-+	mod_timer(&priv->rx_timer, jiffies + msecs_to_jiffies(100));
++	hrtimer_forward_now(hrt, ns_to_ktime(1000000LL));  /* 1 ms */
++	return HRTIMER_RESTART;
 +}
 +
 +static int bcm6856_xrdp_poll(struct napi_struct *napi, int budget)
@@ -2071,7 +2188,9 @@ new file mode 100644
 +		struct sk_buff *skb;
 +		u16 ethertype = 0;
 +		bool rested;
++		unsigned int sl;
 +
++		sl = priv->rx_idx & (RX_RING_ENTRIES - 1);
 +		priv->rx_idx = (priv->rx_idx + 1) & (RX_RING_ENTRIES - 1);
 +		scanned++;
 +
@@ -2081,6 +2200,67 @@ new file mode 100644
 +			 r3 == priv->rx_rest_w3;
 +		if (rested)
 +			continue;
++
++		/*
++		 * v0.17 head-of-line fix.
++		 *
++		 * openwrt_boot46_v16b.log:981/983/989/991 shows the wedge:
++		 *   slot 51  w0=00000000 w1=a4050100 w2=14000080 w3=00000080
++		 *   slot 52  w0=00000000 w1=f0000100 w2=14000080 w3=00000080
++		 *   slot 51 again, rx_bad_phys=3
++		 *
++		 * Decoded big-endian that is abs=1, valid=1, plen=361/60 with a
++		 * buffer address of zero: the Runner already released w0 but the
++		 * stale token w1..w3 kept the slot looking occupied.  A ring is
++		 * walked in order, so one slot that nobody ever clears parks the
++		 * completion window behind it and the Runner stops delivering --
++		 * which is exactly "RX packets:3 then frozen" while GRPKT only
++		 * ever moved +3 for ten transmitted frames.
++		 *
++		 * v0.16 simply `continue`d without touching the slot, so the
++		 * driver re-flagged the same descriptor on every 1024-slot walk
++		 * (rx_bad_phys 1 -> 2 -> 3 is the re-visit).  Clear the whole
++		 * 16 bytes instead: that is the exact retire protocol used by
++		 * Broadcom's own GPL consumer,
++		 *   bcmbca_xrdp_api.c:GetPdFromRamFifo()
++		 *     writel(0, desc_addr + 3); writel(0, desc_addr + 2);
++		 *     writel(0, desc_addr);     writel(0, desc_addr + 1);
++		 * and it makes the slot reusable by the Runner again.
++		 */
++		if (paddr == 0) {
++			/* v0.18.1: word0==0 is NOT a wedge.  CPU_RX_DESCRIPTOR
++			 * .sbpm.bn0 / .fpm.fpm_idx (word0[17:0]) is frequently
++			 * zero for frames the Runner delivers.  Recover this
++			 * slot's buffer address sampled at open() and continue
++			 * with the normal resolve/deliver path below.
++			 */
++			paddr = priv->rx_slot_buf[sl];
++			if (!paddr) {
++				/* No known buffer: retire preserving rest shape,
++				 * NEVER zero the descriptor (that parks the ring). */
++				if (priv->rx_have_rest) {
++					writel(priv->rx_rest_w1, ent + 4);
++					writel(priv->rx_rest_w2, ent + 8);
++					writel(priv->rx_rest_w3, ent + 12);
++				}
++				priv->rx_retired_bad++;
++				if (!priv->rx_hol_reported) {
++					priv->rx_hol_reported = true;
++					priv->rx_hol_slot = sl;
++					netdev_warn(ndev,
++					    "XRDP v0.18.1 slot %u truly empty (w1=%08x w2=%08x plen=%u) -- retired preserving rest\n",
++					    sl, w1, w2, plen);
++				}
++				continue;
++			}
++			if (priv->rx_raw_cnt < 3) {
++				priv->rx_raw_cnt++;
++				netdev_warn(ndev,
++				    "XRDP v0.18.1 slot %u w0=0 RECOVERED buf=%08x w1=%08x plen=%u\n",
++				    sl, paddr, w1, plen);
++			}
++		}
++
 +		if (!(w2 & 0x80000000u))
 +			continue;
 +		if (!plen || plen > RX_LEN_MAX)
@@ -2102,7 +2282,7 @@ new file mode 100644
 +			if (priv->rx_raw_cnt < 3) {
 +				priv->rx_raw_cnt++;
 +				netdev_warn(ndev,
-+					    "XRDP RX raw slot %u: w0=%08x w1=%08x w2=%08x w3=%08x | be32 w0=%08x abs=%u plen=%u off=%u valid=%u | c1=%08x c2=%08x fpm_idx(c2)=%d | rx_bad_phys=%u\n",
++					    "XRDP v0.18.1 RX bad slot %u RETIRED: w0=%08x w1=%08x w2=%08x w3=%08x | be32 w0=%08x abs=%u plen=%u off=%u valid=%u | c1=%08x c2=%08x fpm_idx(c2)=%d | rx_bad_phys=%u\n",
 +					    (unsigned int)((priv->rx_idx +
 +							    RX_RING_ENTRIES - 1) &
 +							   (RX_RING_ENTRIES - 1)),
@@ -2117,9 +2297,17 @@ new file mode 100644
 +					    priv->rx_bad_phys);
 +			} else if (priv->rx_bad_phys == 4) {
 +				netdev_warn(ndev,
-+					    "XRDP RX: further unresolvable descriptors are counted silently (rx_bad_phys=%u)\n",
++					    "XRDP v0.17 RX: further unresolvable descriptors are counted silently (rx_bad_phys=%u)\n",
 +					    priv->rx_bad_phys);
 +			}
++			/* v0.18.1: retire preserving w0 buffer + rest triple. */
++			if (priv->rx_have_rest) {
++				writel(cpu_to_be32(priv->rx_slot_buf[sl]), ent + 0);
++				writel(priv->rx_rest_w1, ent + 4);
++				writel(priv->rx_rest_w2, ent + 8);
++				writel(priv->rx_rest_w3, ent + 12);
++			}
++			priv->rx_retired_bad++;
 +			continue;
 +		}
 +
@@ -2137,22 +2325,48 @@ new file mode 100644
 +
 +		if (!priv->rx_dumped) {
 +			priv->rx_dumped = true;
-+			netdev_info(ndev,
++			xinfo(ndev,
 +				    "XRDP first RX: len=%u off=%u phys=%08x via=%s/cand%d frame_dst=%pM frame_src=%pM ethertype=%04x GRPKT=%08x\n",
 +				    plen, data_off, paddr, region, how,
 +				    src, src + ETH_ALEN, ethertype,
 +				    priv->mib ? readl(priv->mib + 0x28) : 0);
 +		}
 +
-+		/* Hand the same buffer back to the Runner (rest_desc). */
++		/*
++		 * Hand the same buffer back to the Runner.  This is
++		 * rdpa_cpu_ring_rest_desc(p_desc, info->data) -- the frame was
++		 * already memcpy'd into a fresh skb above, so w0 may keep
++		 * pointing at the buffer and only the token words are
++		 * rewritten.  enet_impl7/enet_ring.c:142 does the same thing
++		 * (rest_desc with a buffer) and the 1020/1024 matching
++		 * rest-fingerprint proves this is the shape the Runner expects.
++		 */
++		/* v0.18.1: hand the buffer back with its original w0 intact. */
 +		if (priv->rx_have_rest) {
++			writel(cpu_to_be32(priv->rx_slot_buf[sl]), ent + 0);
 +			writel(priv->rx_rest_w1, ent + 4);
 +			writel(priv->rx_rest_w2, ent + 8);
 +			writel(priv->rx_rest_w3, ent + 12);
 +		}
++		priv->rx_retired_ok++;
++
++		/* v0.15: the frame is copied into a fresh skb; no HW checksum. */
++		skb->ip_summed = CHECKSUM_NONE;
 +
 +		skb->dev = ndev;
 +		skb->protocol = eth_type_trans(skb, ndev);
++		/* v0.16: decoded pkt_type (0=HOST 1=BCAST 2=MCAST 3=OTHERHOST). */
++		if (priv->rx_dbg_cnt < 10) {
++			priv->rx_dbg_cnt++;
++			xinfo(ndev,
++				    "XRDP v0.18.1 RX#%d len=%u dst=%pM src=%pM ethertype=%04x pkt_type=%d GRPKT=%08x GTPKT=%08x GTBYT=%08x retok=%u retbad=%u\n",
++				    priv->rx_dbg_cnt, plen, src, src + ETH_ALEN,
++				    ethertype, (int)skb->pkt_type,
++				    priv->mib ? readl(priv->mib + 0x28) : 0,
++				    xrdp_mib_gtpkt(priv),
++				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTBYT) : 0,
++				    priv->rx_retired_ok, priv->rx_retired_bad);
++		}
 +		netif_receive_skb(skb);
 +		ndev->stats.rx_packets++;
 +		ndev->stats.rx_bytes += plen;
@@ -2161,6 +2375,70 @@ new file mode 100644
 +
 +	if (done < budget)
 +		napi_complete_done(napi, done);
++
++	/*
++	 * v0.18 DECISIVE PROBE.
++	 *
++	 * v17 log: the HOL fix works (RX#2/RX#3 crossed the wedged slot) but
++	 * RX still froze at 3 while GRPKT climbed 0x15e17 -> 0x15e1a.  PDs
++	 * reach the ring and this loop walks all 1024 slots on every poll,
++	 * yet nothing is delivered -- so one predicate rejects them
++	 * silently.  When a poll delivers nothing but GRPKT moved, walk the
++	 * ring and report every slot with the valid bit (w2 bit31) set,
++	 * naming the test that rejected it.  Measurement, not another guess.
++	 */
++	if (!done && priv->mib && priv->rx_probe_cnt < 8) {
++		u32 g = readl(priv->mib + 0x28);
++
++		if (g != priv->rx_probe_grpkt) {
++			unsigned int i, hits = 0;
++
++			priv->rx_probe_grpkt = g;
++			priv->rx_probe_cnt++;
++			xinfo(ndev,
++				    "XRDP v0.18.1 PROBE#%u GRPKT=%08x fifo@82c00800=%08x rx_idx=%u retok=%u retbad=%u\n",
++				    priv->rx_probe_cnt, g,
++				    readl(priv->core0 + RNR_CFE_RX_RING),
++				    priv->rx_idx, priv->rx_retired_ok,
++				    priv->rx_retired_bad);
++			for (i = 0; i < RX_RING_ENTRIES && hits < 8; i++) {
++				void __iomem *e = priv->rx_ring +
++					i * RX_RING_ENTRY_SZ;
++				u32 a0 = readl(e + 0), a1 = readl(e + 4);
++				u32 a2 = readl(e + 8), a3 = readl(e + 12);
++				u32 bw1 = be32_to_cpu(a1);
++				u32 bw2 = be32_to_cpu(a2);
++				u32 bp = (bw1 >> 2) & 0x3fff;
++				bool isr = priv->rx_have_rest &&
++					   a1 == priv->rx_rest_w1 &&
++					   a2 == priv->rx_rest_w2 &&
++					   a3 == priv->rx_rest_w3;
++				const char *why;
++
++				if (!(bw2 & 0x80000000u))
++					continue;
++				if (xrdp_rd_be32(e + 0) == 0)
++					why = "PADDR0";
++				else if (!bp || bp > RX_LEN_MAX)
++					why = "BADPLEN";
++				else if (isr)
++					why = "RESTED";
++				else
++					why = "RESOLVE?";
++				hits++;
++				xinfo(ndev,
++					    "XRDP v0.18.1 PROBE#%u slot %u %s: %08x %08x %08x %08x | plen=%u off=%u valid=%u\n",
++					    priv->rx_probe_cnt, i, why,
++					    a0, a1, a2, a3, bp,
++					    (bw2 >> 6) & 0x7f,
++					    (bw2 >> 31) & 1u);
++			}
++			if (!hits)
++				xinfo(ndev,
++					    "XRDP v0.18.1 PROBE#%u: no slot anywhere in the ring has the valid bit set\n",
++					    priv->rx_probe_cnt);
++		}
++	}
 +	return done;
 +}
 +
@@ -2211,7 +2489,7 @@ new file mode 100644
 +	MAPnamed(1, global);
 +	MAPnamed(2, sbpm);
 +	MAPnamed(3, unimac);
-+	/* v0.11: read-only window over all six UNIMAC command registers. */
++	/* v0.12: read-only window over all six UNIMAC command registers. */
 +	priv->unimac_all = devm_ioremap(dev, 0x82da0000UL,
 +					UNIMAC_MIB_PORT_STRIDE * UNIMAC_MIB_PORT_COUNT);
 +	if (!priv->unimac_all)
@@ -2289,7 +2567,7 @@ new file mode 100644
 +	 * one coherent 2 KiB block is enough because the descriptor is repointed
 +	 * at every send and the OWN bit serialises reuse.
 +	 */
-+	priv->tx_buf = dmam_alloc_coherent(dev, CFE_TX_BUF_SZ,
++	priv->tx_buf = dmam_alloc_coherent(dev, CFE_TX_BUF_SZ * CFE_PD_SLOTS,
 +					   &priv->tx_buf_phys, GFP_KERNEL);
 +	if (!priv->tx_buf) {
 +		dev_err(dev, "XRDP: cannot allocate the CPU-TX frame buffer\n");
@@ -2333,13 +2611,17 @@ new file mode 100644
 +
 +	/* Stable local MAC; CFE does not program a real one for eth0. */
 +	{
-+		u8 mac[ETH_ALEN] = { 0x02, 0x68, 0x56, 0x00, 0x00, 0x01 };
++		/* v0.15: use the board CFE/OTP MAC so ARP replies aimed at
++		 * c4:a1:51:0f:16:d2 are not dropped as PACKET_OTHERHOST. */
++		u8 mac[ETH_ALEN] = { 0xc4, 0xa1, 0x51, 0x0f, 0x16, 0xd2 };
 +
 +		eth_hw_addr_set(ndev, mac);
 +	}
 +
-+	netif_napi_add_weight(ndev, &priv->napi, bcm6856_xrdp_poll, 64);
-+	timer_setup(&priv->rx_timer, bcm6856_xrdp_timer, 0);
++	netif_napi_add_weight(ndev, &priv->napi, bcm6856_xrdp_poll, 256);
++	timer_setup(&priv->rx_timer, bcm6856_xrdp_timer, 0); /* legacy, unused in v1.0.0 */
++	hrtimer_init(&priv->rx_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++	priv->rx_hrtimer.function = bcm6856_xrdp_hrtimer;
 +	bcm6856_xrdp_setup(ndev);
 +
 +	ret = register_netdev(ndev);
@@ -2365,6 +2647,7 @@ new file mode 100644
 +	struct net_device *ndev = platform_get_drvdata(pdev);
 +	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
 +
++	hrtimer_cancel(&priv->rx_hrtimer);
 +	del_timer(&priv->rx_timer);
 +	unregister_netdev(ndev);
 +	netif_napi_del(&priv->napi);
@@ -2391,6 +2674,3 @@ new file mode 100644
 +MODULE_AUTHOR("TEWA-1000G mainline port");
 +MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v0.10.0 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM resolver)");
 +MODULE_LICENSE("GPL");
-
--- 
-2.43.0

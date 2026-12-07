@@ -1,0 +1,34 @@
+# BCM6856 Runner PON firmware manifest
+#
+# Source: stock rdpa.ko (4.1.51 SMP preempt mod_unload aarch64)
+# Source size: 5271304 bytes
+# Extraction: python3 extract_pon_fw.py
+#
+# COPYRIGHT BOUNDARY: the *.bin blobs are derived from Broadcom closed-source
+# rdpa.ko and are for local offline research only. DO NOT commit *.bin to git.
+# This manifest + the extractor script are the only committed artifacts.
+#
+FILE                               SIZE       OFFSET                                MD5   STATUS
+----------------------------------------------------------------------------------------------------
+bcm6856_pon_fw_0.bin              32768 0x00203f48   f1e89b68dbe12f73fe258483c565f9c7       OK
+bcm6856_pon_fw_1.bin              32768 0x0020bf50   353288227c6a3280838796f62f417588       OK
+bcm6856_pon_fw_2.bin              32768 0x00213f58   64e0945ad1cf9f7855fcda4a676afcad       OK
+bcm6856_pon_fw_3.bin              32768 0x0021bf60   07b0783ca1fea31cfc040038d1c9e748       OK
+bcm6856_pon_fw_4.bin              32768 0x00223f68   b4931b6baae04abbcbef38a896aeca68       OK
+bcm6856_pon_fw_5.bin              32768 0x0022bf70   ebef84ab9b926e9d7d9f5571fc8b43a8       OK
+bcm6856_pon_fw_6.bin              32768 0x00233f78   67b23fb89a352deaf3adfff813539de8       OK
+bcm6856_pon_predict_0.bin          1024 0x001fc990   8cbca2bcf8e6c12e9b192376fcf7b59e       OK
+bcm6856_pon_predict_1.bin          1024 0x001fcd90   40b05bd174f33304e39637a50cdd102d       OK
+bcm6856_pon_predict_2.bin          1024 0x001fd190   d8ed89ed60770eb7dd09f1bc08df5290       OK
+bcm6856_pon_predict_3.bin          1024 0x001fd590   d44ab2bf0f71c7544ce4d04d00f63eb7       OK
+bcm6856_pon_predict_4.bin          1024 0x001fd990   c882fcc8a1962abda121adac31646836       OK
+bcm6856_pon_predict_5.bin          1024 0x001fdd90   1f1bbcd693eb7b97cfc7bf5e5e8d557d       OK
+bcm6856_pon_predict_6.bin          1024 0x001fe190   9fadee80b8c981e1859c472f6b6febb1       OK
+----------------------------------------------------------------------------------------------------
+TOTAL: 14 blobs (7 fw_binary x 32768B + 7 fw_predict x 1024B)
+OVERALL: ALL MD5 MATCH
+
+Loading note: fw_binary_N must be paired with fw_predict_N (same index).
+Runtime path for request_firmware():
+  /lib/firmware/brcm/bcm6856_pon_fw_0.bin  ... _6.bin
+  /lib/firmware/brcm/bcm6856_pon_predict_0.bin ... _6.bin
