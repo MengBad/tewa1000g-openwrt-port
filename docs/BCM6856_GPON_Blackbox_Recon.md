@@ -10,9 +10,9 @@
 
 | # | 结论 | 依据 |
 |---|---|---|
-| 1 | **GPON MAC 完整寄存器窗口 = `0x82db0000–0x82db1bff`**（7 KB），TX 侧 `0x0000–0x0aff`，GTC/RX 侧 `0x1000–0x1bff`，全部**字节寻址** | `gponstack.ko` 20 个 `*_ADDRS` 基址 + 151 个 `*_REG` 描述符 |
+| 1 | **GPON MAC 完整寄存器窗口 = `0x82db0000–0x82db1bff`**（7 KB），TX 侧 `0x0000–0x0aff`，GTC/RX 侧 `0x1000–0x1bff`，全部**32-bit 对齐**（`readl/writel`，`ru_reg_rec.addr` 为块内字节偏移，`ru_reg_rec.index` 只是序号，**不是偏移**） | `gponstack.ko` 20 个 `*_ADDRS` 基址 + 151 个 `*_REG` 描述符 + aarch64 反汇编实测 |
 | 2 | **WAN TOP / Gearbox / SerDes 窗口 = `0x82db2000–0x82db20ff`**，`WAN_PHYS_BASE=0x82db2000` size `0x1000` | `6856_map_part.h:213` + `bcm_pondrv.ko` 13 个 `*_ADDRS` |
-| 3 | **TX 门控有三级硬件开关，全部可独立强制关断** → RX-only 可做到"任何上层误写都无法发光" | `FORCE_LBE_CONTROL`(0x82db209c) / `TEN`(0x82db0001) / `GEARBOX_0`(0x82db2004) |
+| 3 | **TX 门控有三级硬件开关，全部可独立强制关断** → RX-only 可做到"任何上层误写都无法发光" | `FORCE_LBE_CONTROL`(0x82db209c) / `TEN`(**0x82db0004**) / `GEARBOX_0`(0x82db2004) |
 | 4 | **Runner PON 微码可 100% 提取**：`rdpa.ko` 内 7×`fw_binary_N`（各 32,768 B）+ 7×`fw_predict_N`（各 1,024 B），已给出精确 file offset 与 md5 | `rdpa.ko` 符号表 + `.data` 实测 |
 | 5 | **`bcmgpon.ko` 不直接碰任何寄存器**（无一个 `0x8xxxxxxx` 立即数）→ 全部经 `rdpa_*`/`bdmf_*` 抽象下发 | 193 KB `.text` 全量立即数扫描 |
 | 6 | **GPON 状态机 O1–O7 完整可读**（O1 1680 B / O2 3080 B / O3 3772 B / O4 4424 B / O5 5828 B / O6 2280 B / O7 824 B）→ O1→O2 只需重写 3+4 个事件处理 | `gponstack.ko` 43 个 `p_sm_*` 符号 |
@@ -259,6 +259,14 @@ md5sum /tmp/fw_binary_*.bin   # 应逐项匹配 §2.1 表
 
 ### 3.3 GPON MAC 寄存器表（`0x82db0000–0x82db1bff`，来自 `gponstack.ko` 20 个 `*_ADDRS` + 151 个 `*_REG`）
 
+> **⚠️ 读表前必读（v0.2.0 修正）**：`gponstack.ko` 的 `ru_reg_rec`（56 字节）里
+> `+0x08 u32 addr` 才是**块内字节偏移**（4 字节对齐），`+0x18 u32 index` 只是**全局寄存器序号**。
+> 早期版本把 `index`（0x57/0x58/0x5b/0x5e…）误当字节偏移，造成整张 RX 表地址错误 —— 例如
+> 无光纤时 `readb(0x82db1057)` 竟读出 `LOF=0`。本表已按 `addr` 字段 + `*_ADDRS` 基址全量重算，
+> **所有可直接访问的地址都是 4 字节对齐、必须用 `readl()/writel()`**。
+> 反汇编铁证：`ag_drv_gpon_rx_general_config_rcvr_status_get` = `ldr w4,[x4]`（+0），
+> `..._rcvr_config_get` = `ldr w1,[x1,#4]`（+4）。
+
 **基址**：
 ```
 GPON_TX_GEN_CTRL_                 0x82db0000    GPON_TX_INTERRUPT_CONTROLLER_      0x82db0024
@@ -276,55 +284,58 @@ GPON_RX_SHORT_FRAME_               0x82db1aa0    GPON_RX_GRX_DEBUG_DBG_SEL_     
 **TX 侧（发送/突发门控）**：
 | 地址 | 名称 | 关键位 |
 |---|---|---|
-| `0x82db0000` | `TDLY` | `[1:0]`FDLY `[3:2]`BDLY |
-| **`0x82db0001`** | **`TEN`（Transmitter ENable）** | **`[0]`TXEN `[7]`MISCTXEN** 其余：BIPEN/FECEN/LOOPBEN/PLSEN/RNGEN/SCREN/TDMEN |
-| `0x82db0002` | `POL` | 极性 |
-| `0x82db0003/04/05` | `NPREP / TPVLD / TDBVLD` | 前导/有效延迟 |
-| `0x82db0006` | `TDBCONF` | `[11]`DBFLUSH |
-| `0x82db0007` | `TPCLR` | — |
-| `0x82db002c..2e` | `TXISR0/1/2` | `TXISR2` `[1]`ROGUE_ONU_DIFF `[2]`ROGUE_ONU_LEVEL |
-| `0x82db002f..31` | `TXIER0/1/2` | 中断使能 |
-| `0x82db0032..34` | `TXITR0/1/2` | 中断测试 |
-| `0x82db0061` | **`ONUID`** | ONU-ID（O5 才写） |
-| `0x82db0062..65` | `IND / PROD / PRODS / PRRB` | 指示/生产/PRBS |
-| `0x82db0066` | `DELC` | 延迟补偿 |
-| `0x82db0067` | `MISCAC1` | — |
-| **`0x82db0068`** | **`MISCAC2`** | **`[0]`PLOAMU**（PLOAM 上载使能） |
-| `0x82db0069` | `ESALL` | — |
-| `0x82db006a/6b/6c/6d` | `QFORCNTR / PLSS / PLSRS / BIPS` | — |
-| `0x82db006e` | `CRCOFF` | `[1]`CRCOC |
-| `0x82db006f` | `FLUSH` | `[9]`FLIMM `[4:0]`FLQ `[14:8]`FLEN |
-| `0x82db0070` | `FLSHDN` | — |
-| `0x82db0071` | `RDYIND` | — |
-| `0x82db0072..77` | `DVSLP / DVSTP / DVHLD / DPEN / DSTP / DHLD` | DBA/GEM 门控 |
-| `0x82db0078` | `ROGUE_ONU_EN` | `[2]`ROGUE_DV_SEL `[4]`ROGUE_DIFF_CLR `[3]`ROGUE_LEVEL_CLR |
-| `0x82db0079/7a` | `ROGUE_LEVEL_TIME / ROGUE_DIFF_TIME` | `[9:0]` 窗口 |
-| `0x82db022b..31` | `RPLM / IPLM / UPLM / NPLM3..NPLM0` | PLOAM 上载 FIFO |
-| `0x82db0232/233` | `IDBR / IDBRBYTE5` | Idle Burst |
-| `0x82db0234..243` | `NDBR0..7 (+BYTE5)` | 8 组 NDBR（burst profile） |
-| `0x82db0244` | `NDBR8TO39` | 32 组批量 |
-| `0x82db0545..54b` | `PDP / PDPGRP / TQP / TDQPGRP / TDQP / LBP / TTH` | FIFO 阈值 |
-| `0x82db084c/84d` | `TQCNTR / TQPDCNTR` | FIFO 计数 |
-| `0x82db0a4e..0a56` | `IAC/RAC/RDBC/TPC/TGC/TIC/RIPC/RNPC/RSPC` | TX 统计 |
+| `0x82db0000` | `TDLY` | `[14:0]`BDLY `[18:16]`FDLY `[21:19]`SDLY |
+| **`0x82db0004`** | **`TEN`（Transmitter ENable）** | **`[0]`TXEN `[7]`MISCTXEN** 其余：`[1]`SCREN `[2]`BIPEN `[3]`FECEN `[4]`LOOPBEN `[5]`PLSEN `[6]`TDMEN `[8]`RNGEN |
+| `0x82db0008` | `POL` | 极性 |
+| `0x82db0010/14/18` | `NPREP / TPVLD / TDBVLD` | 前导/有效延迟 |
+| `0x82db001c` | `TDBCONF` | `[11]`DBFLUSH |
+| `0x82db0020` | `TPCLR` | — |
+| idx `0x2c..0x2e` | `TXISR0/1/2` | `TXISR2` `[1]`ROGUE_ONU_DIFF `[2]`ROGUE_ONU_LEVEL |
+| idx `0x2f..0x31` | `TXIER0/1/2` | 中断使能 |
+| idx `0x32..0x34` | `TXITR0/1/2` | 中断测试 |
+| **`0x82db0050`** | **`ONUID`** | ONU-ID（O5 才写） |
+| idx `0x62..0x65` | `IND / PROD / PRODS / PRRB` | 指示/生产/PRBS |
+| idx `0x66` | `DELC` | 延迟补偿 |
+| idx `0x67` | `MISCAC1` | — |
+| **`0x82db00e0`** | **`MISCAC2`** | **`[0]`PLOAMU**（PLOAM 上载使能）`[2:1]`DBRU `[3]`FECU `[9:4]`QU |
+| idx `0x69` | `ESALL` | — |
+| idx `0x6a..0x6d` | `QFORCNTR / PLSS / PLSRS / BIPS` | — |
+| idx `0x6e` | `CRCOFF` | `[1]`CRCOC |
+| **`0x82db0194`** | `FLUSH` | `[9]`FLIMM `[4:0]`FLQ `[14:8]`FLEN |
+| idx `0x70` | `FLSHDN` | — |
+| idx `0x71` | `RDYIND` | — |
+| idx `0x72..0x77` | `DVSLP / DVSTP / DVHLD / DPEN / DSTP / DHLD` | DBA/GEM 门控 |
+| idx `0x78` | `ROGUE_ONU_EN` | `[2]`ROGUE_DV_SEL `[4]`ROGUE_DIFF_CLR `[3]`ROGUE_LEVEL_CLR |
+| idx `0x79/0x7a` | `ROGUE_LEVEL_TIME / ROGUE_DIFF_TIME` | `[9:0]` 窗口 |
+| idx `0x22b..0x231` | `RPLM / IPLM / UPLM / NPLM3..NPLM0` | PLOAM 上载 FIFO |
+| idx `0x232/0x233` | `IDBR / IDBRBYTE5` | Idle Burst |
+| idx `0x234..0x243` | `NDBR0..7 (+BYTE5)` | 8 组 NDBR（burst profile） |
+| idx `0x244` | `NDBR8TO39` | 32 组批量 |
+| idx `0x545..0x54b` | `PDP / PDPGRP / TQP / TDQPGRP / TDQP / LBP / TTH` | FIFO 阈值 |
+| idx `0x84c/0x84d` | `TQCNTR / TQPDCNTR` | FIFO 计数 |
+| idx `0xa4e..0xa56` | `IAC/RAC/RDBC/TPC/TGC/TIC/RIPC/RNPC/RSPC` | TX 统计 |
+
+> ⚠️ 上表中 `idx N` 表示**寄存器序号（`ru_reg_rec.index`）**，**不是字节偏移**，禁止直接拿去 `readb/readl`。
+> 已核实并给出绝对地址的行才是可直接访问的（4 字节对齐，用 `readl/writel`）。
 
 **RX/GTC 侧（Phase 1 只读路径的核心）**：
 | 地址 | 名称 | 关键位 |
 |---|---|---|
-| **`0x82db1057`** | **`RCVR_STATUS`** | **`[0]`LOF `[1]`FEC_STATE `[2]`LCDG_STATE** |
-| **`0x82db1058`** | **`RCVR_CONFIG`** | **`[0]`DES_DISABLE `[1]`FEC_DISABLE `[2]`RX_DISABLE** |
-| `0x82db1059` | `LOF_PARAMS` | `[3:0]`DELTA `[7:4]`ALPHA |
-| `0x82db105a` | `RANDOMSD` | 随机种子 |
-| `0x82db106b/6c/6d` | `GRXISR / GRXIER / GRXITR` | `[4]`LOFCHNG `[2]`LCDGCHNG 等 |
-| **`0x82db107e`** | **`RX_PLOAM_ONU_ID`** | **`[7:0]`ONU_ID `[8]`ONU_ID_DISABLE** |
-| `0x82db107f` | `RX_PLOAM_PARAMS` | `[?]`FAPL / CRC_OVERRD / IDLE_FILTER |
-| `0x82db1090/91/92` | `RANG_ALC_ID / ALC_ID_CFG / RANG_ALC_ID_EN` | `[0]`ALLOC_EN |
+| **`0x82db1000`** | **`RCVR_STATUS`** | **`[0]`LOF `[1]`FEC_STATE `[2]`LCDG_STATE `[11:8]`BIT_ALIGN** |
+| **`0x82db1004`** | **`RCVR_CONFIG`** | **`[0]`DES_DISABLE `[1]`FEC_DISABLE `[2]`RX_DISABLE `[3]`LOOPBACK_ENABLE `[4]`FEC_FORCE `[5]`FEC_ST_DISC `[6]`SQUELCH_DIS `[7]`SOP_RESET `[8]`DIN_POLARITY** |
+| `0x82db1008` | `LOF_PARAMS` | `[3:0]`DELTA `[7:4]`ALPHA |
+| `0x82db100c` | `RANDOMSD` | 随机种子 |
+| `0x82db1010/14/18` | `GRXISR / GRXIER / GRXITR` | `[0]`RXFIFO `[1]`TDMFIFO `[2]`AES `[3]`ACCFIFO `[4]`LOFCHNG `[5]`LCDGCHNG `[6]`FECCHNG `[7]`TOD `[8]`FWI |
+| **`0x82db1020`** | **`RX_PLOAM_ONU_ID`** | **`[7:0]`ONU_ID `[8]`ONU_ID_DISABLE** |
+| `0x82db1028` | `RX_PLOAM_PARAMS` | `[0]`CRC_OVERRD `[1]`IDLE_FILTER `[2]`FAPL |
+| idx `0x90/0x91/0x92` | `RANG_ALC_ID / ALC_ID_CFG / RANG_ALC_ID_EN` | `[0]`ALLOC_EN |
 | `0x82db1120` | `CLK_8KHZ` | — |
 | `0x82db1130` | `CONGESTION` | `THRESH` |
 | `0x82db1200..` | `PORT_ID` | `CFG / DISABLE / FULLCFG / LASTIND / MASK` |
 | `0x82db1700..` | `ENCRYPTION` | `KEY / SF_CNTR / SWITCH_TIME` |
 | `0x82db1800..` | `AMD2` | NANOS_PER_CLK / NSPARTINC / TOD/TS 读写 |
-| `0x82db1a00..` | `PM_COUNTER` | 21 个：`PLOAMERR / BIP / BITERROR / AESERROR / SYMERROR / FECCCWCNT / FECUCCWCNT / ETHPACK / ETHBYTECNT / GEMFRAG / TDMFRAG / TDMSTATS / BWMAPERR / BW_CNT / PLONUCNT / PLBCSTCNT / PLENDERR / SFMISMATCH / ETHFRAG ...` |
-| `0x82db1a80..` | `BWMAP_RECORD` | CONFIG/ENABLE/RDATA/READ_IF/STATUS |
+| `0x82db1a00..0x82db1a53` | `PM_COUNTER` | **21 个 u32，步长 `+0x04`**：`+0x00`BWMAPERR `+0x04`PLOAMERR `+0x08`PLENDERR `+0x0c`SFMISMATCH `+0x10`BIP `+0x14`GEMFRAG `+0x18`ETHPACK `+0x1c`TDMFRAG `+0x20`SYMERROR `+0x24`BITERROR `+0x28`AESERROR `+0x2c`TDMSTATS `+0x30`ETHFRAG `+0x34`ETHBYTECNT `+0x38`FECUCCWCNT `+0x3c`FECCCWCNT `+0x40`PLONUCNT `+0x44`PLBCSTCNT `+0x48/+0x4c`保留 `+0x50`BW_CNT |
+| `0x82db1a80..0x82db1a90` | `BWMAP_RECORD` | **CONFIG `0x82db1a80`**（`[0]`STOP_ON_MAP_END `[1]`RCD_ALL `[2]`RCD_ALL_ONU `[3]`RCD_SPECIFIC_ALLOC `[15:4]`SPECIFIC_ALLOC）**ENABLE `0x82db1a84`**（`[0]`RCD_ENABLE）**STATUS `0x82db1a88`**（`[0]`RCD_DONE `[1]`RCD_MISMATCH `[2]`ECD_EMPTY `[8:3]`RCD_LAST_PTR）**READ_IF `0x82db1a8c`**（`[5:0]`READ_ADDR）**RDATA `0x82db1a90`**（`[31:0]`RCD_DATA） |
 | `0x82db1aa0..` | `SHORT_FRAME` | SHORT0/1/2 |
 | `0x82db1b00` | `GRX_DEBUG_DBG_SEL` | DBG_SEL |
 
@@ -343,8 +354,10 @@ writel(0x0000000D, (void __iomem *)(wan + 0x009C));
  *    此后无论 TXEN / NDBR / Early-TXEN 怎样翻转，LBE 恒为低。 */
 
 /* ── 保险 2：GPON MAC 发送器总闸 TXEN + MISCTXEN 清零 ─────────────── */
-u8 v = readb(gpon + 0x0001);
-writeb(v & ~0x81, gpon + 0x0001);          /* bit0 TXEN=0, bit7 MISCTXEN=0 */
+/* ⚠️ 真实地址是 0x82db0004（u32），不是 0x82db0001！
+ *    0x82db0001 是 TDLY 的第二个字节，写它会破坏 BDLY 却完全不碰发射使能。 */
+u32 t = readl(gpon + 0x0004);
+writel(t & ~0x00000081, gpon + 0x0004);     /* bit0 TXEN=0, bit7 MISCTXEN=0 */
 
 /* ── 保险 3：Gearbox TX 通道保持复位 ──────────────────────────────── */
 u32 g = readl(wan + 0x0004);
@@ -353,6 +366,10 @@ writel(g | 0x00000003, wan + 0x0004);       /* SW_RESET_TXFIFO_RESET | SW_RESET_
 /* ── 补充：Early-TXEN 旁路（防止提前拉高）──────────────────────────── */
 u32 e = readl(wan + 0x0030);
 writel(e | 0x04000000, wan + 0x0030);       /* EARLY_TXEN_BYPASS=1 */
+
+/* ── 补充 2：MISCAC2.PLOAMU 清零（PLOAM 上载 = 上行 TX 路径）───────── */
+u32 m = readl(gpon + 0x00e0);
+writel(m & ~0x00000001, gpon + 0x00e0);     /* PLOAMU = 0 */
 ```
 
 **为什么必须三重**：`bcmgpon.ko` 里存在 `bcm_ploamSetLonglaser`（0x38 B）+ `g_laserTestMode` 这条"手动点灯"路径，`bcm_pondrv.ko` 里存在 `ngpon_wan_top_enable_transmitter`（0x8c B）与 `gpon_ngpon_wan_top_set_lbe_invert`（0x4c B）会翻转 LBE 极性。只靠"不调用这些函数"是不可验证的；`FORCE_LBE` 是唯一在下游强制覆盖的硬件级真值。
@@ -360,30 +377,30 @@ writel(e | 0x04000000, wan + 0x0030);       /* EARLY_TXEN_BYPASS=1 */
 ### 3.5 RX 使能（Phase 1 唯一需要打开的路径）
 
 ```c
-/* 1) 接收器配置：开启 RX，按 OLT 决定 FEC，DES 打散关掉 */
-u8 rc = readb(gpon + 0x1058);
+/* 1) 接收器配置：开启 RX；DES_DISABLE 必须保持 0（现网 GTC 下行是加扰的） */
+u32 rc = readl(gpon + 0x1004);
 rc &= ~0x04;        /* RX_DISABLE = 0  → 接收器开 */
-rc &= ~0x02;        /* FEC_DISABLE = 0 → FEC 使能（若 OLT 用 FEC 则必须开；不用时可置 1） */
-rc |=  0x01;        /* DES_DISABLE = 1 → 关扰码，便于裸看 GTC 头 */
-writeb(rc, gpon + 0x1058);
+rc &= ~0x01;        /* DES_DISABLE = 0 → 保持解扰，兼容现网加扰 GTC 帧 */
+writel(rc, gpon + 0x1004);
 
-/* 2) LOF 门限：DELTA[3:0]=8, ALPHA[7:4]=8（典型 2.5G/1.25G 收敛值） */
-writeb(0x88, gpon + 0x1059);
+/* 2) LOF 门限：DELTA[3:0]=2, ALPHA[7:4]=2（典型 2.5G/1.25G 收敛值） */
+writel(0x22, gpon + 0x1008);
 
 /* 3) 打开 LOF / LCDG 变化中断 */
-u8 ie = readb(gpon + 0x106c);
-writeb(ie | 0x10 | 0x04, gpon + 0x106c);   /* LOFCHNG | LCDGCHNG */
+u32 ie = readl(gpon + 0x1014);
+writel(ie | 0x10 | 0x20, gpon + 0x1014);   /* LOFCHNG(b4) | LCDGCHNG(b5) */
 
 /* 4) 轮询/中断读状态 —— O1 = LOF=1，O2 = LOF=0 且 LCDG_STATE=1 */
-u8 st = readb(gpon + 0x1057);
+u32 st = readl(gpon + 0x1000);
 bool lof  = st & 0x01;
 bool lcdg = st & 0x04;
 bool fec  = st & 0x02;
 
 /* 5) 读 PLOAMd（下游广播），ONU-ID 过滤必须关闭才能看到全部 PLOAMd */
-writeb(readb(gpon + 0x107e) | 0x100, gpon + 0x107e);  /* ONU_ID_DISABLE = 1 */
-/* PLOAMd 从 0x82db1020 起的 RX_PLOAM 块取（ONU_ID / PARAMS），
- * 逐条 PLOAM 数据在 GPON_RX_PLOAM 块 + PM_COUNTER 的 PLOAMERR/PLONUCNT 计数交叉验证 */
+u32 pid = readl(gpon + 0x1020);
+writel(pid | 0x100, gpon + 0x1020);        /* ONU_ID_DISABLE = 1 */
+/* PLOAMd 从 0x82db1020 起的 RX_PLOAM 块取（ONU_ID @0x1020 / PARAMS @0x1028），
+ * 逐条 PLOAM 数据在 GPON_RX_PLOAM 块 + PM_COUNTER 的 PLOAMERR(+0x04)/PLONUCNT(+0x40) 计数交叉验证 */
 ```
 
 ### 3.6 O1 → O2 的原厂调用链（可 1:1 重写）
@@ -425,9 +442,9 @@ gs_activation_state_names / gs_link_state_names / gs_link_sub_state_names
    - 硬件动作：**仍然 §3.4 三重关断**（O2 期间绝对不能点亮激光，原厂这里的 `disable_serial_number_message_with_disable_event` 就是处理"OLT 让我别发"的路径）。
    - 判据：收到 `Upstream_Overhead` → `p_sm_standby_o2_state_upstream_overhead_message_event`（0x6a8）→ 记录 `delimiter/preamble/BIP/FEC` 参数 → 进 O3。
 3. **O2 期间需要读的东西（全部是只读寄存器）**：
-   - `RCVR_STATUS`（0x82db1057）：`LOF / FEC_STATE / LCDG_STATE`
-   - `RX_PLOAM_ONU_ID`（0x82db107e）：`ONU_ID_DISABLE=1` 时能收到所有 PLOAMd
-   - `PM_COUNTER`（0x82db1a00 起）：`PLONUCNT`（PLOAMu 计数）、`PLOAMERR`、`PLOBSTCNT` 用来确认"我真的在收"
+   - `RCVR_STATUS`（**0x82db1000**）：`LOF / FEC_STATE / LCDG_STATE`
+   - `RX_PLOAM_ONU_ID`（**0x82db1020**）：`ONU_ID_DISABLE=1` 时能收到所有 PLOAMd
+   - `PM_COUNTER`（0x82db1a00 起，步长 +4）：`PLONUCNT`（+0x40）、`PLOAMERR`（+0x04）、`PLBCSTCNT`（+0x44）用来确认"我真的在收"
    - `BWMAP_RECORD`（0x82db1a80）：可旁路观察 OLT 的 BWMap（可选，O2 不需要）
 
 **Phase 1 不需要的东西**（明确划界）：O3 的 serial_number 上发、O4 的 ranging（要发 Serial_Number_ONU / Ranging 突发）、O5 的一切（PLOAMu/GEM/加密/DBA）。**这三段一旦触发就是发光，Phase 1 一律不做。**
@@ -466,7 +483,7 @@ INTERRUPT_WAN_XGRX               = 139
 │  · RX 使能（§3.5），request_irq(131) + request_irq(136)            │
 │  · O1⇄O2 极小状态机（§3.6），只读 PLOAMd 并打印                    │
 │  · debugfs: /sys/kernel/debug/gpon-rx/{regs,status,ploam,counters} │
-│  · 硬拒绝：任何写 0x82db0001 / 0x82db209c 的路径都不存在            │
+│  · 硬拒绝：任何置位 TXEN(0x82db0004.b0) / PLOAMU(0x82db00e0.b0) 的路径都不存在 │
 └───────────────────────────────────────────────────────────────────┘
    ✗ 不实现：bdmf / rdpa / pmd / gponstack / O3..O7 / GEM / DBA / AES / OMCI
 ```
@@ -501,12 +518,14 @@ gpon_rx: gpon@82db0000 {
 
 ```
 [ ] readl(wan+0x209C) & 0x0D == 0x0D   且  & 0x02 == 0     → FORCE_LBE 生效
-[ ] readb(gpon+0x0001) & 0x81 == 0x00                      → TXEN/MISCTXEN 关
+[ ] readl(gpon+0x0004) & 0x81 == 0x00                      → TXEN/MISCTXEN 关（真实 TEN 地址）
 [ ] readl(wan+0x2004) & 0x03 == 0x03                       → Gearbox TX 复位
-[ ] readb(gpon+0x1058) & 0x04 == 0x00                      → RX 已开
-[ ] readb(gpon+0x1057) & 0x01 == 0x01  (初始 LOF=1)        → 还没同步
+[ ] readl(wan+0x2030) & 0x04000000 != 0                    → EARLY_TXEN_BYPASS 生效
+[ ] readl(gpon+0x1004) & 0x04 == 0x00                      → RX 已开
+[ ] readl(gpon+0x1004) & 0x01 == 0x00                      → DES_DISABLE=0（解扰保持）
+[ ] readl(gpon+0x1000) & 0x01 == 0x01  (初始 LOF=1)        → 还没同步
 然后等 LOF→0，且 LCDG_STATE==1                             → 进入 O2，PLOAMd 可读
-[ ] 全程 readb(gpon+0x0068) & 0x01 == 0x00                 → PLOAMU 从未置位（铁证没发过上行）
+[ ] 全程 readl(gpon+0x00E0) & 0x01 == 0x00                 → PLOAMU 从未置位（铁证没发过上行）
 [ ] 全程 readl(wan+0x209C) 值未被任何代码改写              → 定时复核
 ```
 
