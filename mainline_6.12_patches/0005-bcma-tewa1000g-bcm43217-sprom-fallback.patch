@@ -1,0 +1,138 @@
+--- /dev/null
++++ b/drivers/bcma/sprom_tewa1000g.c
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * TEWA-1000G (BCM6856) fallback SPROM for the on-board BCM43217 WiFi card.
++ *
++ * The BCM43217 sits behind a bcma PCI bridge (14e4:a8db).  The card/board has
++ * no real SPROM/OTP, so bcma hands b43 an all-zero ssb_sprom.  b43 then treats
++ * the N-PHY (rev 17, radio 2057 rev 14) as an external-PA design and cannot
++ * find a 2GHz EPA gain table:
++ *
++ *   b43-phy1 ERROR: No 2GHz EPA gain table available for this device
++ *
++ * Root cause (Linux 6.12):
++ *   phy_n.c:6477   nphy->ipa2g_on = sprom->fem.ghz2.extpa_gain == 2;
++ *   tables_nphy.c:3685 b43_nphy_get_tx_gain_table()
++ *       2GHz rev>=3, !ipa2g_on -> switch(phy->rev) has NO case 17
++ *                              -> "No 2GHz EPA gain table ..." + NULL
++ *   tables_nphy.c:3645 b43_nphy_get_ipa_gain_table()
++ *       case 17 + radio_rev == 14 -> b43_ntab_tx_gain_ipa_2057_rev14_2g
++ *
++ * The vendor calibration blob (/root/work/v12_build/etc/wlan/
++ * bcm43217_TY968560D9CT_map.bin, 440 bytes) is a raw SPROM rev-11 image for
++ * this exact board.  Its FEM2G word at 0xae is 0x0415 -> extpa_gain bits
++ * [2:1] = 2, i.e. the card is an integrated-PA (IPA) design.  We replay the
++ * vendor values here so b43 selects the matching IPA gain table instead of
++ * the non-existent EPA one.  Only BCM43217 is answered; the 5GHz BCM4352
++ * path is untouched (-ENOENT).
++ */
++#include <linux/bcma/bcma.h>
++#include <linux/ssb/ssb.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/errno.h>
++#include <linux/string.h>
++
++/* Locally administered unicast MAC: the vendor blob has an all-zero il0mac,
++ * so use the documented fallback (boot14/15 used this exact address). */
++static const u8 tewa_il0mac[6] = { 0x02, 0x68, 0x56, 0x00, 0x10, 0x01 };
++
++static int tewa1000g_get_sprom(struct bcma_bus *bus, struct ssb_sprom *out)
++{
++	if (bus->chipinfo.id != BCMA_CHIP_ID_BCM43217)
++		return -ENOENT;
++
++	memset(out, 0, sizeof(*out));
++
++	/* SPROM rev 11 layout (same generation as the vendor map.bin). */
++	out->revision = 11;
++
++	/* Board identity from the vendor map.bin. */
++	out->board_rev = 0x1255;
++	out->board_type = 0x0000;
++
++	/* MAC: real board MAC is not programmed; use documented local MAC. */
++	memcpy(out->il0mac, tewa_il0mac, sizeof(tewa_il0mac));
++
++	/* Antenna / chain config from map.bin: antavail@0x9c=0x0003,
++	 * txrxc@0xa2=0x0033 -> txchain=3, rxchain=3, antswitch=0. */
++	out->ant_available_bg = 0x03;
++	out->ant_available_a = 0x03;
++	out->txchain = 0x03;
++	out->rxchain = 0x03;
++	out->antswitch = 0x00;
++	out->alpha2[0] = 'X';	/* world regulatory domain (ccode@0x92=0) */
++	out->alpha2[1] = 'X';
++
++	/* 2GHz max power / itssi from map.bin core0 @0xc0 = 0x2070:
++	 * maxpwr_bg = 0x70 (Q5.2 = 28 dBm raw, b43 applies PA calibration),
++	 * itssi_bg  = 0x20. */
++	out->maxpwr_bg = 0x70;
++	out->itssi_bg = 0x20;
++	out->maxpwr_a = 0x50;
++	out->maxpwr_ah = 0x50;
++	out->maxpwr_al = 0x50;
++	out->itssi_a = 0x20;
++
++	/*
++	 * from map.bin @0xae = 0x0415:
++	 *   tssipos=1, extpa_gain=2 (IPA!), pdet_range=2, tr_iso=4, antswlut=0.
++	 * extpa_gain==2 -> nphy->ipa2g_on=true (phy_n.c:6477), which routes
++	 * gain-table selection into b43_nphy_get_ipa_gain_table() where an exact
++	 * rev17/radio2057r14 entry exists.  This is THE fix for the EPA error.
++	 */
++	out->fem.ghz2.tssipos = 1;
++	out->fem.ghz2.extpa_gain = 2;
++	out->fem.ghz2.pdet_range = 2;
++	out->fem.ghz2.tr_iso = 4;
++	out->fem.ghz2.antswlut = 0;
++	/* map.bin @0xb0 = 0x0000 (5GHz FEM unused on this 2.4GHz-only card). */
++	out->fem.ghz5.extpa_gain = 0;
++
++	/* PA calibration from map.bin core0: pa_2g[0..2] @0xc2/0xc4/0xc6. */
++	out->core_pwr_info[0].itssi_2g = 0x20;
++	out->core_pwr_info[0].maxpwr_2g = 0x70;
++	out->core_pwr_info[0].pa_2g[0] = 0xfe78;
++	out->core_pwr_info[0].pa_2g[1] = 0x1728;
++	out->core_pwr_info[0].pa_2g[2] = 0xfa46;
++	/* core1 @0xe0: 0x2070 / 0xfe9e / 0x1722 / 0xfa8d. */
++	out->core_pwr_info[1].itssi_2g = 0x20;
++	out->core_pwr_info[1].maxpwr_2g = 0x70;
++	out->core_pwr_info[1].pa_2g[0] = 0xfe9e;
++	out->core_pwr_info[1].pa_2g[1] = 0x1722;
++	out->core_pwr_info[1].pa_2g[2] = 0xfa8d;
++
++	/*
++	 * Board flags replayed from the vendor map.bin (2B):
++	 *   boardflags_lo@0x84 = 0x0200 -> B43_BFL_AFTERBURNER (no EXTLNA bit)
++	 *   boardflags2_lo@0x88 = 0x9800 -> bits 15/12/11.  bit12 is
++	 *     B43_BFL2_SINGLEANT_CCK (phy_n.c:3341, CCK antenna handling);
++	 *     bits 15/11 are Broadcom-private and ignored by in-tree b43.
++	 * B43_BFL_EXTLNA (0x1000) is NOT set in the vendor image, so the RX
++	 * gain-control path (phy_n.c:2499) correctly uses the internal LNA.
++	 * The EPA error depends ONLY on extpa_gain==2 (ipa2g_on), so replaying
++	 * these real flags cannot re-introduce it.
++	 */
++	out->boardflags = 0;
++	out->boardflags_lo = 0x0200;
++	out->boardflags_hi = 0;
++	out->boardflags2 = 0;
++	out->boardflags2_lo = 0x9800;
++	out->boardflags2_hi = 0;
++	out->boardflags3 = 0;
++
++	return 0;
++}
++
++static int __init tewa1000g_sprom_init(void)
++{
++	int err = bcma_arch_register_fallback_sprom(&tewa1000g_get_sprom);
++
++	if (err)
++		pr_warn("tewa1000g: failed to register BCM43217 SPROM fallback (%d)\n",
++			err);
++	return 0;
++}
++postcore_initcall(tewa1000g_sprom_init);

@@ -1,0 +1,338 @@
+--- a/drivers/pmdomain/bcm/bcm-pmb.c
++++ b/drivers/pmdomain/bcm/bcm-pmb.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <dt-bindings/soc/bcm-pmb.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -66,19 +67,72 @@
+ #define  BPCM_ZONE_FREQ_SCALAR_CONTROL			0x0c
+ #define  BPCM_ZONE_SIZE					0x10
+ 
++/*
++ * BCM6856 PMB master (PROC_MON 0xffb20000 + PMB_OFFSET 0x0100, 6856_map_part.h).
++ *
++ * This flavour differs from the 63xx/4908 master used by bcm63xx_pmb.h:
++ *   - config register at +0x00, num_regs in config[29:20];
++ *   - four identical 16-byte keyhole windows from +0x10, of which keyhole[0]
++ *     (control, write data, mutex, read data) is the one the vendor PMC driver
++ *     always uses;
++ *   - a transaction address is "device * num_regs + word_offset" with the PMB
++ *     bus number carried in control[21:20], not a 0xff-byte device field.
++ *
++ * Measured on a TEWA-1000G: config = 0x10003f14 -> num_regs = 256.
++ */
++#define BCM6856_PMB_CONFIG				0x00
++#define BCM6856_PMB_KEYHOLE				0x10
++#define BCM6856_PMB_KEYHOLE_WR_DATA			0x04
++#define BCM6856_PMB_KEYHOLE_RD_DATA			0x0c
++#define BCM6856_PMB_NUM_REGS_SHIFT			20
++#define BCM6856_PMB_NUM_REGS_MASK			0x3ff
++#define BCM6856_PMB_START				BIT(31)
++#define BCM6856_PMB_TIMEOUT				BIT(30)
++#define BCM6856_PMB_SLAVE_ERR				BIT(29)
++#define BCM6856_PMB_BUSY				BIT(28)
++#define BCM6856_PMB_WRITE				BIT(24)
++#define BCM6856_PMB_BUS_SHIFT				20
++
++/*
++ * BCM6856 BPCM register file (vendor BPCM.h: BPCM_REGS) keeps the zone array at
++ * byte offset 0x80 with a 0x20 stride (control, config1, config2,
++ * freq_scalar_control, 4 reserved words). The 63xx ARM BPCM places it at 0x40
++ * with a 0x10 stride. Zone control bit positions are identical.
++ */
++#define BCM6856_BPCM_ZONE0				0x80
++#define BCM6856_BPCM_ZONE_SIZE				0x20
++
++struct bcm_pmb_pd_data {
++	const char * const name;
++	int id;
++	u8 bus;
++	u8 device;
++};
++
++struct bcm_pmb_soc_data;
++
+ struct bcm_pmb {
+ 	struct device *dev;
+ 	void __iomem *base;
+ 	spinlock_t lock;
+ 	bool little_endian;
++	const struct bcm_pmb_soc_data *soc;
++	u32 num_regs;
+ 	struct genpd_onecell_data genpd_onecell_data;
+ };
+ 
+-struct bcm_pmb_pd_data {
+-	const char * const name;
+-	int id;
+-	u8 bus;
+-	u8 device;
++/*
++ * Per-SoC PMB description.
++ *
++ * indirect_addr selects the BCM6856 transaction format described above; when
++ * clear, the driver keeps the 63xx/4908 behaviour of shifting the device number
++ * into control[19:12] and addressing bus 0 only.
++ */
++struct bcm_pmb_soc_data {
++	const struct bcm_pmb_pd_data *domains;
++	bool indirect_addr;
++	u32 zone0;
++	u32 zone_size;
+ };
+ 
+ struct bcm_pmb_pm_domain {
+@@ -87,6 +141,74 @@
+ 	struct generic_pm_domain genpd;
+ };
+ 
++static int bcm6856_pmb_xfer(struct bcm_pmb *pmb, int bus, u8 device,
++			    int offset, u32 *val, bool write)
++{
++	void __iomem *keyhole = pmb->base + BCM6856_PMB_KEYHOLE;
++	unsigned int idle_wait = 1000;
++	unsigned int timeout = 10000;
++	unsigned long flags;
++	u32 ctrl, status = 0;
++	int err = 0;
++
++	ctrl = BCM6856_PMB_START | (bus << BCM6856_PMB_BUS_SHIFT) |
++	       (device * pmb->num_regs + (offset >> 2));
++
++	if (write) {
++		*val = pmb->little_endian ? cpu_to_le32(*val) : cpu_to_be32(*val);
++		ctrl |= BCM6856_PMB_WRITE;
++	}
++
++	spin_lock_irqsave(&pmb->lock, flags);
++
++	while (idle_wait-- > 0) {
++		status = readl(keyhole);
++		if (!(status & (BCM6856_PMB_START | BCM6856_PMB_BUSY)))
++			break;
++		udelay(1);
++	}
++
++	if (write) {
++		writel(*val, keyhole + BCM6856_PMB_KEYHOLE_WR_DATA);
++		wmb();
++	}
++
++	writel(ctrl, keyhole);
++	mb();
++	udelay(10);
++
++	/*
++	 * START is self-clearing: the bridge drops it as soon as it accepts the
++	 * request, so START going low is the completion signal, not BUSY.
++	 */
++	do {
++		status = readl(keyhole);
++		if (!(status & BCM6856_PMB_START))
++			break;
++		if (status & (BCM6856_PMB_TIMEOUT | BCM6856_PMB_SLAVE_ERR))
++			break;
++		udelay(1);
++	} while (timeout-- > 0);
++
++	if (status & BCM6856_PMB_START)
++		err = -ETIMEDOUT;
++	else if (status & (BCM6856_PMB_TIMEOUT | BCM6856_PMB_SLAVE_ERR))
++		err = -EIO;
++	else if (!write)
++		*val = readl(keyhole + BCM6856_PMB_KEYHOLE_RD_DATA);
++
++	spin_unlock_irqrestore(&pmb->lock, flags);
++
++	if (err)
++		dev_err(pmb->dev, "pmb xfer err=%d bus=%d dev=%u off=%#x write=%d ctrl=%#x status=%#x\n",
++			err, bus, device, offset, write, ctrl, status);
++
++	if (!err && !write)
++		*val = pmb->little_endian ? le32_to_cpu(*val) : be32_to_cpu(*val);
++
++	return err;
++}
++
+ static int bcm_pmb_bpcm_read(struct bcm_pmb *pmb, int bus, u8 device,
+ 			     int offset, u32 *val)
+ {
+@@ -94,6 +216,9 @@
+ 	unsigned long flags;
+ 	int err;
+ 
++	if (pmb->soc->indirect_addr)
++		return bcm6856_pmb_xfer(pmb, bus, device, offset, val, false);
++
+ 	spin_lock_irqsave(&pmb->lock, flags);
+ 	err = bpcm_rd(base, device, offset, val);
+ 	spin_unlock_irqrestore(&pmb->lock, flags);
+@@ -111,6 +236,9 @@
+ 	unsigned long flags;
+ 	int err;
+ 
++	if (pmb->soc->indirect_addr)
++		return bcm6856_pmb_xfer(pmb, bus, device, offset, &val, true);
++
+ 	val = pmb->little_endian ? cpu_to_le32(val) : cpu_to_be32(val);
+ 
+ 	spin_lock_irqsave(&pmb->lock, flags);
+@@ -127,7 +255,7 @@
+ 	u32 val;
+ 	int err;
+ 
+-	offset = BPCM_ZONE0 + zone * BPCM_ZONE_SIZE + BPCM_ZONE_CONTROL;
++	offset = pmb->soc->zone0 + zone * pmb->soc->zone_size + BPCM_ZONE_CONTROL;
+ 
+ 	err = bcm_pmb_bpcm_read(pmb, bus, device, offset, &val);
+ 	if (err)
+@@ -145,15 +273,16 @@
+ 				 int zone)
+ {
+ 	int offset;
+-	u32 val;
++	u32 val, before;
+ 	int err;
+ 
+-	offset = BPCM_ZONE0 + zone * BPCM_ZONE_SIZE + BPCM_ZONE_CONTROL;
++	offset = pmb->soc->zone0 + zone * pmb->soc->zone_size + BPCM_ZONE_CONTROL;
+ 
+ 	err = bcm_pmb_bpcm_read(pmb, bus, device, offset, &val);
+ 	if (err)
+ 		return err;
+ 
++	before = val;
+ 	if (!(val & BPCM_ZONE_CONTROL_PWR_ON_STATE)) {
+ 		val &= ~BPCM_ZONE_CONTROL_PWR_DN_REQ;
+ 		val |= BPCM_ZONE_CONTROL_DPG_CTL_EN;
+@@ -162,6 +291,24 @@
+ 		val |= BPCM_ZONE_CONTROL_BLK_RESET_ASSERT;
+ 
+ 		err = bcm_pmb_bpcm_write(pmb, bus, device, offset, val);
++		if (!err && pmb->soc->indirect_addr) {
++			int tries = 200;
++			u32 after = val;
++
++			while (tries-- > 0) {
++				udelay(100);
++				if (bcm_pmb_bpcm_read(pmb, bus, device, offset, &after))
++					break;
++				if (after & BPCM_ZONE_CONTROL_PWR_ON_STATE)
++					break;
++			}
++			if (after & BPCM_ZONE_CONTROL_PWR_ON_STATE)
++				dev_info(pmb->dev, "zone %d dev=%u before=%#x after=%#x\n",
++					 zone, device, before, after);
++			else
++				dev_warn(pmb->dev, "zone %d dev=%u timeout before=%#x after=%#x\n",
++					 zone, device, before, after);
++		}
+ 	}
+ 
+ 	return err;
+@@ -174,7 +321,7 @@
+ 	int err;
+ 
+ 	/* Entire device can be powered off by powering off the 0th zone */
+-	offset = BPCM_ZONE0 + BPCM_ZONE_CONTROL;
++	offset = pmb->soc->zone0 + BPCM_ZONE_CONTROL;
+ 
+ 	err = bcm_pmb_bpcm_read(pmb, bus, device, offset, &val);
+ 	if (err)
+@@ -198,6 +345,8 @@
+ 	err = bcm_pmb_bpcm_read(pmb, bus, device, BPCM_CAPABILITIES, &val);
+ 	if (err)
+ 		return err;
++	dev_info(pmb->dev, "power_on_device bus=%d dev=%u caps=%#x zones=%u\n",
++		 bus, device, val, val & BPCM_CAP_NUM_ZONES);
+ 
+ 	for (i = 0; i < (val & BPCM_CAP_NUM_ZONES); i++) {
+ 		err = bcm_pmb_power_on_zone(pmb, bus, device, i);
+@@ -273,6 +422,7 @@
+ static int bcm_pmb_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
++	const struct bcm_pmb_soc_data *soc;
+ 	const struct bcm_pmb_pd_data *table;
+ 	const struct bcm_pmb_pd_data *e;
+ 	struct bcm_pmb *pmb;
+@@ -293,10 +443,25 @@
+ 
+ 	pmb->little_endian = !of_device_is_big_endian(dev->of_node);
+ 
+-	table = of_device_get_match_data(dev);
+-	if (!table)
++	soc = of_device_get_match_data(dev);
++	if (!soc)
+ 		return -EINVAL;
+ 
++	pmb->soc = soc;
++
++	if (soc->indirect_addr) {
++		u32 cfg = readl(pmb->base + BCM6856_PMB_CONFIG);
++
++		pmb->num_regs = (cfg >> BCM6856_PMB_NUM_REGS_SHIFT) &
++				BCM6856_PMB_NUM_REGS_MASK;
++		if (!pmb->num_regs)
++			return dev_err_probe(dev, -ENODEV,
++					     "invalid PMB config %#x\n", cfg);
++		dev_info(dev, "bcm6856 pmb cfg=%#x num_regs=%u\n", cfg, pmb->num_regs);
++	}
++
++	table = soc->domains;
++
+ 	max_id = 0;
+ 	for (e = table; e->name; e++)
+ 		max_id = max(max_id, e->id);
+@@ -346,9 +511,45 @@
+ 	{ },
+ };
+ 
++/*
++ * BCM6856 PMB slaves, from the vendor pmc_addr.h bpcm_devs[] table where
++ *   PMB_ADDR_xxx = (device | bus << PMB_BUS_ID_SHIFT)
++ *   usb30  bus 0 device 4  (PMB_ZONES_USB30_2X = 4 zones)
++ *   pcie0  bus 1 device 7  (PMB_ZONES_PCIE0 = 1)
++ *   pcie1  bus 1 device 8  (PMB_ZONES_PCIE1 = 1)
++ *   pcie2  bus 1 device 9  (PMB_ZONES_PCIE2 = 1)
++ */
++static const struct bcm_pmb_pd_data bcm_pmb_bcm6856_data[] = {
++	{ .name = "pcie0", .id = BCM_PMB_PCIE0, .bus = 1, .device = 7, },
++	{ .name = "pcie1", .id = BCM_PMB_PCIE1, .bus = 1, .device = 8, },
++	{ .name = "pcie2", .id = BCM_PMB_PCIE2, .bus = 1, .device = 9, },
++	{ .name = "usb", .id = BCM_PMB_HOST_USB, .bus = 0, .device = 4, },
++	{ },
++};
++
++static const struct bcm_pmb_soc_data bcm_pmb_bcm4908_soc = {
++	.domains = bcm_pmb_bcm4908_data,
++	.zone0 = BPCM_ZONE0,
++	.zone_size = BPCM_ZONE_SIZE,
++};
++
++static const struct bcm_pmb_soc_data bcm_pmb_bcm63138_soc = {
++	.domains = bcm_pmb_bcm63138_data,
++	.zone0 = BPCM_ZONE0,
++	.zone_size = BPCM_ZONE_SIZE,
++};
++
++static const struct bcm_pmb_soc_data bcm_pmb_bcm6856_soc = {
++	.domains = bcm_pmb_bcm6856_data,
++	.indirect_addr = true,
++	.zone0 = BCM6856_BPCM_ZONE0,
++	.zone_size = BCM6856_BPCM_ZONE_SIZE,
++};
++
+ static const struct of_device_id bcm_pmb_of_match[] = {
+-	{ .compatible = "brcm,bcm4908-pmb", .data = &bcm_pmb_bcm4908_data, },
+-	{ .compatible = "brcm,bcm63138-pmb", .data = &bcm_pmb_bcm63138_data, },
++	{ .compatible = "brcm,bcm4908-pmb", .data = &bcm_pmb_bcm4908_soc, },
++	{ .compatible = "brcm,bcm63138-pmb", .data = &bcm_pmb_bcm63138_soc, },
++	{ .compatible = "brcm,bcm6856-pmb", .data = &bcm_pmb_bcm6856_soc, },
+ 	{ },
+ };
+ 

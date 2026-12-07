@@ -14,3 +14,40 @@ extracted/
 build_tmp/
 .DS_Store
 Thumbs.db
+
+# ---- secrets / credentials (never commit) ----
+.secrets
+.secrets/
+.mijia_plug.json
+id_ed25519*
+id_rsa*
+*.pem
+*.key
+*password*
+*token*
+credentials*
+*.credential
+
+# ---- large binary firmware / packages (release artifacts stay local) ----
+*.bin
+*.apk
+*.ubi
+*.img
+*.o
+*.elf
+*.lz
+*.lzma
+*.bin.gz
+releases/**/*.bin
+releases/**/*.apk
+releases/**/packages/
+releases/**/packages-test/
+releases/**/rollback/
+# keep only text docs + manifests under releases/
+!releases/**/*.md
+!releases/**/MANIFEST.txt
+!releases/**/*.txt
+
+# ---- U-Boot compiled images (keep sources/patches only) ----
+uboot/net_port/*.bin
+uboot/net_port/**/*.o

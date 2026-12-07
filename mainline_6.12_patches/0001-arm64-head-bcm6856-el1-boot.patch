@@ -1,0 +1,11 @@
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -322,7 +322,7 @@
+ 	mov	x0, #INIT_PSTATE_EL1
+ 	msr	spsr_el2, x0
+ 
+-	mov	w0, #BOOT_CPU_MODE_EL2
++	mov	w0, #BOOT_CPU_MODE_EL1
+ 	orr	x0, x0, x2
+ 	eret
+ SYM_FUNC_END(init_kernel_el)

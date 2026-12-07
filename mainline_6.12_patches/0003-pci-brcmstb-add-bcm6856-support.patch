@@ -1,0 +1,229 @@
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -229,6 +229,7 @@ enum pcie_soc_base {
+ 	BCM7425,
+ 	BCM7435,
+ 	BCM7712,
++	BCM6856,
+ };
+ 
+ struct inbound_win {
+@@ -778,6 +779,31 @@ static int brcm_pcie_bridge_sw_init_set_
+ 	return 0;
+ }
+ 
++/*
++ * BCM6856 has no software-visible RGR1_SW_INIT_1 handshake in its vendor
++ * driver: bcm963xx_pcie_probe() only toggles PERSTB in PCIE_MISC_PCIE_CTRL and
++ * never touches the RGR1 block, so nothing is written here. A "bridge" reset
++ * controller is still honoured when the DT provides one.
++ */
++static int brcm_pcie_bridge_sw_init_set_6856(struct brcm_pcie *pcie, u32 val)
++{
++	int ret = 0;
++
++	if (!pcie->bridge_reset)
++		return 0;
++
++	if (val)
++		ret = reset_control_assert(pcie->bridge_reset);
++	else
++		ret = reset_control_deassert(pcie->bridge_reset);
++
++	if (ret)
++		dev_err(pcie->dev, "failed to %s 'bridge' reset, err=%d\n",
++			val ? "assert" : "deassert", ret);
++
++	return ret;
++}
++
+ static int brcm_pcie_perst_set_4908(struct brcm_pcie *pcie, u32 val)
+ {
+ 	int ret;
+@@ -1009,8 +1035,22 @@ static void set_inbound_win_registers(st
+ 		 *     Do nothing.
+ 		 * 7712:
+ 		 *     All of their BARs need to be set.
++		 * 6856:
++		 *     Same UBUS remap as 7712, but only for enabled windows.
++		 *
++		 * BCM6856 evidence: the vendor bcm_pcie_hcd.ko
++		 * (bcm963xx_pcie_probe) writes
++		 *     base + PCIE_MISC_RC_BAR1_CONFIG_LO (0x402c)  <- size
++		 *     base + PCIE_MISC_UBUS_BAR1_CONFIG_REMAP (0x40ac) <- 1
++		 * i.e. it enables ACCESS_EN on the inbound UBUS remap right after
++		 * programming the RC BAR.  Mainline only did that for BCM7712, so
++		 * on this SoC the endpoint's inbound DMA never reached DRAM: b43
++		 * logged "Fatal DMA error: 0x00001000" (bit 12 of DMA0_REASON,
++		 * descriptor-read error) and fell back to PIO.  Programming the
++		 * remap is the minimal fix and matches the vendor sequence.
+ 		 */
+-		if (pcie->cfg->soc_base == BCM7712) {
++		if (pcie->cfg->soc_base == BCM7712 ||
++		    (pcie->cfg->soc_base == BCM6856 && size)) {
+ 			/* BUS remap register settings */
+ 			reg_offset = brcm_ubus_reg_offset(i);
+ 			tmp = lower_32_bits(cpu_addr) & ~0xfff;
+@@ -1038,8 +1078,14 @@ static int brcm_pcie_setup(struct brcm_p
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Ensure that PERST# is asserted; some bootloaders may deassert it. */
+-	if (pcie->cfg->soc_base == BCM2711) {
++	/*
++	 * Ensure that PERST# is asserted; some bootloaders may deassert it.
++	 * BCM6856 is included because its vendor driver always starts from an
++	 * asserted PERST# (bcm963xx_pcie_core_set_reset) and the endpoint here
++	 * is a Broadcom Wi-Fi card that must see a clean fundamental reset.
++	 */
++	if (pcie->cfg->soc_base == BCM2711 ||
++	    pcie->cfg->soc_base == BCM6856) {
+ 		ret = pcie->cfg->perst_set(pcie, 1);
+ 		if (ret) {
+ 			pcie->cfg->bridge_sw_init_set(pcie, 0);
+@@ -1200,6 +1246,35 @@ static int brcm_pcie_setup(struct brcm_p
+ 		PCIE_RC_CFG_VENDOR_VENDOR_SPECIFIC_REG1_ENDIAN_MODE_BAR2_MASK);
+ 	writel(tmp, base + PCIE_RC_CFG_VENDOR_VENDOR_SPECIFIC_REG1);
+ 
++	/*
++	 * TEWA-1000G / BCM6856: unmask the CPU interrupt-2 register even on
++	 * the INTx (no msi-parent) path.  Upstream only touches this register
++	 * in brcm_pcie_enable_msi() -> brcm_msi_set_regs(); when there is no
++	 * MSI domain nothing clears MASK_SET, so every routed interrupt
++	 * (INTx A/B/C/D from the b43 endpoint) stays masked and cfg80211
++	 * scans never see a probe response.  The vendor bcm_pcie_hcd.ko maps
++	 * INTx via bcm_legacy_irq_map()/of_irq_parse_and_map_pci() and CFE
++	 * leaves these bits unmasked for us.  Clearing the whole mask and
++	 * stale status here is the exact same programming the MSI path does
++	 * (MSI_INT_MASK_CLR/MSI_INT_CLR with GENMASK(31,0)); it is safe on
++	 * the INTx path and makes b43 receive its interrupts.
++	 */
++	if (pcie->cfg->soc_base == BCM6856) {
++		/*
++		 * L1: route legacy INTx A/B/C/D to the CPU interrupt line
++		 * without unmasking L2/errlog (0x4314 / 0x940c bit 7), which
++		 * otherwise causes an unhandled level-IRQ storm on INTx-only
++		 * setups.
++		 */
++		/* Bits 1..4 (0x1e) = INTA..INTD; leave bit 7 (0x80) masked to avoid L2 storm */
++		writel(0x1e, base + 0x940c);
++
++		dev_info(pcie->dev,
++			 "bcm6856: INTx unmask: 0x940c=0x%08x 0x9114=0x%08x\n",
++			 readl(base + 0x940c),
++			 readl(base + 0x9114));
++	}
++
+ 	return 0;
+ }
+ 
+@@ -1214,8 +1289,9 @@ static void brcm_extend_rbus_timeout(str
+ 	const unsigned int REG_OFFSET = PCIE_RGR1_SW_INIT_1(pcie) - 8;
+ 	u32 timeout_us = 4000000; /* 4 seconds, our setting for L1SS */
+ 
+-	/* 7712 does not have this (RGR1) timer */
+-	if (pcie->cfg->soc_base == BCM7712)
++	/* 7712 and 6856 do not have this (RGR1) timer */
++	if (pcie->cfg->soc_base == BCM7712 ||
++	    pcie->cfg->soc_base == BCM6856)
+ 		return;
+ 
+ 	/* Each unit in timeout register is 1/216,000,000 seconds */
+@@ -1706,6 +1782,26 @@ static const int pcie_offsets_bcm7712[]
+ 	[PCIE_INTR2_CPU_BASE]	= 0x4400,
+ };
+ 
++/*
++ * BCM6856 offsets, read back from the vendor bcm_pcie_hcd.ko for 4.1.51:
++ *   - bcm963xx_pcie_map_bus writes the config index to base + 0x9000 and hands
++ *     back base + 0x8000 + reg for the data window;
++ *   - bcm963xx_pcie_core_set_reset() drives PERSTB in PCIE_MISC_PCIE_CTRL
++ *     (0x4064, bit 2), i.e. the same place brcm_pcie_perst_set_7278() uses;
++ *   - the error-log ISR reads PCIE_MISC_PCIE_STATUS at 0x4068 and the interrupt
++ *     block at 0x4300/0x4308, and gen3 SSC pokes HARD_DEBUG at 0x4204.
++ * RGR1_SW_INIT_1 is kept at the family default 0x9210 so the entry stays
++ * complete, but nothing writes it (see brcm_pcie_bridge_sw_init_set_6856) and
++ * brcm_extend_rbus_timeout() is skipped, so no unverified register is touched.
++ */
++static const int pcie_offsets_bcm6856[] = {
++	[RGR1_SW_INIT_1]	= 0x9210,
++	[EXT_CFG_INDEX]		= 0x9000,
++	[EXT_CFG_DATA]		= 0x8000,
++	[PCIE_HARD_DEBUG]	= 0x4204,
++	[PCIE_INTR2_CPU_BASE]	= 0x4300,
++};
++
+ static const struct pcie_cfg_data generic_cfg = {
+ 	.offsets	= pcie_offsets,
+ 	.soc_base	= GENERIC,
+@@ -1763,6 +1859,14 @@ static const struct pcie_cfg_data bcm721
+ 	.num_inbound_wins = 3,
+ };
+ 
++static const struct pcie_cfg_data bcm6856_cfg = {
++	.offsets	= pcie_offsets_bcm6856,
++	.soc_base	= BCM6856,
++	.perst_set	= brcm_pcie_perst_set_7278,
++	.bridge_sw_init_set = brcm_pcie_bridge_sw_init_set_6856,
++	.num_inbound_wins = 3,
++};
++
+ static const struct pcie_cfg_data bcm7712_cfg = {
+ 	.offsets	= pcie_offsets_bcm7712,
+ 	.perst_set	= brcm_pcie_perst_set_7278,
+@@ -1774,6 +1878,7 @@ static const struct pcie_cfg_data bcm771
+ static const struct of_device_id brcm_pcie_match[] = {
+ 	{ .compatible = "brcm,bcm2711-pcie", .data = &bcm2711_cfg },
+ 	{ .compatible = "brcm,bcm4908-pcie", .data = &bcm4908_cfg },
++	{ .compatible = "brcm,bcm6856-pcie", .data = &bcm6856_cfg },
+ 	{ .compatible = "brcm,bcm7211-pcie", .data = &generic_cfg },
+ 	{ .compatible = "brcm,bcm7216-pcie", .data = &bcm7216_cfg },
+ 	{ .compatible = "brcm,bcm7278-pcie", .data = &bcm7278_cfg },
+@@ -1890,11 +1995,47 @@ static int brcm_pcie_probe(struct platfo
+ 		return ret;
+ 	}
+ 
++	/*
++	 * Snapshot the hardware before brcm_pcie_setup() writes anything: if the
++	 * core is still held in reset by the bootloader, this line shows the raw
++	 * state instead of letting the abort look like a setup-sequence bug.
++	 */
++	if (of_device_is_compatible(pcie->np, "brcm,bcm6856-pcie")) {
++		u32 rev = readl(pcie->base + PCIE_MISC_REVISION);
++
++		/* Split in two so a dead core is attributable to one read. */
++		dev_info(pcie->dev, "bcm6856 pre-setup: rev=0x%04x\n", rev);
++		dev_info(pcie->dev,
++			 "bcm6856 pre-setup: ctrl=0x%08x status=0x%08x misc=0x%08x linkcap=0x%08x\n",
++			 readl(pcie->base + PCIE_MISC_PCIE_CTRL),
++			 readl(pcie->base + PCIE_MISC_PCIE_STATUS),
++			 readl(pcie->base + PCIE_MISC_MISC_CTRL),
++			 readl(pcie->base + PCIE_RC_CFG_PRIV1_LINK_CAPABILITY));
++	}
++
+ 	ret = brcm_pcie_setup(pcie);
+ 	if (ret)
+ 		goto fail;
+ 
+ 	pcie->hw_rev = readl(pcie->base + PCIE_MISC_REVISION);
++
++	/*
++	 * One-shot hardware snapshot for BCM6856 bring-up: revision, PERSTB
++	 * control, link status and the two candidate software-init registers.
++	 * Printed before the link check so Run #10 shows why a port did or did
++	 * not come up.
++	 */
++	if (of_device_is_compatible(pcie->np, "brcm,bcm6856-pcie"))
++		dev_info(pcie->dev,
++			 "bcm6856 post-setup: rev=0x%04x ctrl=0x%08x status=0x%08x misc=0x%08x linkcap=0x%08x rgr1(0x%x)=0x%08x\n",
++			 pcie->hw_rev,
++			 readl(pcie->base + PCIE_MISC_PCIE_CTRL),
++			 readl(pcie->base + PCIE_MISC_PCIE_STATUS),
++			 readl(pcie->base + PCIE_MISC_MISC_CTRL),
++			 readl(pcie->base + PCIE_RC_CFG_PRIV1_LINK_CAPABILITY),
++			 PCIE_RGR1_SW_INIT_1(pcie),
++			 readl(pcie->base + PCIE_RGR1_SW_INIT_1(pcie)));
++
+ 	if (pcie->cfg->soc_base == BCM4908 &&
+ 	    pcie->hw_rev >= BRCM_PCIE_HW_REV_3_20) {
+ 		dev_err(pcie->dev, "hardware revision with unsupported PERST# setup\n");

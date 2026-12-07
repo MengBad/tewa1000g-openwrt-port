@@ -1,0 +1,60 @@
+# TEWA-1000G OpenWrt 25.12-SNAPSHOT release manifest (v0.7)
+# generated 2026-12-07 18:50 UTC — full factory acceptance against PVE CT 210
+
+## Flash images (v0.7 — CT210 bin/targets/bcm4908/generic, byte-identical)
+
+FILE                                                      BYTES  MD5                               SHA256
+openwrt-bcm4908-generic-tianyi_tewa-1000g-cfe.ubi.bin   13107200  7b8b0b3218fa15c98b1ba3f7caecda21  3e2a6b5c781ba3fdac26d9fa08a8768298220afbfb6e58cf164dbb3be4794fd4
+openwrt-bcm4908-generic-tianyi_tewa-1000g-initramfs.bin   27817992  2a691b4b6f8af376bcea6cb0348f450a  098652598ddb2693124ae086273ba7c8ffa0454f26359c540f23bdc5ea63d8cd
+openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin 13107200  7b8b0b3218fa15c98b1ba3f7caecda21  3e2a6b5c781ba3fdac26d9fa08a8768298220afbfb6e58cf164dbb3be4794fd4
+bcm6856-tewa-1000g.dtb                                     7162  3ee68dd0dc5a265990b850d86cea2be8  d4fe0dfff0697660774a60d01bce0b2d0ba80c66668d59e6f7744f3591e7ad7f
+
+Note: cfe.ubi.bin == squashfs.ubi.bin (same 12.50 MiB v0.7 UBI image, CFE naming).
+initramfs-v0.7.bin is an identical copy of initramfs.bin (same MD5/SHA256 above).
+
+## Rollback images (unchanged, dual-slot safe)
+
+mtd4_full.bin                                          63963136  b54bc91fdcf9659d127e8c33e39aaaa7  487de2704dca644af26442ef32f66353a0bd32e6c62f6385f190606deda738f2
+owrt_v12_image.bin                                     63963136  303398c440f1bb9561299fc4abfe2111  e168d1bff54dfe864039ffecee6bfe6ba45246cb5c848077a72acc32f5111d28
+
+## Test packages (packages-test/, unchanged)
+
+b43-firmware-tewa1000g-5.100.138-r1.apk                  372887  0366cdc0771ade135e259a4477f4929a
+kmod-dummy-6.12.120-r1.apk                                 2912  a8badbdef39a037d9f06bdbdab3a3ac4
+kmod-tun-6.12.120-r1.apk                                  26039  04bc924aefdf419ab202cb3c391a33ee
+
+## Package repository (packages/ — synced to v0.7)
+
+total files : 74
+kmod-*.apk  : 60
+index       : packages.adb (10922 bytes, MD5 f6539aa773d534f33a56ab82ba2fa6ad, SHA256 f1d218140af55a092bac0a5cc784631af04371e77df5e6f26bd37f77ae370c6e)
+
+## Toolchain facts
+
+kernel      : 6.12.120
+vermagic    : 6.12.120 SMP mod_unload aarch64
+pkg manager : apk (apk-mbedtls 3.0.5-r3, CONFIG_USE_APK=y)
+initramfs   : 27817992 bytes (< 32 MiB CFE TFTP limit)
+
+## UBI / rootfs integrity (v0.7 — verify_v07.py on CT210)
+
+ubi size        : 13107200 bytes / 100 PEB, PEB=131072, VID off=2048, data off=4096, image_seq=0x04dcfb26
+BAD PEB count   : 0
+volumes (6)     : rootfs(38,动态) / METADATA(1) / METADATACOPY(1) / rootfs_data(1,flags=0x01 AUTORESIZE) / filestruct_full.bin(41,static) / internal layout(2)
+filestruct CRC  : 5/5 records OK (tag_crc & image_crc, CRC32 poly 0xEDB88320 init 0xFFFFFFFF xorout 0)
+  96856.dtb     : 7162 B,  MD5 3ee68dd0dc5a265990b850d86cea2be8 (== bcm6856-tewa-1000g.dtb)
+  cferam.000    : 1470060 B, MD5 287cde7f5fb67e6896a45339c96001c6
+  vmlinux.lz    : 3609557 B, MD5 8fc8bf1d8798ae1248522c8ea2622aea
+  image_ident   : 72 B  (@(#) $imageversion: Tianyi_V1.0.2 $ ×2)
+  image_version : 14 B  (Tianyi_V1.0.2\n)
+rootfs          : squashfs hsqs, 155 b43 firmwares, LuCI, gpon-diag, 99-tewa-wifi 2.4GHz AP, platform.sh ubi-full
+kernel          : bcm6856_xrdp_eth.c DRV_VERSION "v0.7.0" (82c00800 / fmtA+fmtB autoprobe / CPU-TX)
+bcma.ko         : v0.7 905 SPROM fallback (bcma_tewa1000g_sprom_register) for BCM43217
+DTS             : mtd0 nvram partition read-only; xrdp ethernet@82000000 status="okay"
+
+## kmod vermagic (v0.7)
+
+60/60 kmod-*.apk verified against kernel 6.12.120 SMP mod_unload aarch64:
+  48 packages carry a .ko with matching vermagic; 12 are builtin-alias packages
+  (crypto-aead/ccm/ctr/gcm/gf128/ghash/hash/manager/null, i2c-core, nf-conntrack6, nf-log6)
+  whose modules are compiled into the kernel — no version-mismatch possible.

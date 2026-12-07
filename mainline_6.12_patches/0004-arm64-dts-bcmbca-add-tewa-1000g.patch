@@ -1,0 +1,420 @@
+diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts b/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts
+new file mode 100644
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts
+@@ -0,0 +1,408 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Tianyi TEWA-1000G (Broadcom BCM6856 / TY968560D9CT) Device Tree
++ * Milestone 1A: Safe RAM-boot bringup (SMP spin-table, UART0 ttyS0, 512MB RAM,
++ *               read-only BCMNAND fixed partitions, HSSPI)
++ * Milestone 1C: syscon-reboot (0xff80048c), USB2/USB3 host
++ *               (EHCI/OHCI x2 + xHCI + brcm USB PHY), brcmstb PCIe RC nodes
++ * Milestone 2A: i2c@ff802100 (brcm,brcmper-i2c) for optical SFF-8472 DDM
++ */
++
++/dts-v1/;
++
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/phy/phy.h>
++#include <dt-bindings/soc/bcm-pmb.h>
++#include "bcm6856.dtsi"
++
++/ {
++	model = "Tianyi TEWA-1000G (BCM6856)";
++	compatible = "scty,tewa-1000g", "brcm,bcm6856", "brcm,bcmbca";
++
++	aliases {
++		serial0 = &uart0;
++	};
++
++	chosen {
++		bootargs = "earlycon console=ttyS0,115200n8 ignore_loglevel loglevel=8";
++		stdout-path = "serial0:115200n8";
++	};
++
++	memory@0 {
++		device_type = "memory";
++		reg = <0x0 0x0 0x0 0x20000000>; /* 512 MB */
++	};
++
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/* Protect spin-table release page (0xfff8) and low CFE vectors */
++		cfe_spin_table: reserved@0 {
++			reg = <0x0 0x0 0x0 0x10000>;
++			no-map;
++		};
++
++		/*
++		 * CFE XRDP CPU-RX area, 2.125 MiB at 0x011aa000..0x013c0000.
++		 *
++		 * Measured on the board (boot23 dump of the 1024-entry ring at
++		 * 0x0127e4c0): the descriptors are big-endian and their buffer
++		 * addresses step by exactly 0x840 (2112 = 2048 + 64 headroom):
++		 *   slot 0 -> 0x011aa4c0   slot 1 -> 0x011aad00
++		 *   slot 2 -> 0x011ab540   slot 3 -> 0x011abd80
++		 * so the whole pool spans 0x011aa4c0 + 1024*0x840 = 0x013ba4c0.
++		 * The ring table itself (0x0127e4c0) sits inside that span, which
++		 * is why one reservation covers both: Linux must never hand any of
++		 * these pages to the buddy allocator, or the Runner would DMA into
++		 * recycled memory and the driver would read freed pages.
++		 */
++		cfe_rx_ring: reserved@11aa000 {
++			reg = <0x0 0x011aa000 0x0 0x00216000>; /* 2.125 MiB */
++			no-map;
++		};
++
++		/*
++		 * Milestone 2B: the vendor/iomem.txt map reserves 0x0d800000..
++		 * 0x0fffffff (40 MiB) as dt_reserved_fpm_pool / dt_reserved_rnr_tbls
++		 * for the XRDP Runner SBPM buffer pool and ring tables.  CFE and
++		 * the vendor 4.1.51 kernel carve this hole out of System RAM
++		 * (0x00000000-0x0d7fffff + 0x10000000-0x1fffffff).  Keep it
++		 * no-map so Linux never hands these pages to the buddy allocator
++		 * while we bring up the XRDP driver.  It sits at 216 MiB, well
++		 * above the kernel/initramfs (24 MiB), so the 512 MB boot is safe.
++		 */
++		xrdp_fpm_pool: reserved@d800000 {
++			reg = <0x0 0x0d800000 0x0 0x02800000>; /* 40 MiB */
++			no-map;
++		};
++	};
++
++	/*
++	 * BCM6856 MISC block: PERF_PHYS_BASE (0xff800000) + MISC_OFFSET (0x2600).
++	 * miscSoftResetB sits at +0x34 => 0xff802634 (6856_map_part.h Misc struct).
++	 * Writing 0 to the whole register issues a full chip soft reset.
++	 * Verified empirically on U-Boot: reset returns to CFE.
++	 */
++	misc: syscon@ff802600 {
++		compatible = "brcm,misc", "simple-mfd", "syscon";
++		reg = <0x0 0xff802600 0x0 0x100>;
++	};
++
++	/*
++	 * BCM6856 64-bit timer / WDT0 block at 0xff800480: writing 1 to +0x0c
++	 * (0xff80048c, cold read 0x07d00000) triggers an immediate SoC reset
++	 * back to CFE (verified empirically on TEWA-1000G).
++	 */
++	wdt0: syscon@ff800480 {
++		compatible = "syscon";
++		reg = <0x0 0xff800480 0x0 0x20>;
++	};
++
++	reboot {
++		compatible = "syscon-reboot";
++		regmap = <&wdt0>;
++		offset = <0x0c>;
++		value = <0x1>;
++		mask = <0xffffffff>;
++	};
++
++
++
++	/*
++	 * BCM6856 PMB (Power Management Bus) master.
++	 * PROC_MON_PHYS_BASE 0xffb20000 + PMB_OFFSET 0x0100 = 0xffb20100
++	 * (6856_map_part.h). The master exposes config at +0x00 (num_regs in
++	 * [29:20]) and the keyhole window at +0x10, which the brcm,bcm6856-pmb
++	 * driver drives directly.
++	 *
++	 * This is what CFE does not do for us: after a cold reset the USB block
++	 * at 0x8000c000 stays unpowered, and the very first read of
++	 * USB_CTRL SETUP (0x8000c200) raises a synchronous external abort.
++	 * Attaching the domain to usb_phy makes genpd power the four usb30 zones
++	 * before brcm_usb_phy_probe() runs (platform_probe() calls
++	 * dev_pm_domain_attach(dev, true) ahead of drv->probe()).
++	 *
++	 * PMB slaves (vendor pmc_addr.h bpcm_devs[]):
++	 *   usb30 bus 0 dev 4 (4 zones), pcie0 bus 1 dev 7,
++	 *   pcie1 bus 1 dev 8, pcie2 bus 1 dev 9.
++	 */
++	pmb: power-controller@ffb20100 {
++		compatible = "brcm,bcm6856-pmb";
++		reg = <0x0 0xffb20100 0x0 0x40>;
++		#power-domain-cells = <1>;
++	};
++
++	/*
++	 * USB host block: USBH_PHYS_BASE 0x8000c000 (6856_map_part.h).
++	 *   CFG_OFFSET  0x200 -> USB CTRL block  (0x8000c200)
++	 *   EHCI_OFFSET 0x300 -> EHCI0           (0x8000c300)  GIC SPI 125
++	 *   OHCI_OFFSET 0x400 -> OHCI0           (0x8000c400)  GIC SPI 124
++	 *   EHCI1_OFFSET 0x500 -> EHCI1          (0x8000c500)  GIC SPI 123
++	 *   OHCI1_OFFSET 0x600 -> OHCI1          (0x8000c600)  GIC SPI 122
++	 *   XHCI_OFFSET 0x1000 -> xHCI           (0x8000d000)  GIC SPI 121
++	 *   XHCI_EC_OFFSET 0x1900 -> xHCI EC     (0x8000d900)
++	 * IRQ numbers: 6856_intr.h SPI table (vendor id - 32 = GIC SPI), matching
++	 * the vendor 4.1.51 boot log (irq 65..68 / 64 on xhci-hcd).
++	 */
++	/*
++	 * BCM6856 BSC/I2C (PERF_PHYS_BASE 0xff800000 + I2C_OFFSET 0x2100).
++	 * 6856_intr.h: INTERRUPT_PER_I2C0_IRQ = 96+19 = hwirq 115 => GIC SPI 83.
++	 * Register layout is the Broadcom "per-i2c" BSC (i2c-brcmstb.c), 0x58
++	 * bytes, 8-bit data regs (data_regsz=sizeof(u8) for brcmper-i2c).
++	 * Used for SFF-8472 optical module EEPROM/DDM on I2C bus 0.
++	 */
++	i2c0: i2c@ff802100 {
++		compatible = "brcm,brcmper-i2c";
++		reg = <0x0 0xff802100 0x0 0x58>;
++		interrupts = <GIC_SPI 83 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "i2c0";
++		clock-frequency = <100000>;
++		status = "okay";
++	};
++
++	bus@80000000 {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges = <0x0 0x0 0x80000000 0x100000>;
++
++		usb_phy: usb-phy@c200 {
++			compatible = "brcm,bcm4908-usb-phy";
++			reg = <0xc200 0x100>, <0xd900 0x100>;
++			reg-names = "ctrl", "xhci_ec";
++			/*
++			 * CFE leaves the USB block unpowered on a cold reset, so
++			 * the first USB_CTRL SETUP read in usb_init_ipp() aborts.
++			 * genpd powers all four usb30 zones before probe().
++			 */
++			power-domains = <&pmb BCM_PMB_HOST_USB>;
++			dr_mode = "host";
++			brcm,ioc = <1>;
++			brcm,has-xhci;
++			brcm,has-eohci;
++			#phy-cells = <1>;
++			status = "okay";
++		};
++
++		ehci0: usb@c300 {
++			compatible = "generic-ehci";
++			reg = <0xc300 0x100>;
++			interrupts = <GIC_SPI 125 IRQ_TYPE_LEVEL_HIGH>;
++			phys = <&usb_phy PHY_TYPE_USB2>;
++			status = "okay";
++		};
++
++		ohci0: usb@c400 {
++			compatible = "generic-ohci";
++			reg = <0xc400 0x100>;
++			interrupts = <GIC_SPI 124 IRQ_TYPE_LEVEL_HIGH>;
++			phys = <&usb_phy PHY_TYPE_USB2>;
++			status = "okay";
++		};
++
++		ehci1: usb@c500 {
++			compatible = "generic-ehci";
++			reg = <0xc500 0x100>;
++			interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
++			phys = <&usb_phy PHY_TYPE_USB2>;
++			status = "okay";
++		};
++
++		ohci1: usb@c600 {
++			compatible = "generic-ohci";
++			reg = <0xc600 0x100>;
++			interrupts = <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>;
++			phys = <&usb_phy PHY_TYPE_USB2>;
++			status = "okay";
++		};
++
++		xhci: usb@d000 {
++			compatible = "generic-xhci";
++			reg = <0xd000 0x8c8>;
++			interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
++			phys = <&usb_phy PHY_TYPE_USB3>;
++			status = "okay";
++		};
++	};
++
++	/*
++	 * PCIe root complexes (brcmstb PCIe). Controller bases and memory windows
++	 * are confirmed by 6856_map_part.h and the vendor 4.1.51 boot log:
++	 *   PCIe0 @ 0x80040000, MEM window 0x90000000 (+0x10000000), GIC SPI 60
++	 *   PCIe1 @ 0x80050000, MEM window 0xa0000000 (+0x10000000), GIC SPI 61
++	 *   PCIe2 @ 0x80060000, MEM window 0xb0000000 (+0x10000000), GIC SPI 62
++	 * IRQ derivation (6856_intr.h): SPI_TABLE_OFFSET1 = 64, so
++	 *   INTERRUPT_PCIE_0/1/2_CPU_INTR = 64+28/29/30 = hwirq 92/93/94
++	 *   GIC SPI = hwirq - 32 = 60/61/62.
++	 *
++	 * Milestone 1C: pcie0 (5 GHz 14e4:4360) and pcie1 (2.4 GHz 14e4:a8db) are
++	 * enabled, pcie2 stays disabled (unpopulated, link DOWN in the vendor log).
++	 * They use "brcm,bcm6856-pcie", a new entry in pcie-brcmstb.c whose offsets
++	 * were recovered from the vendor bcm_pcie_hcd.ko:
++	 *   EXT_CFG_INDEX 0x9000 / EXT_CFG_DATA 0x8000 (bcm963xx_pcie_map_bus)
++	 *   PERSTB in PCIE_MISC_PCIE_CTRL 0x4064 bit 2 (bcm963xx_pcie_core_set_reset)
++	 *   PCIE_MISC_PCIE_STATUS 0x4068, INTR block 0x4300/0x4308, HARD_DEBUG 0x4204
++	 * The RGR1_SW_INIT_1 window at 0x9210 is never written for this SoC and
++	 * brcm_extend_rbus_timeout() is skipped, so no unverified register is hit.
++	 *
++	 * The internal MSI controller is deliberately NOT described: the vendor
++	 * driver registers no MSI domain and the 6856 interrupt table has only the
++	 * three per-port CPU interrupts. Without "msi-parent" the driver leaves
++	 * MSI alone and the endpoints fall back to INTx through interrupt-map.
++	 */
++	pcie0: pcie@80040000 {
++		compatible = "brcm,bcm6856-pcie";
++		reg = <0x0 0x80040000 0x0 0xa000>;
++		device_type = "pci";
++		#address-cells = <3>;
++		#size-cells = <2>;
++		#interrupt-cells = <1>;
++		linux,pci-domain = <0>;
++		bus-range = <0x00 0xff>;
++		interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie";
++		interrupt-map-mask = <0x0 0x0 0x0 0x7>;
++		interrupt-map = <0 0 0 1 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 2 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 3 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 4 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++		ranges = <0x02000000 0x0 0x90000000 0x0 0x90000000 0x0 0x10000000>;
++		dma-ranges = <0x42000000 0x0 0x00000000 0x0 0x00000000 0x0 0x20000000>;
++		status = "okay";
++		power-domains = <&pmb BCM_PMB_PCIE0>;
++	};
++
++	pcie1: pcie@80050000 {
++		compatible = "brcm,bcm6856-pcie";
++		reg = <0x0 0x80050000 0x0 0xa000>;
++		device_type = "pci";
++		#address-cells = <3>;
++		#size-cells = <2>;
++		#interrupt-cells = <1>;
++		linux,pci-domain = <1>;
++		bus-range = <0x00 0xff>;
++		interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie";
++		interrupt-map-mask = <0x0 0x0 0x0 0x7>;
++		interrupt-map = <0 0 0 1 &gic GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 2 &gic GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 3 &gic GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 4 &gic GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
++		ranges = <0x02000000 0x0 0xa0000000 0x0 0xa0000000 0x0 0x10000000>;
++		dma-ranges = <0x42000000 0x0 0x00000000 0x0 0x00000000 0x0 0x20000000>;
++		status = "okay";
++		power-domains = <&pmb BCM_PMB_PCIE1>;
++	};
++
++	pcie2: pcie@80060000 {
++		compatible = "brcm,bcm6856-pcie";
++		reg = <0x0 0x80060000 0x0 0xa000>;
++		device_type = "pci";
++		#address-cells = <3>;
++		#size-cells = <2>;
++		#interrupt-cells = <1>;
++		linux,pci-domain = <2>;
++		bus-range = <0x00 0xff>;
++		interrupts = <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie";
++		interrupt-map-mask = <0x0 0x0 0x0 0x7>;
++		interrupt-map = <0 0 0 1 &gic GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 2 &gic GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 3 &gic GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
++				<0 0 0 4 &gic GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
++		ranges = <0x02000000 0x0 0xb0000000 0x0 0xb0000000 0x0 0x10000000>;
++		dma-ranges = <0x42000000 0x0 0x00000000 0x0 0x00000000 0x0 0x20000000>;
++		status = "disabled";
++	};
++	/*
++	 * Milestone 2B: BCM6856 XRDP/Runner data path (diagnostic v0.1).
++	 * Each reg is a small measured sub-block; the driver maps only these,
++	 * never a blanket 16MB XRDP window.  CFE already brought up Runner and
++	 * Port0 at 1000M/full-duplex, so the driver must NOT reset XRDP.
++	 *   RNR_MEM_CORE0 0x82c00000  (ring tables, CFE RX ring +0x800)
++	 *   RNR_GLOBAL    0x82d00000  (GLOBAL_CTRL/CPU_WAKEUP/DDR_CFG)
++	 *   SBPM          0x82d99000
++	 *   UNIMAC        0x82da0000  (Port0 MAC + MIB counters)
++	 */
++	xrdp: ethernet@82000000 {
++		compatible = "brcm,bcm6856-xrdp-eth";
++		reg = <0x0 0x82c00000 0x0 0x1000>,
++		      <0x0 0x82d00000 0x0 0x1000>,
++		      <0x0 0x82d99000 0x0 0x1000>,
++		      <0x0 0x82da0000 0x0 0x1000>;
++		reg-names = "rnr-core0", "rnr-global", "sbpm", "unimac";
++		status = "okay";
++	};
++
++};
++
++/* Stock CFE 1.0.38-163.156 has no EL3 PSCI/ATF handler; use spin-table @ 0xfff8 */
++/delete-node/ &{/psci};
++
++&B53_0 {
++	/delete-property/ enable-method;
++};
++
++&B53_1 {
++	enable-method = "spin-table";
++	cpu-release-addr = <0x0 0xfff8>;
++};
++
++&uart0 {
++	status = "okay";
++};
++
++&hsspi {
++	status = "okay";
++};
++
++&nand_controller {
++	brcm,wp-not-connected;
++	status = "okay";
++};
++
++&nandcs {
++	nand-on-flash-bbt;
++	brcm,nand-ecc-use-strap;
++
++	partitions {
++		compatible = "fixed-partitions";
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		/* All partitions marked read-only during Milestone 1 RAM-boot bringup */
++		partition@0 {
++			label = "nvram";
++			reg = <0x00000000 0x00100000>;
++			read-only;
++		};
++
++		partition@100000 {
++			label = "rootfs_update";
++			reg = <0x00100000 0x03d00000>;
++			read-only;
++		};
++
++		partition@3e00000 {
++			label = "rootfs";
++			reg = <0x03e00000 0x03d00000>;
++			read-only;
++		};
++
++		partition@7b00000 {
++			label = "saf";
++			reg = <0x07b00000 0x08000000>;
++			read-only;
++		};
++
++		partition@fb00000 {
++			label = "data";
++			reg = <0x0fb00000 0x00400000>;
++			read-only;
++		};
++	};
++
++};
+diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -10,4 +10,5 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm963158.dtb \
+ 				bcm96858.dtb \
+ 				bcm963146.dtb \
++				bcm96856.dtb bcm6856-tewa-1000g.dtb \
+ 				bcm96813.dtb

@@ -1,0 +1,209 @@
+#
+# config-6.12-tewa1000g -- TEWA-1000G (Broadcom BCM6856) mainline fragment
+#
+# Merge into a clean Linux 6.12 tree after applying the six patches:
+#
+#   cd linux-6.12
+#   for p in 000*.patch; do patch -p1 < "$p"; done
+#   ARCH=arm64 scripts/kconfig/merge_config.sh \
+#       arch/arm64/configs/defconfig ../config-6.12-tewa1000g
+#   make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+#   make -j12 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+#       Image broadcom/bcmbca/bcm6856-tewa-1000g.dtb
+#
+# Every line below is the value this port was actually built and
+# boot-tested with.  merge_config.sh warns about anything a newer
+# 6.12.x no longer knows; that warning is harmless.
+#
+# CONFIG_INITRAMFS_SOURCE is the one line you MUST edit: it points at
+# the local initramfs cpio, which is not shipped in this repository.
+#
+# Hard constraints this fragment encodes (do not relax them):
+#   CONFIG_ARM64_VA_BITS=39        -- the CFE handover leaves the
+#                                     kernel above the 39-bit limit
+#   # CONFIG_RANDOMIZE_BASE is not set
+#                                 -- KASLR relocates into the CFE
+#                                     reserved window and hangs
+#   # CONFIG_SERIAL_8250 is not set
+#                                 -- 8250 claims ttyS0 first and the
+#                                     BCM63XX UART console goes silent
+
+#
+# Platform: BCM6856 (ARM64, dual Cortex-A53, spin-table SMP)
+#
+CONFIG_ARM64=y
+CONFIG_ARM64_4K_PAGES=y
+CONFIG_ARM64_VA_BITS=39
+CONFIG_ARM64_VA_BITS_39=y
+CONFIG_ARM64_PA_BITS=48
+CONFIG_ARM64_PA_BITS_48=y
+CONFIG_PGTABLE_LEVELS=3
+CONFIG_ARM64_ERRATUM_843419=y
+CONFIG_NR_CPUS=512
+CONFIG_SMP=y
+CONFIG_ARM_ARCH_TIMER=y
+CONFIG_ARM_GIC=y
+CONFIG_ARM_GIC_V3=y
+CONFIG_ARM_PSCI_FW=y
+CONFIG_ARCH_BCM=y
+CONFIG_ARCH_BCMBCA=y
+CONFIG_PCI_DOMAINS_GENERIC=y
+CONFIG_PCI=y
+
+#
+# Console: BCM63XX UART on ttyS0, no 8250, no KASLR
+#
+CONFIG_TTY=y
+CONFIG_SERIAL_CORE=y
+CONFIG_SERIAL_CORE_CONSOLE=y
+CONFIG_SERIAL_BCM63XX=y
+CONFIG_SERIAL_BCM63XX_CONSOLE=y
+CONFIG_SERIAL_EARLYCON=y
+CONFIG_PRINTK=y
+CONFIG_VT=y
+CONFIG_UNIX98_PTYS=y
+# CONFIG_RANDOMIZE_BASE is not set
+
+#
+# initramfs: everything runs from RAM, nothing is written to NAND
+#
+CONFIG_BLK_DEV_INITRD=y
+CONFIG_RD_GZIP=y
+CONFIG_INITRAMFS_SOURCE="/root/work/initramfs_612.cpio"
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_TMPFS=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+
+#
+# NAND: BCMNAND in read-only mode, five partitions from the DTS
+#
+CONFIG_MTD=y
+CONFIG_MTD_BLOCK=y
+CONFIG_MTD_BLKDEVS=y
+CONFIG_MTD_RAW_NAND=y
+CONFIG_MTD_NAND_BRCMNAND=y
+CONFIG_MTD_NAND_BRCMNAND_BCMBCA=y
+CONFIG_MTD_OF_PARTS=y
+CONFIG_MTD_OF_PARTS_BCM4908=y
+# CONFIG_MTD_CMDLINE_PARTS is not set
+
+#
+# Reboot: syscon-reboot on the BCM6856 MISC soft-reset register
+#
+CONFIG_MFD_SYSCON=y
+CONFIG_POWER_RESET=y
+CONFIG_POWER_RESET_SYSCON=y
+CONFIG_BCM7038_WDT=y
+CONFIG_REBOOT_MODE=y
+
+#
+# Power domains: BCM6856 PMB keyhole (USB / PCIe block power-up)
+#
+CONFIG_PM=y
+CONFIG_PM_GENERIC_DOMAINS=y
+CONFIG_PM_GENERIC_DOMAINS_OF=y
+CONFIG_BCM_PMB=y
+
+#
+# USB: brcm PHY + EHCI/OHCI/xHCI platform hosts + host-side NICs
+#
+CONFIG_USB_SUPPORT=y
+CONFIG_USB=y
+CONFIG_USB_COMMON=y
+CONFIG_PHY_BRCM_USB=y
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_XHCI_PLATFORM=y
+CONFIG_USB_EHCI_HCD=y
+CONFIG_USB_EHCI_HCD_PLATFORM=y
+CONFIG_USB_OHCI_HCD=y
+CONFIG_USB_OHCI_HCD_PLATFORM=y
+CONFIG_USB_STORAGE=y
+CONFIG_SCSI=y
+CONFIG_BLK_DEV_SD=y
+CONFIG_USB_NET_RNDIS_HOST=y
+CONFIG_USB_NET_CDCETHER=y
+CONFIG_USB_NET_CDC_NCM=y
+CONFIG_USB_USBNET=y
+
+#
+# PCIe: brcmstb host controller for the two on-board WiFi cards
+#
+CONFIG_PCI=y
+CONFIG_PCIE_BRCMSTB=y
+CONFIG_PCIEPORTBUS=y
+CONFIG_PCI_MSI=y
+CONFIG_PCI_QUIRKS=y
+CONFIG_PCI_HOST_COMMON=y
+CONFIG_PCI_HOST_GENERIC=y
+
+#
+# WiFi: bcma + b43 for BCM43217 (2.4 GHz), brcmfmac for the 5 GHz slot
+#
+CONFIG_WLAN=y
+CONFIG_WLAN_VENDOR_BROADCOM=y
+CONFIG_CFG80211=y
+CONFIG_MAC80211=y
+CONFIG_RFKILL=y
+CONFIG_SSB=y
+CONFIG_BCMA=y
+CONFIG_BCMA_HOST_PCI=y
+CONFIG_BRCMUTIL=m
+CONFIG_BRCMFMAC=m
+CONFIG_B43=y
+CONFIG_B43_BCMA=y
+CONFIG_B43_SSB=y
+CONFIG_B43_PIO=y
+CONFIG_B43_BCMA_PIO=y
+CONFIG_B43_PHY_N=y
+CONFIG_B43_PHY_LP=y
+CONFIG_B43_PHY_G=y
+CONFIG_B43_PHY_HT=y
+
+#
+# I2C: BRCM PER I2C on the GPON optical module (gpon-diag)
+#
+CONFIG_I2C=y
+CONFIG_I2C_CHARDEV=y
+CONFIG_I2C_BRCMSTB=y
+CONFIG_I2C_SLAVE=y
+
+#
+# XRDP Ethernet: BCM6856 CPU-RX / CPU-TX diagnostic driver
+#
+CONFIG_NETDEVICES=y
+CONFIG_ETHERNET=y
+CONFIG_NET_VENDOR_BROADCOM=y
+CONFIG_BCM6856_XRDP_ETH=y
+CONFIG_BGMAC=y
+
+#
+# Networking core
+#
+CONFIG_NET=y
+CONFIG_INET=y
+CONFIG_PACKET=y
+CONFIG_UNIX=y
+CONFIG_NETFILTER=y
+CONFIG_BRIDGE=m
+CONFIG_IP_PNP=y
+CONFIG_IP_PNP_DHCP=y
+CONFIG_IP_PNP_BOOTP=y
+
+#
+# Debug aids that made this port possible
+#
+CONFIG_KALLSYMS=y
+CONFIG_DEBUG_KERNEL=y
+CONFIG_DEBUG_INFO=y
+CONFIG_MAGIC_SYSRQ=y
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+CONFIG_ELF_CORE=y
+CONFIG_SYSVIPC=y
+CONFIG_PANIC_TIMEOUT=0
+CONFIG_HZ=250
+
