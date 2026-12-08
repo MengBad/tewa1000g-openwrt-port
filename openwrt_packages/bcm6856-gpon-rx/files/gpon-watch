@@ -1,0 +1,263 @@
+#!/bin/sh
+#
+# gpon-watch -- BCM6856 (TEWA-1000G) GPON RX-only live monitor
+#
+# STRICTLY READ-ONLY.  This script only reads debugfs attributes exported by
+# kmod-bcm6856-gpon-rx.  It never writes to the GPON MAC, the WAN TOP block,
+# the SerDes or the optical module, and it cannot re-enable the transmitter.
+# The only write path in the driver (tx_killswitch) is not touched here.
+#
+# Usage:
+#   gpon-watch              print one snapshot
+#   gpon-watch -w           refresh every 2 seconds (screen is cleared)
+#   gpon-watch -w -n SEC    refresh every SEC seconds
+#   gpon-watch -h           this help
+#
+# Environment (for testing / unusual layouts):
+#   GPON_DBGFS      debugfs mount point        (default /sys/kernel/debug)
+#   GPON_DBG_DIR    driver attribute directory (default $GPON_DBGFS/bcm6856_gpon_rx)
+#
+# Exit codes:
+#   0  snapshot printed
+#   1  driver/debugfs unavailable
+#   2  bad usage
+
+set -u
+
+MODNAME="bcm6856_gpon_rx"
+
+DBGFS_OVERRIDE=0
+if [ -n "${GPON_DBGFS:-}" ]; then
+	DBGFS="$GPON_DBGFS"
+	DBGFS_OVERRIDE=1
+else
+	DBGFS="/sys/kernel/debug"
+fi
+
+if [ -n "${GPON_DBG_DIR:-}" ]; then
+	D="$GPON_DBG_DIR"
+else
+	D="$DBGFS/bcm6856_gpon_rx"
+fi
+
+INTERVAL=2
+WATCH=0
+
+usage() {
+	cat <<'EOF'
+gpon-watch -- BCM6856 (TEWA-1000G) GPON RX-only live monitor
+
+  gpon-watch              print one snapshot
+  gpon-watch -w           refresh every 2 seconds (screen is cleared)
+  gpon-watch -w -n SEC    refresh every SEC seconds
+  gpon-watch -h           this help
+
+Read-only: only debugfs attributes are read.  The transmitter stays under the
+driver's five-layer hardware kill-switch; nothing here can release it.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-w|--watch) WATCH=1 ;;
+		-n|--interval)
+			shift
+			if [ $# -eq 0 ]; then
+				echo "gpon-watch: -n needs a value" >&2
+				exit 2
+			fi
+			INTERVAL="$1"
+			;;
+		-h|--help) usage; exit 0 ;;
+		*)
+			echo "gpon-watch: unknown option '$1'" >&2
+			usage >&2
+			exit 2
+			;;
+	esac
+	shift
+done
+
+case "$INTERVAL" in
+	''|*[!0-9]*)
+		echo "gpon-watch: interval must be a positive integer" >&2
+		exit 2
+		;;
+	0)
+		echo "gpon-watch: interval must be >= 1" >&2
+		exit 2
+		;;
+esac
+
+# ---------------------------------------------------------------- setup ----
+
+# Mount debugfs only for the canonical location and only when it is not
+# already mounted.  An overridden path is never mounted over: it belongs to
+# whoever pointed us there.
+ensure_debugfs() {
+	[ "$DBGFS_OVERRIDE" -eq 1 ] && return 0
+
+	if [ ! -d "$DBGFS" ]; then
+		mkdir -p "$DBGFS" 2>/dev/null || return 0
+	fi
+	if ! grep -qs " $DBGFS " /proc/mounts; then
+		mount -t debugfs none "$DBGFS" 2>/dev/null || true
+	fi
+	return 0
+}
+
+ensure_module() {
+	[ -d "$D" ] && return 0
+
+	# 1) normal path: modprobe resolves the alias and any dependencies
+	modprobe "$MODNAME" 2>/dev/null || true
+	[ -d "$D" ] && return 0
+
+	# 2) direct insmod against the running kernel's module directory
+	KO="/lib/modules/$(uname -r)/$MODNAME.ko"
+	if [ -f "$KO" ]; then
+		insmod "$KO" 2>/dev/null || true
+		[ -d "$D" ] && return 0
+	fi
+
+	# 3) last resort: look for the .ko anywhere under /lib/modules
+	KO=$(find /lib/modules -name "$MODNAME.ko" -type f 2>/dev/null | head -n 1)
+	if [ -n "${KO:-}" ]; then
+		insmod "$KO" 2>/dev/null || true
+	fi
+
+	[ -d "$D" ]
+}
+
+ensure_debugfs
+if ! ensure_module; then
+	echo "gpon-watch: '$D' is not available." >&2
+	echo "  - is kmod-bcm6856-gpon-rx installed for kernel $(uname -r) ?" >&2
+	echo "  - try: insmod /lib/modules/$(uname -r)/$MODNAME.ko ; dmesg | tail" >&2
+	exit 1
+fi
+
+# ------------------------------------------------------------- helpers ----
+
+# print the lines of $2 selected by the sed address expression $1
+grab() {
+	printf '%s\n' "$2" | sed -n "$1" 2>/dev/null
+}
+
+# first line of $2 matching the sed substitution $1 (capture group 1)
+extract() {
+	printf '%s\n' "$2" | sed -n "$1" 2>/dev/null | head -n 1
+}
+
+clear_screen() {
+	printf '\033[H\033[2J'
+}
+
+# -------------------------------------------------------------- render ----
+
+render() {
+	KS=$(cat "$D/tx_killswitch" 2>/dev/null) || KS=""
+	ST=$(cat "$D/status"       2>/dev/null) || ST=""
+	RS=$(cat "$D/rx_sync"      2>/dev/null) || RS=""
+	PM=$(cat "$D/ploamd"       2>/dev/null) || PM=""
+	BW=$(cat "$D/bwmap"        2>/dev/null) || BW=""
+	OP=$(cat "$D/optical"      2>/dev/null) || OP=""
+	SP=$(cat "$D/serdes_pmi"   2>/dev/null) || SP=""
+
+	VER=$(extract 's/^driver: *//p' "$ST")
+	[ -n "$VER" ] || VER="(unknown)"
+
+	KS_VERDICT=$(extract 's/^ *overall killswitch_verify=\([0-9]*\).*/\1/p' "$KS")
+	KS_TXDIS=$(extract 's/^TX_DISABLED: *\([A-Za-z]*\).*/\1/p' "$KS")
+	[ -n "$KS_VERDICT" ] || KS_VERDICT="?"
+
+	if [ "$KS_VERDICT" = "1" ]; then
+		KS_WORD="LOCKED"
+	else
+		KS_WORD="*** NOT VERIFIED ***"
+	fi
+
+	echo "=============================================================="
+	echo " BCM6856 GPON RX-only monitor        $VER"
+	echo " $(date '+%Y-%m-%d %H:%M:%S')   host: $(uname -n)"
+	echo "=============================================================="
+	echo
+	echo "-- TX kill-switch (5 hardware fuses) -------------------------"
+	printf '   overall : %s  (killswitch_verify=%s, TX_DISABLED=%s)\n' \
+		"$KS_WORD" "$KS_VERDICT" "${KS_TXDIS:-?}"
+	if [ -n "$KS" ]; then
+		grab '/FUSE [0-9]/p; /EXTRA /p' "$KS" | sed 's/^  /   /'
+	else
+		echo "   (tx_killswitch unreadable)"
+	fi
+	echo
+
+	echo "-- Optical module (SFF-8472 DOM, read-only) ------------------"
+	if printf '%s\n' "$OP" | grep -q '(0x60)'; then
+		grab '/(0x60)/p; /(0x62)/p; /(0x64)/p; /(0x66)/p; /(0x68)/p' "$OP" \
+			| sed 's/^  /   /'
+	else
+		echo "   N/A -- no SFF-8472 EEPROM answered on I2C bus 0..2"
+		echo "   (board-level Broadcom PMD mailbox, or no I2C controller in DTS)"
+	fi
+	echo
+
+	echo "-- SerDes PMI (read-only) ------------------------------------"
+	if [ -n "$SP" ]; then
+		printf '%s\n' "$SP" | grep -E 'PLL_LOCK|CAL_STATUS|CDR_INTEG' \
+			| sed 's/^/   /'
+	else
+		echo "   N/A -- serdes_pmi debugfs node not present (kernel < v0.4.0?)"
+	fi
+	echo
+
+	echo "-- GTC sync (O1 / O2) ----------------------------------------"
+	RS_STATE=$(extract 's/^ *state: *//p' "$RS")
+	RS_REG=$(extract 's/^ *RCVR_STATUS=\(0x[0-9a-fA-F]*\).*/\1/p' "$RS")
+	RS_FLAGS=$(extract 's/^ *RCVR_STATUS=0x[0-9a-fA-F]* *//p' "$RS")
+	[ -n "$RS_STATE" ] || RS_STATE="(unknown)"
+	printf '   state   : %s\n' "$RS_STATE"
+	printf '   RCVR_STATUS : %s  %s\n' "${RS_REG:-?}" "${RS_FLAGS:-}"
+	grab '/PM\[1\]=/p; /PM\[16\]=/p' "$RS" | sed 's/^  /   /'
+	echo
+
+	echo "-- PLOAM ------------------------------------------------------"
+	if [ -n "$PM" ]; then
+		PM_ID=$(extract 's/^ *ONU_ID *= *\(0x[0-9a-fA-F]*\).*/\1/p' "$PM")
+		PM_DIS=$(extract 's/^ *ONU_ID_DISABLE *= *\([0-9]*\).*/\1/p' "$PM")
+		printf '   ONU_ID=%s  ONU_ID_DISABLE=%s\n' "${PM_ID:-?}" "${PM_DIS:-?}"
+		grab '/PM PLOAMERR/p; /PM PLBCSTCNT/p; /PM PLONUCNT/p; /PM PLENDERR/p' "$PM" \
+			| sed 's/^  /   /'
+	else
+		echo "   (ploamd unreadable)"
+	fi
+	echo
+
+	echo "-- BWMAP ------------------------------------------------------"
+	if [ -n "$BW" ]; then
+		grab '/^  ENABLE/p; /^  STATUS/p' "$BW" | sed 's/^  /   /'
+	else
+		echo "   (bwmap unreadable)"
+	fi
+	echo
+
+	echo "--------------------------------------------------------------"
+	echo " read-only snapshot; the laser stays hard-disabled by the driver"
+	echo "--------------------------------------------------------------"
+}
+
+# ---------------------------------------------------------------- main ----
+
+if [ "$WATCH" -eq 1 ]; then
+	while :; do
+		clear_screen
+		render
+		echo
+		printf ' refreshing every %s s -- Ctrl-C to stop\n' "$INTERVAL"
+		sleep "$INTERVAL"
+	done
+else
+	render
+fi
+
+exit 0

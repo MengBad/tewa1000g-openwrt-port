@@ -157,7 +157,7 @@
 #include <linux/i2c.h>
 
 #define DRV_NAME "bcm6856-gpon-rx"
-#define DRV_VER  "v0.3.0-phase1.6-rxonly"
+#define DRV_VER  "v0.4.0-phase1.7-rxonly"
 
 /* ---- physical windows ---- */
 #define GPON_MAC_PHYS   0x82db0000UL
@@ -178,6 +178,22 @@
 #define WAN_SERDES_PLL   0x0050
 #define WAN_SERDES_STAT  0x0094
 #define WAN_FORCE_LBE    0x009c
+
+/* ---- PMI indirect bus (PON SerDes internal registers), v0.4.0 ----
+ * PMI_ADDRS = 0x82db205c (verified from bcm_pondrv.ko).
+ * LP0 CTRL bit0=WRITE(0=read), bit1=EN(trigger); LP1 ADDR=(dev<<16)|reg16;
+ * LP2 [31:16]=WRDATA/[15:0]=MASKDATA; LP3 [15:0]=RDDATA/bit16=ACK/bit17=ERR.
+ */
+#define PMI_LP0_CTRL     0x005c   /* WAN_TOP + 0x5c = 0x82db205c */
+#define PMI_LP1_ADDR     0x0060
+#define PMI_LP2_DATA     0x0064
+#define PMI_LP3_STAT     0x0068
+#define PMI_CTRL_WRITE   0x00000001u
+#define PMI_CTRL_EN      0x00000002u
+#define PMI_STAT_ACK     0x00010000u
+#define PMI_STAT_ERR     0x00020000u
+#define PMI_DEV_PON      0x0800u   /* main PON SerDes page */
+#define PMI_TIMEOUT_US   2000
 
 /* ---- GPON MAC offsets (u32, verified) ---- */
 #define GPON_TDLY        0x0000
@@ -293,6 +309,11 @@ MODULE_PARM_DESC(rx_osr_mode,
 static int dry_run;
 module_param(dry_run, int, 0444);
 MODULE_PARM_DESC(dry_run, "1 = do not touch hardware, default 0");
+
+static int serdes_rx_45;
+module_param(serdes_rx_45, int, 0444);
+MODULE_PARM_DESC(serdes_rx_45,
+    "1 = replay the 45-step B-class pure-RX PMI subset (whitelisted, default 0=OFF)");
 
 /* ---- device state ---- */
 static void __iomem *gpon;
@@ -424,6 +445,175 @@ static int rx_enable(void)
 	pr_info("%s: RX enabled (RCVR_CONFIG=%08x LOF_PARAMS=%08x RCVR_STATUS=%08x LOF=%d)\n",
 		DRV_NAME, readl(gpon + GPON_RCVR_CONFIG),
 		readl(gpon + GPON_LOF_PARAMS), st, !!(st & RCVR_STATUS_LOF));
+	return 0;
+}
+
+/* ======================================================================== *
+ *  v0.4.0: PMI indirect bus read (read-only) + optional B-class 45-step RX
+ * ======================================================================== */
+
+/* pmi_serdes_read16 -- READ-ONLY PMI transaction.  Never sets WRITE=1, never
+ * touches DATA/MASK.  Returns 0 with *out on success, -EIO/-ETIMEDOUT on error.
+ * Must be called with pmi_mutex held (PMD mailbox is serialised). */
+static DEFINE_MUTEX(pmi_mutex);
+
+static int pmi_serdes_read16(u16 dev, u16 reg16, u16 *out)
+{
+	u32 stat;
+	int i, ret = -ETIMEDOUT;
+
+	if (!wan || !out)
+		return -EIO;
+	mutex_lock(&pmi_mutex);
+	/* vendor readPONSerdesReg@0x119f8 semantics: ADDR=(dev<<16)|reg,
+	 * CTRL EN=1/WRITE=0, __const_udelay(0x53e3), read LP3 low16 directly.
+	 * It does NOT gate on the ACK bit; the mailbox is a fixed-latency
+	 * register read.  We keep a bounded delay and only refuse on ERR. */
+	writel(((u32)dev << 16) | reg16, wan + PMI_LP1_ADDR);
+	writel(PMI_CTRL_EN, wan + PMI_LP0_CTRL);   /* EN=1, WRITE=0 (safe read) */
+	udelay(20);                                /* >= vendor 0x53e3 loop */
+	stat = readl(wan + PMI_LP3_STAT);
+	*out = (u16)(stat & 0xffff);               /* RDDATA low 16 */
+	ret = (stat & PMI_STAT_ERR) ? -EIO : 0;
+	/* always clear EN */
+	writel(0, wan + PMI_LP0_CTRL);
+	udelay(2);
+	(void)i;
+	mutex_unlock(&pmi_mutex);
+	return ret;
+}
+
+/* v0.4.0 optional 45-step B-class pure-RX PMI subset.  DOUBLE WHITELIST:
+ *   (a) dev must be 0x800 (any 0x900 write is rejected);
+ *   (b) reg16 must NOT be in the TX blacklist d0b1/b2/b4/b6/b7/b8/b9.
+ * Each entry: {dev, reg16, val, mask}.  Values are from Classify.md §4 (B-class,
+ * with '-' source-register copies resolved to the adjacent aux value). */
+struct pmi_rx_step { u16 dev, reg; u32 val, mask; };
+static const struct pmi_rx_step rx45[] = {
+	{0x800,0xd08d,0x0000,0x0003},{0x800,0xd050,0x0000,0x0007},
+	{0x800,0xd070,0x5003,0xffffffff},{0x800,0xd001,0x0000,0x0004},
+	{0x800,0xd003,0x0000,0x0300},{0x800,0xd001,0x0000,0x0040},
+	{0x800,0xd017,0x0000,0x000f},{0x800,0xd017,0x0000,0x0f00},
+	{0x800,0xd017,0x0000,0x3000},{0x800,0xd017,0x0000,0xffffc000},
+	{0x800,0xd001,0x0000,0x0080},{0x800,0xd002,0x02b2,0xffffffff},
+	{0x800,0xd018,0x0000,0x000f},{0x800,0xd018,0x0000,0x0300},
+	{0x800,0xd001,0x0000,0x0001},{0x800,0xd003,0x0000,0x0002},
+	{0x800,0xd003,0x0000,0x00f0},{0x800,0xd041,0x0007,0x000f},
+	{0x800,0xd042,0x0003,0x0007},{0x800,0xd02b,0x0000,0x3e00},
+	{0x800,0xd02b,0x0100,0x01ff},{0x800,0xd02b,0x0000,0xffff8000},
+	{0x800,0xd07c,0x0000,0x0100},{0x800,0xd154,0x0000,0x2000},
+	{0x800,0xd081,0x0000,0x0002},{0x800,0xd0a0,0x0000,0xffffffff},
+	{0x800,0xd010,0x0000,0x0200},{0x800,0xd07c,0x0000,0xffffffff},
+	{0x800,0xd0a1,0x006c,0x007f},{0x800,0xd092,0x0004,0x0007},
+	{0x800,0xd154,0x0000,0x2000},{0x800,0xd08d,0x0000,0xffffffff},
+	{0x800,0xd0a1,0x0027,0x007f},{0x800,0xd092,0xa804,0xffffffff},
+	{0x800,0xd080,0xc040,0xffffffff},{0x800,0xd080,0x0000,0xffffffff},
+	{0x800,0xd0a1,0x0026,0x007f},{0x800,0xd080,0xc074,0xffffffff},
+	{0x800,0xd0a1,0x0000,0x0001},{0x800,0xd0a1,0x000c,0x000e},
+	{0x800,0xd0a1,0x0060,0x0070},{0x800,0xd092,0xab04,0xffffffff},
+	{0x800,0xd080,0xc000,0xffffffff},{0x800,0xd040,0x0000,0x0080},
+	{0x800,0xd041,0x0008,0x000f},{0x800,0xd042,0x0000,0x0007},
+};
+
+/* TX blacklist: d0b1/b2/b4/b6/b7/b8/b9 -- NEVER write these in Phase1.x. */
+static inline bool pmi_tx_blacklisted(u16 reg)
+{
+	switch (reg) {
+	case 0xd0b1: case 0xd0b2: case 0xd0b4: case 0xd0b6:
+	case 0xd0b7: case 0xd0b8: case 0xd0b9:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Write one PMI SerDes register (PRIVATE; gated by whitelist in caller). */
+static int pmi_serdes_write16_checked(u16 dev, u16 reg16, u16 val, u32 mask)
+{
+	u32 stat;
+	int i, ret = -ETIMEDOUT;
+
+	/* DOUBLE WHITELIST -- hard refuse any TX-reachable access. */
+	if (dev != PMI_DEV_PON || pmi_tx_blacklisted(reg16)) {
+		pr_err("%s: REFUSE PMI write dev=%04x reg=%04x (TX blacklist/page)\n",
+		       DRV_NAME, dev, reg16);
+		return -EPERM;
+	}
+	mutex_lock(&pmi_mutex);
+	/* vendor: DATA=(val<<16)|(~aux & 0xffff); aux is the w3 immediate. */
+	writel(((u32)dev << 16) | reg16, wan + PMI_LP1_ADDR);
+	writel(((u32)val << 16) | ((~mask) & 0xffff), wan + PMI_LP2_DATA);
+	writel(PMI_CTRL_WRITE | PMI_CTRL_EN, wan + PMI_LP0_CTRL);
+	for (i = 0; i < PMI_TIMEOUT_US; i++) {
+		stat = readl(wan + PMI_LP3_STAT);
+		if (stat & PMI_STAT_ACK)
+			break;
+		udelay(1);
+	}
+	ret = (stat & PMI_STAT_ACK) ? 0 : -ETIMEDOUT;
+	writel(0, wan + PMI_LP0_CTRL);
+	mutex_unlock(&pmi_mutex);
+	return ret;
+}
+
+/* v0.4.0: replay 45 whitelisted B-class steps, then RE-ASSERT fuses. */
+static int serdes_rx_45_apply(void)
+{
+	int i, ret;
+
+	if (serdes_rx_45 != 1) {
+		pr_info("%s: serdes_rx_45=%d -> B-class 45-step subset NOT applied (default)\n",
+			DRV_NAME, serdes_rx_45);
+		return 0;
+	}
+	if (dry_run) {
+		pr_info("%s: DRY-RUN: serdes_rx_45 skipped\n", DRV_NAME);
+		return 0;
+	}
+	pr_warn("%s: serdes_rx_45=1: applying %d whitelisted B-class PMI steps\n",
+		DRV_NAME, (int)ARRAY_SIZE(rx45));
+	for (i = 0; i < (int)ARRAY_SIZE(rx45); i++) {
+		ret = pmi_serdes_write16_checked(rx45[i].dev, rx45[i].reg,
+		                                 (u16)rx45[i].val, rx45[i].mask);
+		if (ret) {
+			pr_err("%s: PMI step %d failed (%d); abort subset\n",
+			       DRV_NAME, i, ret);
+			break;
+		}
+	}
+	/* MANDATORY after any PMI writes: re-assert + verify all fuses. */
+	return killswitch_assert();
+}
+
+/* v0.4.0 read-only debugfs: 3 proven A-class PMI registers */
+static int serdes_pmi_show(struct seq_file *m, void *v)
+{
+	static const struct { u16 reg; const char *name; } a[] = {
+		{ 0xd128, "PLL_LOCK"   },
+		{ 0xd01e, "CAL_STATUS" },
+		{ 0xd005, "CDR_INTEG"  },
+	};
+	int i, ret;
+	u16 val;
+
+	seq_puts(m, "SerDes PMI read-only diagnostics (dev=0x800, WRITE never set)\n");
+	for (i = 0; i < (int)ARRAY_SIZE(a); i++) {
+		ret = pmi_serdes_read16(PMI_DEV_PON, a[i].reg, &val);
+		if (ret) {
+			seq_printf(m, "  %-11s reg=%04x : N/A (err=%d)\n",
+			           a[i].name, a[i].reg, ret);
+			continue;
+		}
+		if (a[i].reg == 0xd005)
+			seq_printf(m, "  %-11s reg=%04x : 0x%04x (%d signed, RX PPM)\n",
+			           a[i].name, a[i].reg, val, (s16)val);
+		else if (a[i].reg == 0xd128)
+			seq_printf(m, "  %-11s reg=%04x : 0x%04x (PLL_LOCK bit8=%d)\n",
+			           a[i].name, a[i].reg, val, !!(val & 0x100));
+		else
+			seq_printf(m, "  %-11s reg=%04x : 0x%04x (cal_done=%d)\n",
+			           a[i].name, a[i].reg, val, val == 0x4800);
+	}
 	return 0;
 }
 
@@ -995,6 +1185,7 @@ DEFINE_RO(rx_sync);
 DEFINE_RO(ploamd);
 DEFINE_RO(bwmap);
 DEFINE_RO(optical);
+DEFINE_RO(serdes_pmi);
 
 static int txks_open(struct inode *i, struct file *f)
 { return single_open(f, tx_killswitch_show, NULL); }
@@ -1019,6 +1210,7 @@ static void dbgfs_init(void)
 	debugfs_create_file("ploamd", 0444, gpon_dbg_root, NULL, &ploamd_fops);
 	debugfs_create_file("bwmap", 0444, gpon_dbg_root, NULL, &bwmap_fops);
 	debugfs_create_file("optical", 0444, gpon_dbg_root, NULL, &optical_fops);
+	debugfs_create_file("serdes_pmi", 0444, gpon_dbg_root, NULL, &serdes_pmi_fops);
 }
 
 /* Firmware presence check ONLY -- never loaded into the Runner. */
@@ -1062,6 +1254,9 @@ static int gpon_rx_probe(struct platform_device *pdev)
 	/* Phase 1.6: RX-only SerDes bring-up; re-asserts the fuses on exit. */
 	if (init_serdes) {
 		ret = serdes_rx_only_init();
+		if (ret)
+			return ret;
+		ret = serdes_rx_45_apply();
 		if (ret)
 			return ret;
 	} else {

@@ -2,7 +2,7 @@
 
 > **设备**：天邑 TEWA-1000G（`TY968560D9CT`，Broadcom BCM6856 双核 Cortex-A53 @1.5GHz + 512MB RAM + 256MB NAND）
 >
-> **当前状态**：主线 OpenWrt `25.12`（Linux `6.12.120`）千兆 `eth0` 纯 RAM 实机已通；GPON 光口推进到 **Phase 1.6 `v0.3.0-phase1.6-rxonly`** —— 五重硬件 TX 熔断（含 SerDes TX lane 物理断电）、2.488G RX-only SerDes 初始化、I2C 只读光功率监控、7 个 debugfs 节点、正式 `kmod-bcm6856-gpon-rx` 软件包。
+> **当前状态**：主线 OpenWrt `25.12`（Linux `6.12.120`）千兆 `eth0` 纯 RAM 实机已通；GPON 光口推进到 **Phase 1.7 `v0.4.0-phase1.7-rxonly`** —— 五重硬件 TX 熔断（含 SerDes TX lane 物理断电）、2.488G RX-only SerDes 初始化、I2C 只读光功率监控、8 个 debugfs 节点（新增 `serdes_pmi` 只读 PMI 诊断）、可选 `serdes_rx_45=1` 白名单纯 RX 45 步子集、`/usr/bin/gpon-watch` 一键 SSH 监控、正式 `kmod-bcm6856-gpon-rx` 软件包（`PKG_RELEASE:=4`）。PMI 间接总线协议与 95 步 A/B/C 分类见 `docs/GPON_P2_SerDes_PMI_Protocol.md` 与 `docs/GPON_P2_SerDes_Classify.md`。
 
 ---
 
@@ -12,7 +12,7 @@
 |:--:|---|:---:|:---:|---|
 | 1 | **OpenWrt `25.12` 千兆 `eth0`** | `v1.0.0` | ✅ 已通 | 纯 RAM 启动；`ping` `<1ms`；LuCI HTTP `200 OK`；SSH/SCP 双向可用；预留 `16 MiB` `no-map` 区 |
 | 2 | **U-Boot `2025.10` v3** | `v3` | ✅ 已通 | 纯 RAM 加载，串口 `ping 192.168.1.2 is alive` |
-| 3 | **GPON Phase 1.6（RX-only）** | `v0.3.0-phase1.6-rxonly` | ✅ 已构建 | 五重硬件 TX 熔断（含 `MISC_2` bit7/bit9 SerDes TX 断电）· 2.488G RX-only SerDes · I2C 只读光功率 · 7 个 debugfs 节点 · `kmod-bcm6856-gpon-rx` 软件包 · 14 份微码合法提取器 · Phase 2 离线逆向蓝图 |
+| 3 | **GPON Phase 1.7（RX-only）** | `v0.4.0-phase1.7-rxonly` | ✅ 已构建 | 五重硬件 TX 熔断（含 `MISC_2` bit7/bit9 SerDes TX 断电）· 2.488G RX-only SerDes · I2C 只读光功率 · 8 个 debugfs 节点（新增 `serdes_pmi`）· 可选 `serdes_rx_45` 白名单 RX 子集 · `gpon-watch` · `kmod-bcm6856-gpon-rx` r4 · PMI 协议破译 + 95 步 A/B/C 分类 |
 | 4 | 光口 O1→O2 下行同步 | — | ⏳ 待接纤实测 | 驱动与安全边界已就绪，等待按 §四 的只读指南验证 |
 | 5 | 原厂 OpenWrt `21.02.7` 全硬件移植（历史基线） | `v12/v13` | ✅ 归档 | 4 口千兆 LAN + 双频 WiFi + USB + NAT + 中文 LuCI + JFFS2 持久化，双次冷启动通过（详见 `docs/FINAL_REPORT_owrt_v12.md`） |
 

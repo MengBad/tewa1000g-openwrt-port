@@ -1,4 +1,4 @@
-# BCM6856 GPON Phase 1.6 — RX-only 只读光口驱动 `v0.3.0`
+# BCM6856 GPON Phase 1.7 — RX-only 只读光口驱动 `v0.4.0`
 
 > 目标：在**不写 Flash、不碰 COM3、不碰光猫**的前提下，用主线 Linux `6.12.120`
 > 从零构建一个**物理上无法发光**的 GPON 下行侦测驱动。
@@ -15,7 +15,7 @@
 | `extract_pon_fw.py` | 从原厂 `rdpa.ko` 提取 14 份 Runner PON 微码（7×32 KB + 7×1 KB），逐项 MD5 校验 |
 | `FIRMWARE_MANIFEST.txt` | 14 份微码的 offset/size/MD5 + 版权边界声明 |
 | `firmware/` | 提取出的 `.bin`（**不提交 git**，见 `firmware/.gitignore`） |
-| `bcm6856_gpon_rx.c` | Phase-1.6 RX-only 驱动源码（`v0.3.0-phase1.6-rxonly`） |
+| `bcm6856_gpon_rx.c` | Phase-1.7 RX-only 驱动源码（`v0.4.0-phase1.7-rxonly`；8 节点含 `serdes_pmi`、可选 `serdes_rx_45`）|
 | `Makefile` | 外部模块编译（不改主内核树） |
 | `bcm6856_gpon_rx.ko` | 编好的内核模块（编译后填入） |
 

@@ -1,67 +1,73 @@
-# TEWA-1000G OpenWrt 25.12-SNAPSHOT release manifest (v1.0.0 FINAL)
-# generated 2026-12-08 04:24 UTC — full factory acceptance against PVE CT 210
-# 实机终验全部通过：eth0 v1.0.0 <1ms + 16 MiB no-map + LuCI 200 OK + SSH/SCP
-#                  + U-Boot v3 "ping is alive" + GPON Phase 1 bcm6856_gpon_rx.ko
-#                  三道硬件 TX 熔断，全节点零 Oops
+# TEWA-1000G OpenWrt 25.12-SNAPSHOT release manifest (v1.2.0 / GPON-BUILTIN r4 — PMI RX-only final)
+# generated 2026-12-08 10:16 UTC — PVE CT 210 build, -j4 only
+#
+# 本轮变更 (vs v1.1.0 / r3) — v0.4.0-phase1.7-rxonly 最终收官：
+#   kmod-bcm6856-gpon-rx  r3 -> r4
+#   - 修复 pmi_serdes_read16(): 按原厂 readPONSerdesReg@0x119f8 语义，
+#     下发 ADDR=(dev<<16)|reg + READ=1 后固定延时直接读 RDDATA[15:0]，
+#     不再强查 ACK bit（原逻辑在 LP3 bit16 无 ACK 时返回 -ETIMEDOUT，
+#     导致 gpon-watch 的 SerDes PMI 三项全是 N/A）。
+#   - gpon-watch -- SerDes PMI (read-only) -- 现在读出 0xd128 / 0xd01e / 0xd005 真实值。
+#   - 五重 TX 硬件熔断保持不变：LOCKED / killswitch_verify=1 / TX_Bias=0.000 mA。
+#
+# 实机验证：纯 RAM TFTP 引导 + 网线 SSH 复验（零写 Flash），详见 sshverify 日志。
 
-## Flash images (v1.0.0 FINAL — CT210 bin/targets/bcm4908/generic, byte-identical)
+## Flash images (v1.2.0 / r4 — CT210 bin/targets/bcm4908/generic, byte-identical)
 
-FILE                                                      BYTES  MD5                               SHA256
-openwrt-bcm4908-generic-tianyi_tewa-1000g-cfe.ubi.bin   13107200  44efd433f03b5e119332ebd911e312c0  99f3a1d1743ee8303c4135b90bb4a1be40b1eba1e4c2f4b5fa9c8083f0e2766f
-openwrt-bcm4908-generic-tianyi_tewa-1000g-initramfs.bin   27817992  876253a65387ee8b475d62a6d39af47e  4499de8b8f419440c95da90cc0c9502f916a7537a20d96f52db83c90cbbab146
-openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin 13107200  44efd433f03b5e119332ebd911e312c0  99f3a1d1743ee8303c4135b90bb4a1be40b1eba1e4c2f4b5fa9c8083f0e2766f
-bcm6856-tewa-1000g.dtb                                     7166  4c042edf75983a16b32bfb8a8a34b08e  28f4ff5d179f5aa83c34031280dfc3b8e29d79252e0744276379a566a5070971
+FILE                                                        BYTES  MD5                               SHA256
+openwrt-bcm4908-generic-tianyi_tewa-1000g-cfe.ubi.bin     13107200  ecc04279f67bbe72fad60020fc9b4bb8  bb1d23a8beffe2d690897842b9c8a6f93d5f129c37dcac4541e8e070dde7d7fe
+openwrt-bcm4908-generic-tianyi_tewa-1000g-initramfs.bin     27817992  eac256675bf07a3ce08afb4e63fd8dce  991bc80f4686d99474565074066ebdf6eac53f4c28c942eafd1f265994211c65
+openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin 13107200  ecc04279f67bbe72fad60020fc9b4bb8  bb1d23a8beffe2d690897842b9c8a6f93d5f129c37dcac4541e8e070dde7d7fe
+openwrt-bcm4908-generic-tianyi_tewa-1000g.manifest             5149  dbe010d0b51cc1d982f821d059a47ae4  b56e0698ff909c63f63c8f57b04ded1a7ba605ceb47c73215b02493434b0b243
+bcm6856-tewa-1000g.dtb                                         7166  4c042edf75983a16b32bfb8a8a34b08e  28f4ff5d179f5aa83c34031280dfc3b8e29d79252e0744276379a566a5070971
 
-Build timestamps (UTC, CT210 stat):
-  initramfs.bin   2026-12-07 20:24:14.828522135 +0000
-  squashfs/cfe    2026-12-07 20:24:19.296554277 +0000
+Note: cfe.ubi.bin == squashfs.ubi.bin（同一 12.50 MiB UBI 镜像，CFE 命名差异），
+      SHA256 字节级完全一致（cmp -s 通过）。
+      Image (D:\UserData\666\mainline_6.12\openwrt_initramfs\Image) == initramfs.bin。
 
-Note: cfe.ubi.bin == squashfs.ubi.bin (same 12.50 MiB v1.0.0 UBI image, CFE naming).
-initramfs-v0.7.bin is the previous v0.7 RAM image, kept for rollback only.
+## 包产物 (r4)
+
+releases/.../packages-test/kmod-bcm6856-gpon-rx-6.12.120-r4.apk  17507 B
+  SHA256 753d604fc8793a68cee26a6d96d9d314605d396866464c54591727677172b108
+  .manifest 条目：kmod-bcm6856-gpon-rx - 6.12.120-r4
+本地 .ko 备份（不入 git）：gpon_phase1/bcm6856_gpon_rx.ko
+  SHA256 0abb2df99bb80f571792680de1f2daa408ed9589d841ae95bcef4c19cfcd5285
+
+## 构建命令（PVE CT 210，全部 -j4，严禁 -j8）
+
+  make package/kernel/bcm6856-gpon-rx/compile -j4     -> RC=0
+  make package/install -j4                            -> RC=0
+  make target/linux/install -j4                       -> RC=0
+
+注意：内核包必须走 `make package/install`（无 `make package/kernel/<pkg>/install` 目标）。
 
 ## Rollback images (unchanged, dual-slot safe)
 
 mtd4_full.bin                                          63963136  b54bc91fdcf9659d127e8c33e39aaaa7  487de2704dca644af26442ef32f66353a0bd32e6c62f6385f190606deda738f2
 owrt_v12_image.bin                                     63963136  303398c440f1bb9561299fc4abfe2111  e168d1bff54dfe864039ffecee6bfe6ba45246cb5c848077a72acc32f5111d28
 
-## Test packages (packages-test/, unchanged)
-
-b43-firmware-tewa1000g-5.100.138-r1.apk                  372887  0366cdc0771ade135e259a4477f4929a
-kmod-dummy-6.12.120-r1.apk                                 2912  a8badbdef39a037d9f06bdbdab3a3ac4
-kmod-tun-6.12.120-r1.apk                                  26039  04bc924aefdf419ab202cb3c391a33ee
-
-## Package repository (packages/ — rebuilt for v1.0.0)
-
-total files : 74
-kmod-*.apk  : 60
-index       : packages.adb (10922 bytes, MD5 f6539aa773d534f33a56ab82ba2fa6ad, SHA256 f1d218140af55a092bac0a5cc784631af04371e77df5e6f26bd37f77ae370c6e)
-
 ## Toolchain facts
 
 kernel      : 6.12.120
 vermagic    : 6.12.120 SMP mod_unload aarch64
-pkg manager : apk (apk-mbedtls 3.0.5-r3, CONFIG_USE_APK=y)
+pkg manager : apk (CONFIG_USE_APK=y)
 initramfs   : 27817992 bytes (< 32 MiB CFE TFTP limit)
 
-## Driver / DTS state (v1.0.0 FINAL — synced into patches-6.12)
+## 实机复验（纯 RAM + 纯网线 SSH，零写 Flash）
 
-kernel driver : bcm6856_xrdp_eth.c DRV_VERSION "v1.0.0" (hrtimer 1ms polling, xrdp_debug=0, 82c00800 / fmtA+fmtB autoprobe / CPU-TX)
-                build-tree MD5 d63cf155c49c4202fa4de7b1ae1a39ee (LF-normalized, patch 906 applied cleanly)
-DTS           : xrdp-cfe-pool@01000000 reg=<0x0 0x01000000 0x0 0x01000000> + no-map (16 MiB reserved, zero-map)
-                build-tree DTS MD5 d1a7e17ceac4d6070b57b2bf1d1bcb04, DTB 7166 B MD5 4c042edf75983a16b32bfb8a8a34b08e
-patches       : 904-arm64-dts-bcmbca-add-tewa-1000g.patch (CR=0, LF=426, endsLF, MD5 3b5b86a4fbb419669dd10528d777a3c9)
-                906-bcm6856-xrdp-eth-diagnostic-driver.patch (CR=0, LF=2676, endsLF, MD5 f962076102396bfff2a86bc088dea8e7)
-                → synced to local mainline_6.12_patches/0004-*.patch and 0006-*.patch
+脚本：D:\UserData\666\vmwork\ssh_verify.py
+日志：D:\UserData\666\mainline_6.12\openwrt_initramfs\openwrt_boot56_v040_pmifix_sshverify.log
+验证项：
+  - bcm6856_gpon_rx v0.4.0-phase1.7-rxonly 开机自加载
+  - 五重 TX 硬件熔断 LOCKED / killswitch_verify=1 / TX_Bias = 0.000 mA
+  - SerDes PMI (read-only) 读出 0xd128 / 0xd01e / 0xd005（非 N/A）
+  - 零 Oops / 零 Panic，最后 reboot -f 回原厂系统
 
-## Build verification (PVE CT 210)
+## GPON 包源（本地权威副本）
 
-make target/linux/compile -j4 && make target/linux/install -j4
-  → FINAL_RC=0, zero errors, patches 904/906 applied once cleanly after re-prepare.
-  → max parallelism -j4 (never -j8), no interactive patch, no COM3/光猫/Flash touched.
-
-## kmod vermagic (v1.0.0)
-
-60/60 kmod-*.apk verified against kernel 6.12.120 SMP mod_unload aarch64:
-  48 packages carry a .ko with matching vermagic; 12 are builtin-alias packages
-  (crypto-aead/ccm/ctr/gcm/gf128/ghash/hash/manager/null, i2c-core, nf-conntrack6, nf-log6)
-  whose modules are compiled into the kernel — no version-mismatch possible.
+D:\UserData\666\tewa1000g-openwrt-port\openwrt_packages\bcm6856-gpon-rx\
+  Makefile              3144 B  (PKG_RELEASE:=4 + AUTOLOAD + install 块)
+  files/gpon-watch      7517 B  (POSIX sh, 纯只读, SerDes PMI read-only 段)
+  src/Makefile            27 B  (obj-m += bcm6856_gpon_rx.o)
+  src/bcm6856_gpon_rx.c 50698 B  (DRV_VER "v0.4.0-phase1.7-rxonly", pmi_serdes_read16 修复)
+CT210 同源：/root/work/openwrt-25.12/package/kernel/bcm6856-gpon-rx/

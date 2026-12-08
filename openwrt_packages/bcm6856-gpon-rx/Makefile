@@ -8,7 +8,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=bcm6856-gpon-rx
-PKG_RELEASE:=2
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=TEWA-1000G mainline port
 
@@ -19,8 +19,12 @@ define KernelPackage/bcm6856-gpon-rx
   TITLE:=BCM6856 GPON Phase-1.6 RX-only monitor (5 hardware TX fuses)
   DEPENDS:=@TARGET_bcm4908
   FILES:=$(PKG_BUILD_DIR)/bcm6856_gpon_rx.ko
-  # No AUTOLOAD on purpose: this module is loaded on demand (insmod/modprobe)
-  # so it can never interfere with other boot-time functionality.
+  # AUTOLOAD on purpose (release 4): probe() asserts the five hardware TX
+  # fuses as its very first hardware write and verifies them by read-back
+  # before anything else runs.  Loading early therefore *tightens* the
+  # laser state at boot instead of loosening it, and it makes the
+  # gpon-watch userspace tool work without a manual insmod.
+  AUTOLOAD:=$(call AutoLoad,90,bcm6856_gpon_rx)
   KCONFIG:=
 endef
 
@@ -53,6 +57,9 @@ define KernelPackage/bcm6856-gpon-rx/description
  Exposes read-only debugfs nodes under /sys/kernel/debug/bcm6856_gpon_rx/:
  status, regs, rx_sync, ploamd, bwmap, optical (SFF-8472 A2h DOM read over
  raw I2C, graceful N/A), and a write-'1'-only tx_killswitch.
+
+ Ships /usr/bin/gpon-watch, a read-only one-shot / live (-w) console view of
+ the kill-switch verdict, optical DOM, GTC sync state, PLOAM and BWMAP.
 endef
 
 define Build/Prepare
@@ -65,6 +72,11 @@ define Build/Compile
 endef
 
 define Build/InstallDev
+endef
+
+define KernelPackage/bcm6856-gpon-rx/install
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) ./files/gpon-watch $(1)/usr/bin/gpon-watch
 endef
 
 $(eval $(call KernelPackage,bcm6856-gpon-rx))

@@ -38,6 +38,10 @@ credentials*
 *.lz
 *.lzma
 *.bin.gz
+*.ko
+*.dtb
+# build-generated image manifest (text listing; release checksum lists stay tracked)
+*.manifest
 releases/**/*.bin
 releases/**/*.apk
 releases/**/packages/
