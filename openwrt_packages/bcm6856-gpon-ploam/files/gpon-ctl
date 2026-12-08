@@ -1,0 +1,163 @@
+#!/bin/sh
+#
+# gpon-ctl -- BCM6856 (TEWA-1000G) M3 GPON control CLI.
+#
+# Thin wrapper over UCI (package "gpon") and /usr/sbin/gpon-ploamd.
+# READ-ONLY with respect to the optical hardware: this script never writes a
+# register, never opens a device node and never asks the driver to transmit.
+# The only state it changes is the UCI configuration file.
+#
+# Usage:
+#   gpon-ctl show                 print the resolved configuration
+#   gpon-ctl status               gpon-ploamd status (config + gate + state)
+#   gpon-ctl set sn SERIAL        set the serial number (12 or 16 chars)
+#   gpon-ctl set loid LOID        set the LOID
+#   gpon-ctl set password PASS    set the LOID password
+#   gpon-ctl set vlan VID         set the service VLAN (0..4094, 0 = off)
+#   gpon-ctl mode                 print the current mode
+#   gpon-ctl txcheck              print the three-lock TX gate verdict
+#   gpon-ctl replay FILE          drive the state machine from a text fixture
+#   gpon-ctl selftest             run the built-in O1..O5 smoke test
+#   gpon-ctl -h                   this help
+#
+# Exit codes:
+#   0  ok
+#   1  runtime error
+#   2  bad usage
+#   3  refused: the requested operation is not permitted in this build
+
+set -u
+
+CONFIG=/etc/config/gpon
+PLOAMD=/usr/sbin/gpon-ploamd
+PKG=gpon
+
+usage() {
+	cat <<'EOF'
+gpon-ctl -- BCM6856 (TEWA-1000G) M3 GPON control CLI
+
+  gpon-ctl show                 print the resolved configuration
+  gpon-ctl status               config + TX gate verdict + link state
+  gpon-ctl set sn SERIAL        set the serial number (12 or 16 chars)
+  gpon-ctl set loid LOID        set the LOID
+  gpon-ctl set password PASS    set the LOID password
+  gpon-ctl set vlan VID         set the service VLAN (0..4094)
+  gpon-ctl mode                 print the current mode
+  gpon-ctl txcheck              print the three-lock TX gate verdict
+  gpon-ctl replay FILE          drive the state machine from a text fixture
+  gpon-ctl selftest             built-in O1..O5 ladder smoke test
+  gpon-ctl -h                   this help
+
+mode is rx_only and cannot be changed by this tool.  There is no
+"gpon-ctl mode tx": the upstream transmit path is not compiled in.
+EOF
+}
+
+uci_get() {
+	uci -q get "$PKG.gpon.$1" 2>/dev/null || echo ""
+}
+
+uci_set() {
+	uci -q set "$PKG.gpon.$1=$2" || return 1
+	uci -q commit "$PKG" || return 1
+	return 0
+}
+
+require_ploamd() {
+	if [ ! -x "$PLOAMD" ]; then
+		echo "gpon-ctl: $PLOAMD is not installed" >&2
+		exit 1
+	fi
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+	""|-h|--help|help)
+		usage
+		exit 0
+		;;
+	show)
+		require_ploamd
+		exec "$PLOAMD" -c "$CONFIG" config
+		;;
+	status)
+		require_ploamd
+		exec "$PLOAMD" -c "$CONFIG" status
+		;;
+	mode)
+		m="$(uci_get mode)"
+		[ -n "$m" ] || m="rx_only"
+		echo "$m"
+		;;
+	txcheck)
+		require_ploamd
+		exec "$PLOAMD" -c "$CONFIG" txcheck
+		;;
+	replay)
+		[ $# -ge 1 ] || { echo "gpon-ctl: replay needs a FILE" >&2; exit 2; }
+		require_ploamd
+		exec "$PLOAMD" -c "$CONFIG" replay "$1"
+		;;
+	selftest)
+		require_ploamd
+		exec "$PLOAMD" -c "$CONFIG" selftest
+		;;
+	set)
+		key="${1:-}"
+		val="${2:-}"
+		[ $# -ge 2 ] || { echo "gpon-ctl: set needs KEY VALUE" >&2; exit 2; }
+		case "$key" in
+			sn)
+				case "$val" in
+					????????????|????????????????) ;;
+					*) echo "gpon-ctl: sn must be 12 or 16 characters" >&2
+					   exit 2 ;;
+				esac
+				uci_set sn "$val" || exit 1
+				echo "sn=$val"
+				;;
+			loid)
+				uci_set loid "$val" || exit 1
+				echo "loid=$val"
+				;;
+			password)
+				uci_set password "$val" || exit 1
+				echo "password set"
+				;;
+			vlan)
+				case "$val" in
+					''|*[!0-9]*) echo "gpon-ctl: vlan must be 0..4094" >&2
+						     exit 2 ;;
+				esac
+				[ "$val" -le 4094 ] || {
+					echo "gpon-ctl: vlan must be 0..4094" >&2
+					exit 2
+				}
+				uci_set vlan "$val" || exit 1
+				echo "vlan=$val"
+				;;
+			mode)
+				if [ "$val" = "rx_only" ]; then
+					uci_set mode rx_only || exit 1
+					echo "mode=rx_only"
+				else
+					echo "gpon-ctl: mode '$val' refused; only rx_only is available" >&2
+					exit 3
+				fi
+				;;
+			*)
+				echo "gpon-ctl: unknown key '$key'" >&2
+				exit 2
+				;;
+		esac
+		;;
+	*)
+		echo "gpon-ctl: unknown command '$cmd'" >&2
+		usage >&2
+		exit 2
+		;;
+esac
+
+exit 0

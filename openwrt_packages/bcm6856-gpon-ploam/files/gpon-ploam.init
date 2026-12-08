@@ -1,0 +1,50 @@
+#!/bin/sh /etc/rc.common
+#
+# /etc/init.d/gpon-ploam -- BCM6856 (TEWA-1000G) M3 PLOAM/OMCI supervisor.
+#
+# The service is RX-only by construction.  It runs gpon-ploamd in status
+# mode against the read-only debugfs attributes published by
+# kmod-bcm6856-gpon-rx; it never loads a module, never writes a register and
+# never passes --tx-ack.
+
+START=95
+STOP=10
+USE_PROCD=1
+
+PROG=/usr/sbin/gpon-ploamd
+CONFIG=/etc/config/gpon
+
+start_service() {
+	local mode
+
+	[ -x "$PROG" ] || {
+		echo "gpon-ploam: $PROG is missing" >&2
+		return 1
+	}
+
+	# Refuse to start in anything other than rx_only.  The parser would
+	# coerce it anyway; this makes the intent explicit in the boot log.
+	mode="$(uci -q get gpon.gpon.mode 2>/dev/null)"
+	[ -n "$mode" ] || mode="rx_only"
+	if [ "$mode" != "rx_only" ]; then
+		echo "gpon-ploam: mode '$mode' coerced to rx_only (tx is not built in)" >&2
+		uci -q set gpon.gpon.mode=rx_only
+		uci -q commit gpon
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG" -c "$CONFIG" status
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "gpon"
+}
+
+reload_service() {
+	stop
+	start
+}

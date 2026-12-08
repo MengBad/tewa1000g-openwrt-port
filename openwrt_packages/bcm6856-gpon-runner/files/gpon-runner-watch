@@ -1,0 +1,181 @@
+#!/bin/sh
+#
+# gpon-runner-watch -- BCM6856 (TEWA-1000G) GPON M2 Runner / GEM console view
+#
+# STRICTLY READ-ONLY.  This script only reads debugfs attributes exported by
+# kmod-bcm6856-gpon-runner.  It never writes to the Runner SRAM, the GPON MAC,
+# the WAN TOP block or the optical module, and it cannot re-enable the
+# transmitter.  The single write path in the driver (tx_killswitch) is not
+# touched here.
+#
+# Usage:
+#   gpon-runner-watch              print one snapshot
+#   gpon-runner-watch -w           refresh every 2 seconds (screen is cleared)
+#   gpon-runner-watch -w -n SEC    refresh every SEC seconds
+#   gpon-runner-watch -h           this help
+#
+# Environment (for testing / unusual layouts):
+#   GPON_DBGFS      debugfs mount point          (default /sys/kernel/debug)
+#   GPON_RUNNER_DIR driver attribute directory   (default $GPON_DBGFS/bcm6856_gpon_runner)
+#
+# Exit codes:
+#   0  snapshot printed
+#   1  driver/debugfs unavailable
+#   2  bad usage
+
+set -u
+
+if [ -n "${GPON_DBGFS:-}" ]; then
+	DBGFS="$GPON_DBGFS"
+else
+	DBGFS="/sys/kernel/debug"
+fi
+
+if [ -n "${GPON_RUNNER_DIR:-}" ]; then
+	D="$GPON_RUNNER_DIR"
+else
+	D="$DBGFS/bcm6856_gpon_runner"
+fi
+
+INTERVAL=2
+WATCH=0
+
+usage() {
+	cat <<'EOF'
+gpon-runner-watch -- BCM6856 (TEWA-1000G) GPON M2 Runner / GEM console view
+
+  gpon-runner-watch              print one snapshot
+  gpon-runner-watch -w           refresh every 2 seconds (screen is cleared)
+  gpon-runner-watch -w -n SEC    refresh every SEC seconds
+  gpon-runner-watch -h           this help
+
+Read-only: only debugfs attributes are read.  The transmitter stays under the
+driver's five-layer hardware kill-switch; nothing here can release it, and
+this tool never writes Runner SRAM.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-w|--watch) WATCH=1 ;;
+		-n|--interval)
+			shift
+			if [ $# -eq 0 ]; then
+				echo "gpon-runner-watch: -n needs a value" >&2
+				exit 2
+			fi
+			INTERVAL="$1"
+			;;
+		-h|--help) usage; exit 0 ;;
+		*)
+			echo "gpon-runner-watch: unknown option '$1'" >&2
+			usage >&2
+			exit 2
+			;;
+	esac
+	shift
+done
+
+case "$INTERVAL" in
+	''|*[!0-9]*)
+		echo "gpon-runner-watch: interval must be a positive integer" >&2
+		exit 2
+		;;
+	0)
+		echo "gpon-runner-watch: interval must be >= 1" >&2
+		exit 2
+		;;
+esac
+
+if [ ! -d "$D" ]; then
+	echo "gpon-runner-watch: $D not found" >&2
+	echo "  is kmod-bcm6856-gpon-runner loaded and debugfs mounted?" >&2
+	echo "  try: insmod bcm6856_gpon_runner.ko" >&2
+	exit 1
+fi
+
+grab() {
+	# $1 = sed/grep program, $2 = file
+	[ -r "$2" ] || return 0
+	cat "$2" | eval "$1"
+}
+
+extract() {
+	# $1 = sed program, $2 = file
+	[ -r "$2" ] || return 0
+	sed -n "$1" "$2" | head -n 1
+}
+
+clear_screen() {
+	[ -t 1 ] && clear 2>/dev/null
+	return 0
+}
+
+render() {
+	ST="$D/status"
+	KS="$D/killswitch"
+	RN="$D/runner"
+	GM="$D/gem"
+
+	echo "=============================================================="
+	echo " BCM6856 GPON M2 -- Runner microcode + GEM observability"
+	echo "=============================================================="
+	echo
+
+	echo "-- module / state --------------------------------------------"
+	if [ -r "$ST" ]; then
+		grep -E 'scope|dry_run|runner_load|runner_core_mask|runner_mem_init|runner state|cores programmed|pon0 ' "$ST" \
+			| sed 's/^ */   /'
+	else
+		echo "   (status unreadable)"
+	fi
+	echo
+
+	echo "-- five-layer TX kill-switch ---------------------------------"
+	if [ -r "$KS" ]; then
+		grep -E 'FUSE|MISC_2|EXTRA|verdict' "$KS" | sed 's/^ */   /'
+	else
+		echo "   (killswitch unreadable)"
+	fi
+	echo
+
+	echo "-- Runner cores (slot map 0 3 2 1 4 5 6 6) ------------------"
+	if [ -r "$RN" ]; then
+		grep -E '^ *[0-7] ' "$RN" | sed 's/^ */   /'
+		echo
+		echo "   wakeup column is a READ-ONLY shadow; M2 never arms a thread"
+	else
+		echo "   (runner unreadable)"
+	fi
+	echo
+
+	echo "-- GEM / pon0 ------------------------------------------------"
+	if [ -r "$GM" ]; then
+		grep -E 'netdev|carrier|tx queue|tx_attempts|tx_dropped|rx_enqueued|rx_dropped|state_changes' "$GM" \
+			| sed 's/^ */   /'
+		echo
+		echo "   GPON RX PM counters (read-only):"
+		grep -E 'GEMFRAG|ETHPACK|ETHFRAG|ETHBYTECNT|BW_CNT' "$GM" | sed 's/^ */   /'
+	else
+		echo "   (gem unreadable)"
+	fi
+	echo
+
+	echo "--------------------------------------------------------------"
+	echo " read-only snapshot; the laser stays hard-disabled by the driver"
+	echo "--------------------------------------------------------------"
+}
+
+if [ "$WATCH" -eq 1 ]; then
+	while :; do
+		clear_screen
+		render
+		echo
+		printf ' refreshing every %s s -- Ctrl-C to stop\n' "$INTERVAL"
+		sleep "$INTERVAL"
+	done
+else
+	render
+fi
+
+exit 0

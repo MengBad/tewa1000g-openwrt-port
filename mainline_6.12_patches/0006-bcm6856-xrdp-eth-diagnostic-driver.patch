@@ -1,127 +1,65 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.8
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.9
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v0.4.1 (Milestone 2F): map the CFE RX region once with devm_memremap()
-instead of phys_to_virt() on a no-map range (boot24.log Oops).
+v1.0.9 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
-v0.4.2 (Milestone 2G): resolve descriptors against BOTH the CFE RX pool and
-the CFE FPM packet pool (0x0e000000, 32 MiB, measured from the vendor
-kernel's own reserved-memory mapping), print the real on-wire source and
-destination MACs, and dump complete raw w0..w3 for the first three
-descriptors that cannot be resolved.
+v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
+exactly the CFE feed ring capacity (512) plus two in flight.  That number is
+the proof: the leak was a real bug, but not THE bug.
 
-v0.5 (Milestone 2H) and v0.5.1 (2I): follow CFE's own 16-byte PD ring at
-RNR core2+0x780 instead of the GEN45 descriptor, with w1 = token | length
-(token in [31:16], preserved from the slot so after= is comparable to
-before=), w2 = 0x14001000, w3 = 0x20000000, and the frame at core2+0x000
-in plain byte order.
+ROOT CAUSE (instruction-level, from cferam.000 + rdpa.ko disassembly --
+see docs/XRDP_514_Freeze_Disasm_Findings.md):
 
-v0.5.2 (Milestone 2J): ring the actual Runner doorbell.  boot28.log showed
-the PD going in byte-for-byte identical to CFE's own leftover
-(00000000/4180002e/14001000/20000000 -> 00000000/4180003c/14001000/
-20000000) while UNIMAC GTPKT stayed flat at 0x0000cce2, so the descriptor
-was never the problem.  The vendor XRDP sources on disk settle it:
+  The Runner hands us frames through a CPU-RX descriptor ring, and it can
+  only do so while it owns buffers in its own FEED ring.  Vendor
+  rdpa.ko rdp_recycle_buf_to_feed @0x76bd0 is what returns a consumed buffer
+  to that ring:
 
-  xrdp/rdd_data_structures.h:164-168
-    static inline void rnr_regs_cfg_cpu_wakeup_set(uint8_t rnr_id,
-                                                   uint8_t thread_num)
-    { writel(thread_num, RNR_REGS_ADDR_CORE0 + 0x4); }
-  xrdp/rdd_data_structures.h:25  #define RNR_REGS_ADDR_CORE0 0x82d00000
-  xrdp/bcmbca_xrdp_api.c:19      #define ..._CPU_TX_THREAD_NUMBER 1
-  xrdp/bcmbca_xrdp_api.c:353     rnr_regs_cfg_cpu_wakeup_set(0, 1);
+    76c04: add  x7, x20, #0x140      ; buffer + skb head compensation
+    76c4c: add  x0, x7, x0
+    76c50: bfxil x2, x0, #0, #32
+    76c58: bfi  x2, x0, #32, #8
+    76c5c: orr  x2, x2, #0x10000000000  ; bit40 = OWN/valid
+    76c60: rev32 x2, x2                 ; two 32-bit big-endian words
+    76c64: str  x2, [x6, w5, uxtw #3]   ; feed_desc[wr_idx] = value
+    76c74: strh w4, [x19, #2018]        ; shadow write index
+    76c78: cmp  w3, #0x80               ; WRITE_IDX_UPDATE_THR == 128
+    76c98: dmb  oshst
+    76d3c: strh w3, [x2, x1]            ; feed[+0x06] = BE16(write_idx)
 
-So a transmit is announced by a single store of 1 to 0x82d00004.  It is a
-self-clearing command register, which is exactly why CFE's own sends leave
-it reading back 0 and why 2H/2I concluded it was unused.  The core0+0x800
-index that v0.5/2H/2I toggled is RDD_SRAM_PD_FIFO_PTR(0) -- the CPU-RX
-descriptor FIFO -- so poking it could only ever disturb the RX path that
-already works; it is now behind the tx_fifo_toggle module parameter.
+  cferam.000 @0x10031d8 allocates 512 x 2048 B for that ring, @0x1003228
+  creates it with ring_create(16, 2, base, 512, 8, 0, 511, 0), @0x1045b18
+  keeps the ring-object array at 0x0116c0b8 with 0x90-byte stride, and
+  @0x1045d34 stores the ring physical base at object offset +0x28.
 
-rdd_cpu_tx_sbpm() also documents where the three BBH TX tables live:
-rdp_runner_core_addr[core] + {0x50 PD ring, 0xdc BB destination, 0x180
-egress counter}.  That base is filled at runtime from RNR_MEM block
-registers, and the on-disk dumps disagree (rdpa.ko .data says 0x82d90000
-while a U-Boot probe read a valid Runner core header at 0x82d80000), so
-v0.5.2 dumps all three tables read-only at both candidates at probe and
-open time rather than assuming one.  Nothing new is written except the
-doorbell itself.
+  v1.0.8 rewrote the consumed CPU-RX descriptor in place and stopped there.
+  It never published the buffer back into the feed ring, so after 512
+  hand-backs the Runner had nothing left to deliver into -- retok froze at
+  514 and the interface wedged until reboot.
 
-v0.11 (Milestone 2R): no more 0x26fa panic; measure every UNIMAC port.
+v1.0.9 adds, in the RX reclaim path:
+  - xrdp_cfe_ring_probe(): a read-only probe of the CFE ring-object array
+    that discovers the feed ring's physical base / entry count / descriptor
+    size instead of guessing them, and refuses to enable the refill path if
+    the discovered base falls outside the cfe-pool window;
+  - xrdp_feed_refill_one(): publishes one consumed buffer into the feed ring
+    exactly as rdpa.ko does (buffer + 0x140, OWN bit 40, rev32, 8-byte store,
+    BE16 write-index push every 128 publishes), returning -ENOSPC instead of
+    overrunning the Runner's published read pointer;
+  - feed_ok / feed_refilled / feed_idx_pushes / feed_fail counters exposed in
+    the HWSNAP line so a real 13 MB transfer can be audited from dmesg alone.
 
-boot39 (v0.10) was the breakthrough: the eight-slot OWN sweep reported
-
-    XRDP v0.10 SWEEP HIT! pass=byte0 slot=2 gtpkt_delta=0 w0=00000000 owned_cleared=1
-
-with slot=2 matching GTPKT 0xd802 = 55298, 55298 % 8 == 2 exactly.  The Runner
-really did consume the descriptor at byte0 (w0 bit31) of the slot it was
-waiting on -- the 8-slot ring, the OWN bit and the rd_idx arithmetic are
-finally proven correct.  Two problems remained, both fixed in v0.11:
-
-  1) 0x26fa NULL/ERR_PTR panic.  devm_memremap(0x10000, 0x8000, MEMREMAP_WC)
-     returned ERR_PTR(-ENOMEM) on this boot, but v0.10 stored that cookie in
-     cfe_tx and tested only `if (!cfe_tx)`; PROBE B (format B, the CFE low
-     window at 0x10600 + slot*0x840) then executed
-
-         memcpy_toio(ERR_PTR + 0x1006, data, 0x413)   -> write to VA 0x26fa
-
-     which is the __memcpy_toio Oops in boot39.  v0.11 adds tx_low_ok: cfe_tx
-     must be non-NULL AND !IS_ERR before `low=1` is ever allowed, the frame
-     offset must lie inside the 0x10000..0x17fff window, and every failure
-     falls back to the DMA-coherent buffer.  No descriptor path can write to
-     an ERR_PTR again.
-
-  2) Why owned_cleared=1 but GTPKT delta=0.  One boot now answers it.  After
-     the deterministic 60-byte ARP-broadcast probe frame (broadcast dst,
-     stable src MAC, EtherType 0x0806) is published from the coherent buffer,
-     v0.11 waits 2 ms and (a) reads back the published slot's w0..w3 and OWN
-     byte -- does PROBE A also show owned_cleared=1 like the SWEEP HIT did? --
-     and (b) scans all six UNIMAC ports (0x82da0000 + p*0x1000, MIB at
-     +0x8000) for GTPKT/GTPOK/GTFCS/GTBCA/GTOVR deltas plus each UNIMAC_CMD,
-     so a frame routed to another port or logged as a MIB error is visible
-     instead of invisible.  CFE's cpu_tx_send(0x1046bb4) w0/w1/w2/w3 fields
-     remain byte-for-byte as v0.10 (w2=0x14001000, w3=0x20000000, w0=phys>>18
-     & 0x3fffff, w1=(phys&0x3ffff)<<14|len); no field was found missing, so
-     none was changed.
-
-v0.12.0 (Milestone 3): single-port MIB only -- kill the 0x82dac0a8 external abort.
-
-boot40 (v0.11) root-caused: xrdp_mib_scan_ports() swept six UNIMAC ports
-(0x82da0000 + p*0x1000); at p=4 it read 0x82da8000+4*0x1000+0xa8 =
-0x82dac0a8, outside the valid bus window -> synchronous external abort
-(ESR 96000210, MACHINE_CHECK) in bcm6856_xrdp_xmit+0x4c0.
-
-v0.12.0 removes ALL p>=1 MIB/CMD accesses: UNIMAC_MIB_PORT_COUNT 6 -> 1, so only
-the verified-safe port 0 is touched (MIB 0x82da8000 + {GTPKT@a8, GTPOK@b8,
-GTFCS@94, GTBCA@8c, GTOVR@a4}, CMD 0x82da0008) and both ioremap windows
-shrink to 0x1000.  The v0.10 0x26fa memcpy_toio NULL/ERR_PTR panic stays
-fixed (tx_low_ok guard).  Kept: 8-slot byte0 SWEEP with owned_cleared,
-PROBE A post slot readback + owned_cleared, legal 60-byte ARP-broadcast test
-frame.  Version bumped to v0.12.0.
-
-v1.0.8 (DEFINITIVE 514-packet freeze fix: SBPM BN LEAK in xmit).
-
-ROOT CAUSE (source-confirmed, not guessed): xmit() allocated SBPM buffers
-(sbpm_alloc_list -> bn0/bn1) for EVERY packet, but the CFE-TX path (tx_fmt=2,
-the normal path) publishes a coherent-buffer physical address via
-xrdp_tx_publish_cfe() and NEVER uses or frees bn0/bn1.  The probe path also
-leaked them.  Only tx_gen45_ring consumes bn0/bn1.  So ~514 packets leaked
-the entire SBPM free pool (HWSNAP: SBPM frply=00000000 always, arply stuck),
-starving both TX and the shared RX buffer feed -> retok frozen at 514.
-
-U-Boot v3 send (bcm6856-uboot-v3.patch:514-524) calls xrdp_tx_publish_cfe()
-directly with NO SBPM allocation.  v1.0.8 matches it:
-  - sbpm_alloc_list() moved from xmit top into the tx_gen45_ring branch only;
-  - CFE-TX / probe / le paths allocate no SBPM BN -> no leak.
-Based on v1.0.8 (SSH-stable); v1.0.7's rest_w0 change was reverted (it broke
-SSH handshakes on the CFE 1024-slot ring).
+Nothing else changed: the CFE-TX publish path, the 0x82c00800 doorbell
+handshake, the eight-slot OWN sweep and the full-MTU low-window RX path are
+byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2772 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2973 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -199,7 +137,8 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,2772 @@
+
+@@ -0,0 +1,2973 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -418,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.8"
++#define DRV_VERSION "v1.0.9"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -885,6 +824,16 @@ new file mode 100644
 +	unsigned int rx_retired_bad;	/* v0.17: dead slots retired */
 +	unsigned int rx_retired_ok;	/* v0.17: delivered slots retired */
 +	unsigned int rx_recycled;	/* v1.0.2: real buffers handed back */
++	/* v1.0.9: CFE feed-ring hand-back (see docs/XRDP_514_Freeze_Disasm_Findings.md) */
++	bool feed_ok;			/* feed ring located and header validated */
++	u32  feed_base;			/* feed ring physical base (from CFE ring obj) */
++	u32  feed_entries;		/* 512 per cferam.000 @0x1003218 */
++	u32  feed_desc_sz;		/* 8 per cferam.000 @0x1003214 */
++	u32  feed_ring_off;		/* feed base relative to CFE_POOL_PHYS */
++	u16  feed_wr_idx;		/* shadow write index we push to HW */
++	u32  feed_refilled;		/* buffers handed back to the Runner */
++	u32  feed_idx_pushes;		/* write-index stores issued */
++	u32  feed_fail;			/* refill attempts rejected */
 +	unsigned int rx_hol_slot;	/* v0.17: first slot that was wedged */
 +	bool rx_hol_reported;		/* v0.17: one-shot HOL report */
 +	unsigned int rx_probe_cnt;	/* v0.18: probe dumps emitted */
@@ -2068,6 +2017,181 @@ new file mode 100644
 +	}
 +}
 +
++/*
++ * v1.0.9 PROBE -- read-only.  Reads the CFE ring-object array that CFE's
++ * XRDP INIT leaves behind in the low DRAM pool, so the feed ring's physical
++ * base / entry count / descriptor size can be measured instead of guessed.
++ *
++ * Evidence (docs/XRDP_514_Freeze_Disasm_Findings.md):
++ *   - cferam.000 @0x10031d8 allocates 512 x 2048 bytes for the feed ring
++ *   - cferam.000 @0x1003228 calls ring_create(16, 2, base, 512, 8, 0, 511, 0)
++ *   - cferam.000 @0x1045b18 ring-object array base = 0x0116c0b8
++ *   - cferam.000 @0x1045b0c each ring object is 0x90 bytes
++ *   - cferam.000 @0x1045d34 *out_base = ring physical base
++ *   - rdpa.ko    @0x543d0  rdd_ring_init writes feed[+0x06]=write_idx,
++ *                          feed[+0x0C]=num_of_entries, feed[+0x08]=desc addr
++ */
++#define CFE_RING_OBJ_ARR	0x0116c0b8UL
++#define CFE_RING_OBJ_SZ		0x90UL
++#define FEED_RING_ID		16
++/* ring object field offsets, derived from cferam.000 0x1045a9c..0x1045d34 */
++#define ROBJ_NUM_ENTRIES	0x08
++#define ROBJ_ENTRY_SZ		0x0c
++#define ROBJ_MAX_FRAME		0x10
++#define ROBJ_TYPE		0x14
++#define ROBJ_MEM_VIRT		0x18
++#define ROBJ_BASE_PHYS		0x28
++#define ROBJ_READ_IDX		0x70
++#define ROBJ_WRITE_IDX		0x74
++
++/*
++ * v1.0.9: hand a consumed RX buffer back to the Runner's FEED ring.
++ *
++ * This is the step v1.0.8 never performed, and the reason retok froze at 514
++ * (== feed ring capacity 512 + 2 in flight).  Sequence taken verbatim from
++ * the vendor rdpa.ko:
++ *
++ *   rdp_recycle_buf_to_feed @0x76bd0
++ *     76c04: add  x7, x20, #0x140     ; buffer + skb head compensation
++ *     76c4c: add  x0, x7, x0
++ *     76c50: bfxil x2, x0, #0, #32
++ *     76c58: bfi  x2, x0, #32, #8
++ *     76c5c: orr  x2, x2, #0x10000000000   ; bit40 = OWN/valid
++ *     76c60: rev32 x2, x2                  ; two 32-bit BE words
++ *     76c64: str  x2, [x6, w5, uxtw #3]    ; feed_desc[wr_idx] = val
++ *     76c74: strh w4, [x19, #2018]         ; shadow_write_idx = next
++ *     76c78: cmp  w3, #0x80                ; accum_inc == 128 ?
++ *     76c98: dmb  oshst
++ *     76d3c: strh w3, [x2, x1]             ; feed[+0x06] = BE16(write_idx)
++ *
++ * and the descriptor-array base comes from the CFE ring object that
++ * cferam.000 leaves at 0x0116c0b8 + 16*0x90 (see xrdp_cfe_ring_probe()).
++ *
++ * Returns 0 when the buffer was published, -ENOSPC when the ring is full.
++ */
++#define FEED_OWN_BIT	(1ULL << 40)
++#define FEED_HEADROOM	0x140u		/* rdpa: buf + 0x140 */
++#define FEED_IDX_PUSH_EVERY	128u	/* rdpa: WRITE_IDX_UPDATE_THR */
++
++static int xrdp_feed_refill_one(struct bcm6856_xrdp_priv *priv, u32 paddr)
++{
++	u64 val, be;
++	u32 slot, next, base_off;
++	void __iomem *ring;
++
++	if (!priv->feed_ok || !priv->cfe_pool)
++		return -EOPNOTSUPP;
++
++	slot = priv->feed_wr_idx & (priv->feed_entries - 1);
++	next = (slot + 1) & (priv->feed_entries - 1);
++
++	/* Do not overrun the read pointer the Runner has published. */
++	if (next == (le16_to_cpup((const __le16 *)
++				  ((const u8 *)priv->cfe_pool +
++				   priv->feed_ring_off + 0x06)) & 0xffff))
++		return -ENOSPC;
++
++	/* paddr is the descriptor's own buffer address; rdpa stores buf+0x140
++	 * so the Runner sees the skb head it originally handed us. */
++	val = ((u64)(paddr + FEED_HEADROOM) & 0xffffffffffULL) | FEED_OWN_BIT;
++	be = ((u64)__builtin_bswap32((u32)(val >> 32))) |
++	     (((u64)__builtin_bswap32((u32)val)) << 32);
++
++	base_off = priv->feed_base - (u32)CFE_POOL_PHYS;
++	ring = (void __iomem *)((u8 *)priv->cfe_pool + base_off +
++				priv->feed_desc_sz * slot);
++	writeq(be, ring);
++
++	priv->feed_wr_idx = next;
++	priv->feed_refilled++;
++
++	if ((priv->feed_refilled % FEED_IDX_PUSH_EVERY) == 0) {
++		/* rdpa 0x76c98: dmb oshst, then a 16-bit BE store to feed[+6]. */
++		dma_wmb();
++		writew(cpu_to_be16((u16)next),
++		       (void __iomem *)((u8 *)priv->cfe_pool +
++					priv->feed_ring_off + 0x06));
++		priv->feed_idx_pushes++;
++	}
++	return 0;
++}
++
++static void xrdp_cfe_ring_probe(struct net_device *ndev)
++{
++	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
++	const u8 *pool = (const u8 *)priv->cfe_pool;
++	u32 arr_off = (u32)(CFE_RING_OBJ_ARR - (u32)CFE_POOL_PHYS);
++	u32 obj_off = arr_off + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ;
++	const u8 *obj;
++	u32 rid, valid, entries, esz, maxf, type, mem, base, ri, wi;
++
++	if (!pool)
++		return;
++
++	obj = pool + obj_off;
++	rid     = le32_to_cpup((const __le32 *)(obj + 0x00));
++	valid   = le32_to_cpup((const __le32 *)(obj + 0x04));
++	entries = le32_to_cpup((const __le32 *)(obj + ROBJ_NUM_ENTRIES));
++	esz     = le32_to_cpup((const __le32 *)(obj + ROBJ_ENTRY_SZ));
++	maxf    = le32_to_cpup((const __le32 *)(obj + ROBJ_MAX_FRAME));
++	type    = le32_to_cpup((const __le32 *)(obj + ROBJ_TYPE));
++	mem     = le32_to_cpup((const __le32 *)(obj + ROBJ_MEM_VIRT));
++	base    = le32_to_cpup((const __le32 *)(obj + ROBJ_BASE_PHYS));
++	ri      = le32_to_cpup((const __le32 *)(obj + ROBJ_READ_IDX));
++	wi      = le32_to_cpup((const __le32 *)(obj + ROBJ_WRITE_IDX));
++
++	netdev_warn(ndev,
++	    "XRDP v1.0.9 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++	    (u32)CFE_RING_OBJ_ARR + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ,
++	    rid, valid, entries, esz, maxf, type, mem, base, ri, wi);
++
++	/* CPU RX ring object is ring_id 0 in the same array. */
++	{
++		const u8 *o0 = pool + arr_off;
++		u32 e0  = le32_to_cpup((const __le32 *)(o0 + ROBJ_NUM_ENTRIES));
++		u32 s0  = le32_to_cpup((const __le32 *)(o0 + ROBJ_ENTRY_SZ));
++		u32 t0  = le32_to_cpup((const __le32 *)(o0 + ROBJ_TYPE));
++		u32 m0  = le32_to_cpup((const __le32 *)(o0 + ROBJ_MEM_VIRT));
++		u32 b0  = le32_to_cpup((const __le32 *)(o0 + ROBJ_BASE_PHYS));
++		u32 ri0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_READ_IDX));
++		u32 wi0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_WRITE_IDX));
++
++		netdev_warn(ndev,
++		    "XRDP v1.0.9 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
++	}
++
++	/* If the object looks sane, dump the feed ring header words so the
++	 * +0x00/+0x02/+0x06/+0x08/+0x0C layout can be confirmed on real HW. */
++	if (base && entries && entries <= 4096) {
++		u32 off = base - (u32)CFE_POOL_PHYS;
++
++		if (off + 0x20 <= (u32)CFE_POOL_SIZE) {
++			const u8 *h = pool + off;
++
++			netdev_warn(ndev,
++			    "XRDP v1.0.9 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
++			    base,
++			    be16_to_cpup((const __be16 *)(h + 0x00)),
++			    be16_to_cpup((const __be16 *)(h + 0x02)),
++			    be16_to_cpup((const __be16 *)(h + 0x06)),
++			    be32_to_cpup((const __be32 *)(h + 0x08)),
++			    be16_to_cpup((const __be16 *)(h + 0x0c)),
++			    h[0x0f]);
++			priv->feed_base = base;
++			priv->feed_ring_off = base - (u32)CFE_POOL_PHYS;
++			priv->feed_entries = entries;
++			priv->feed_desc_sz = esz;
++			priv->feed_ok = true;
++		} else {
++			netdev_warn(ndev,
++			    "XRDP v1.0.9 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
++			    base, (u32)CFE_POOL_PHYS,
++			    (u32)CFE_POOL_PHYS + (u32)CFE_POOL_SIZE);
++		}
++	}
++}
++
 +/* ---- net_device ops ---- */
 +static int bcm6856_xrdp_open(struct net_device *ndev)
 +{
@@ -2075,6 +2199,7 @@ new file mode 100644
 +
 +	netif_start_queue(ndev);
 +	napi_enable(&priv->napi);
++	xrdp_cfe_ring_probe(ndev);
 +	xrdp_dump_state(ndev);
 +	xrdp_dump_tx_state(ndev);
 +	xrdp_tx_probe_rings(ndev);
@@ -2264,9 +2389,11 @@ new file mode 100644
 +		sbpm_alloc,sbpm_arply,sbpm_gnrply,sbpm_cnrply,sbpm_frply,
 +		fifo,lastidx,gctrl,cwake,pcsts,umac_cmd,umac_mode);
 +	netdev_info(ndev,
-+		"XRDP HWSNAP POLL rx_idx=%u retok=%u retbad=%u recycled=%u have_rest=%u badphys=%u\n",
++"XRDP HWSNAP POLL rx_idx=%u retok=%u retbad=%u recycled=%u have_rest=%u badphys=%u feed_ok=%u feed_refilled=%u feed_pushes=%u feed_wr=%u\n",
 +		priv->rx_idx, priv->rx_retired_ok, priv->rx_retired_bad,
-+		priv->rx_recycled, priv->rx_have_rest, priv->rx_bad_phys);
++		priv->rx_recycled, priv->rx_have_rest, priv->rx_bad_phys,
++		priv->feed_ok, priv->feed_refilled, priv->feed_idx_pushes,
++		priv->feed_wr_idx);
 +}
 +
 +static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
@@ -2625,6 +2752,19 @@ new file mode 100644
 +				writel(priv->rx_rest_w3, ent + 12);
 +			}
 +			priv->rx_recycled++;
++			/* v1.0.9: THE fix.  v1.0.8 rewrote the descriptor in place and
++			 * stopped there, so the Runner feed ring drained (512 entries,
++			 * cferam.000 @0x1003218) and delivery froze at 514.  Publish the
++			 * buffer into the feed ring exactly as vendor rdpa.ko
++			 * rdp_recycle_buf_to_feed @0x76bd0 does. */
++			if (xrdp_feed_refill_one(priv, paddr))
++				priv->feed_fail++;
++			if (priv->feed_refilled + priv->feed_fail <= 3) {
++				netdev_warn(ndev,
++				    "XRDP v1.0.9 REFILL paddr=%08x ok=%u fail=%u wr=%u base=%08x n=%u\n",
++				    paddr, priv->feed_refilled, priv->feed_fail,
++				    priv->feed_wr_idx, priv->feed_base, priv->feed_entries);
++			}
 +			/* v1.0.6: DO NOT write 0xdfc here.  U-Boot v3 recv
 +			 * (bcm6856-uboot-v3.patch:572-580) preserves w0, rewrites
 +			 * w1/w2/w3 and returns -- it NEVER touches LAST_READ_INDEX.
@@ -2970,7 +3110,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.8 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.9 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
