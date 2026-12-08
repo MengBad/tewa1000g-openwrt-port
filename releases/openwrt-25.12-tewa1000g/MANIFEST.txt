@@ -1,5 +1,13 @@
-# TEWA-1000G OpenWrt 25.12-SNAPSHOT release manifest (v1.4.0 / eth0 v1.0.2 full-MTU recycle fix)
-# generated 2026-12-08 21:23 HKT — PVE CT 210 build, -j4 only
+# TEWA-1000G OpenWrt 25.12-SNAPSHOT release manifest (v1.6.0 / eth0 v1.0.5 PD-FIFO doorbell fix)
+# generated 2026-12-09 00:20 HKT — PVE CT 210 build, -j4 only
+#
+# 本轮变更 (vs v1.5.0 / eth0 v1.0.4) — eth0 v1.0.5 SSH never stable 根因修复：
+#   v1.0.4 的 xrdp_rx_pd_fifo() 从 core0+0x800 (0x82c00800) 起扫 64 个 PD 并
+#   writel(0) 归还，而该地址正是 CPU-TX doorbell handshake (0x01000010<->30)。
+#   1ms RX poll 在 TX probe 翻转 doorbell 后 1ms 内清零它 -> Runner 看不到门铃
+#   -> GTPKT 停在 d802、无 ARP/SSH 帧发出 -> SSH never stable。
+#   v1.0.5: pd_fifo_idx 从 1 起、只在 1..63 循环，index 0 (doorbell) 永不读取/清零；
+#   ARP 探测帧源 MAC 改为真实 c4:a1:51:0f:16:d2。TX 沿用 v0.16 已验证路径。
 #
 # 本轮变更 (vs v1.3.0 / eth0 v1.0.1) — eth0 XRDP v1.0.2 满 MTU 回收修复：
 #   bcm6856_xrdp_eth.c  v1.0.1 -> v1.0.2
@@ -28,12 +36,12 @@
 #
 # 实机验证：纯 RAM TFTP 引导 + 网线 SSH 复验（零写 Flash），详见 stageB/C 日志。
 
-## Flash images (v1.4.0 / eth0 v1.0.2 — CT210 bin/targets/bcm4908/generic, byte-identical)
+## Flash images (v1.6.0 / eth0 v1.0.5 — CT210 bin/targets/bcm4908/generic, byte-identical)
 
 FILE                                                        BYTES  MD5                               SHA256
-openwrt-bcm4908-generic-tianyi_tewa-1000g-cfe.ubi.bin     13107200  (see sha256sums)                  a74b87bb45337a0fb8cf33b0e7231b8386bcfae8a72e5fe67265ba76fe725a37
-openwrt-bcm4908-generic-tianyi_tewa-1000g-initramfs.bin  27817992  (see  sha256sums)  c67f174e60aa67bcbd3a1dde4f50500eefa637efa8ce08f3380ed61ab12d8fce
-openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin  13107200  (see  sha256sums)  a74b87bb45337a0fb8cf33b0e7231b8386bcfae8a72e5fe67265ba76fe725a37
+openwrt-bcm4908-generic-tianyi_tewa-1000g-cfe.ubi.bin     13107200  fe6dfede8797b8c50f00d8509878976b  5657c58cc24fc6fbb961a0ff4856ee2268e0d14738312226ad23e2d10c20d068
+openwrt-bcm4908-generic-tianyi_tewa-1000g-initramfs.bin  27817992  438102caaa69cb6ea9e8b577e2ef2165  a5402d5e8c43c58ba50e2d226b7412b1d0c5b6663746be01e8e104dbac5b14d4
+openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin  13107200  fe6dfede8797b8c50f00d8509878976b  5657c58cc24fc6fbb961a0ff4856ee2268e0d14738312226ad23e2d10c20d068
 openwrt-bcm4908-generic-tianyi_tewa-1000g.manifest             5149  dbe010d0b51cc1d982f821d059a47ae4  b56e0698ff909c63f63c8f57b04ded1a7ba605ceb47c73215b02493434b0b243
 bcm6856-tewa-1000g.dtb                                         7166  4c042edf75983a16b32bfb8a8a34b08e  28f4ff5d179f5aa83c34031280dfc3b8e29d79252e0744276379a566a5070971
 
