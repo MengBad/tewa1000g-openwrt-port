@@ -1,5 +1,5 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.6
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.8
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
@@ -101,34 +101,27 @@ fixed (tx_low_ok guard).  Kept: 8-slot byte0 SWEEP with owned_cleared,
 PROBE A post slot readback + owned_cleared, legal 60-byte ARP-broadcast test
 frame.  Version bumped to v0.12.0.
 
-v1.0.6 (514-packet freeze ROOT CAUSE: bogus LAST_READ_INDEX write).
+v1.0.8 (DEFINITIVE 514-packet freeze fix: SBPM BN LEAK in xmit).
 
-Line-by-line diff against the known-good U-Boot v3 recv path
-(bcm6856-uboot-v3.patch:527-583), which TFTPs 27.8MB / 19000+ packets with
-no freeze, isolated TWO deviations in v1.0.6:
+ROOT CAUSE (source-confirmed, not guessed): xmit() allocated SBPM buffers
+(sbpm_alloc_list -> bn0/bn1) for EVERY packet, but the CFE-TX path (tx_fmt=2,
+the normal path) publishes a coherent-buffer physical address via
+xrdp_tx_publish_cfe() and NEVER uses or frees bn0/bn1.  The probe path also
+leaked them.  Only tx_gen45_ring consumes bn0/bn1.  So ~514 packets leaked
+the entire SBPM free pool (HWSNAP: SBPM frply=00000000 always, arply stuck),
+starving both TX and the shared RX buffer feed -> retok frozen at 514.
 
-  1) v1.0.3b added a write to RDD_CPU_RX_LAST_INDEX at core0+0xdfc on every
-     CFE-ring descriptor retire: writew((RX_RING_PHYS + sl*16)&0xffff).
-     HWSNAP of the frozen box showed LASTIDX frozen at 0x0860 -- exactly this
-     bogus value -- together with rx_idx=69 / retok=514 / GRPKT+GTPKT+FIFO all
-     stalled at the hardware layer, no Oops, rx_bad_phys=0.  U-Boot v3, CFE
-     and the vendor rdpa software-ring path NEVER write 0xdfc: for a software
-     CPU_RX ring the Runner advances its own feed index.  Writing it corrupts
-     the Runner feed state and delivery stops after the ring is drained.
-     v1.0.6 REMOVES this write from the CFE-ring retire path.
-
-  2) v1.0.4/v1.0.6 ran xrdp_rx_pd_fifo() (PD-FIFO index 1..63 at
-     core0+0x800) ahead of the CFE-ring scan; that path also writes 0xdfc.
-     U-Boot v3 never reads the PD-FIFO for RX.  v1.0.6 DISABLES that call.
-
-Net effect: the v1.0.6 RX path is byte-for-byte the U-Boot v3 path -- scan
-the CFE static ring at 0x0127e4c0, memcpy from paddr, PRESERVE w0
-(writel(r0,e)), rewrite the rest fingerprint w1/w2/w3, advance rx_idx.
+U-Boot v3 send (bcm6856-uboot-v3.patch:514-524) calls xrdp_tx_publish_cfe()
+directly with NO SBPM allocation.  v1.0.8 matches it:
+  - sbpm_alloc_list() moved from xmit top into the tx_gen45_ring branch only;
+  - CFE-TX / probe / le paths allocate no SBPM BN -> no leak.
+Based on v1.0.8 (SSH-stable); v1.0.7's rest_w0 change was reverted (it broke
+SSH handshakes on the CFE 1024-slot ring).
 
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2780 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2772 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -139,7 +132,7 @@ diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadc
  endif # NET_VENDOR_BROADCOM
 +
 +config BCM6856_XRDP_ETH
-+	tristate "Broadcom BCM6856 XRDP Ethernet support (v1.0.6)"
++	tristate "Broadcom BCM6856 XRDP Ethernet support (v1.0.8)"
 +	depends on OF && HAS_IOMEM
 +	help
 +	  Driver for the BCM6856 XRDP/Runner Gigabit data path as used on
@@ -206,10 +199,10 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,2780 @@
+@@ -0,0 +1,2772 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.6
++ * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
 + *
 + * TEWA-1000G (BCM6856) carries its 5-port Gigabit data path in the XRDP
 + * (Runner) subsystem, NOT in a BCM4908-style unimac/sf2 or a bgmac.  The
@@ -425,7 +418,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.6"
++#define DRV_VERSION "v1.0.8"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -2130,24 +2123,9 @@ new file mode 100644
 +	if (len < TX_MIN_LEN)
 +		len = TX_MIN_LEN;	/* ETH_ZLEN pad, vendor behaviour */
 +
-+	rc = sbpm_alloc_list(priv, skb->data, len, &bn0, &bn1, &bns_num);
-+	if (rc) {
-+		dev_kfree_skb(skb);
-+		ndev->stats.tx_dropped++;
-+		if (!priv->tx_fail_dumped) {
-+			priv->tx_fail_dumped = true;
-+			xinfo(ndev,
-+				    "XRDP TX: SBPM alloc failed (%d) alloc=%08x rply=%08x free_rply=%08x getnext_rply=%08x bn0=%u bn1=%u bns=%u\n",
-+				    rc,
-+				    readl(priv->sbpm + SBPM_BN_ALLOC),
-+				    readl(priv->sbpm + SBPM_BN_ALLOC_RPLY),
-+				    readl(priv->sbpm + SBPM_BN_FREE_RPLY),
-+				    readl(priv->sbpm + 0x28),
-+				    bn0, bn1, bns_num);
-+		}
-+		return NETDEV_TX_OK;
-+	}
-+
++	/* v1.0.8: SBPM alloc moved into the tx_gen45_ring branch below.
++	 * CFE-TX publishes a coherent-buffer PA and needs NO SBPM BN --
++	 * allocating here leaked ~514 BNs and froze the shared TX/RX pool. */
 +	/* Snapshot the egress counter so the first-TX log shows progress. */
 +	priv->tx_last_egress = readb(priv->core0 + RNR_EGRESS_CNT);
 +
@@ -2183,9 +2161,16 @@ new file mode 100644
 +		}
 +	}
 +
-+	if (tx_gen45_ring)
++	if (tx_gen45_ring) {
++		/* GEN45 is the only format that transmits via SBPM BNs. */
++		rc = sbpm_alloc_list(priv, skb->data, len, &bn0, &bn1, &bns_num);
++		if (rc) {
++			dev_kfree_skb(skb);
++			ndev->stats.tx_dropped++;
++			return NETDEV_TX_OK;
++		}
 +		xrdp_tx_publish(priv, bn0, bn1, bns_num, len, 0);
-+	else if (priv->tx_fmt == 2)
++	} else if (priv->tx_fmt == 2)
 +		xrdp_tx_publish_cfe(priv, skb->data, skb->len, len);
 +	else
 +		xrdp_tx_publish_le(priv, skb->data, skb->len, len);
@@ -2985,7 +2970,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.6 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.8 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 

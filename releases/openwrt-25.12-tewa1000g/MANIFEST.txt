@@ -1,7 +1,19 @@
-# TEWA-1000G OpenWrt 25.12-SNAPSHOT release manifest (v1.7.0 / eth0 v1.0.6)
-# generated 2026-12-09 00:50 HKT — PVE CT 210 build, -j4 only
+# TEWA-1000G OpenWrt 25.12-SNAPSHOT release manifest (v1.9.0 / eth0 v1.0.8)
+# generated 2026-12-09 02:12 HKT — PVE CT 210 build, -j4 only
 #
-# 本轮变更 (vs v1.0.5) — 逐行比对 U-Boot v3 recv 后的 514-packet freeze 攻坚：
+# v1.0.8 (vs v1.0.6) — SBPM BN 泄漏修复（真 bug，但未能解 514 冻结）：
+#   xmit() 曾对每个包 sbpm_alloc_list() 分配 BN 却从不释放（CFE-TX 路径用
+#   coherent buffer PA，根本不用 BN）。HWSNAP 铁证 SBPM frply=00000000。
+#   v1.0.8 把 sbpm_alloc_list 移入 tx_gen45_ring 分支，CFE-TX/probe/le 不再
+#   分配 BN。基于 v1.0.6（SSH 稳定版）；v1.0.7 的 rest_w0 改动已回退（它破坏
+#   CFE 1024 槽 ring 的 SSH 握手）。
+#   实机：SSH 稳定 x3、ping 4/4 通，但 13MB scp 仍 19.2s/retok=514 冻结 ——
+#   SBPM 泄漏被排除为 514 根因。
+#   v1.0.4/5/6/7/8 五版对 0xdfc / PD-FIFO / rest_w0 / SBPM 的假设全部被
+#   实机证伪，514 冻结根因仍未闭环。停止盲改，待取 rdpa_cpu_ring_rest_desc
+#   真实实现 / 换纯净测试主机直连后再定案。绝不刷 mtd1 直到 13MB 通关。
+#
+# 历史变更 (v1.0.6) — 逐行比对 U-Boot v3 recv 后的 514-packet freeze 攻坚：
 #   v1.0.6 删除 CFE-ring 归还路径的 0xdfc (LAST_READ_INDEX) 写入，并禁用
 #   v1.0.4/5 的 PD-FIFO index 1..63 扫描，使 RX 路径与已知良好的 U-Boot v3
 #   (bcm6856-uboot-v3.patch:527-583) 逐字节一致：扫 CFE static ring 0x0127e4c0、
@@ -43,12 +55,12 @@
 #
 # 实机验证：纯 RAM TFTP 引导 + 网线 SSH 复验（零写 Flash），详见 stageB/C 日志。
 
-## Flash images (v1.7.0 / eth0 v1.0.6 — CT210 bin/targets/bcm4908/generic, byte-identical)
+## Flash images (v1.9.0 / eth0 v1.0.8 — CT210 bin/targets/bcm4908/generic, byte-identical)
 
 FILE                                                        BYTES  MD5                               SHA256
-openwrt-bcm4908-generic-tianyi_tewa-1000g-cfe.ubi.bin     13107200  da49a5a017206ef2e8bca533c44ddd3c  b01b9156a12af32919c540c26acbcea887bb98b3ce7237f5a01f9a4b52a7edb1
-openwrt-bcm4908-generic-tianyi_tewa-1000g-initramfs.bin  27817992  a7270a1261f998ad5992cf010e194d5c  2a2af0b91feab9e946616e0a6c5f6de236f3f8712cbf9a76dbc737686846aa0d
-openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin  13107200  da49a5a017206ef2e8bca533c44ddd3c  b01b9156a12af32919c540c26acbcea887bb98b3ce7237f5a01f9a4b52a7edb1
+openwrt-bcm4908-generic-tianyi_tewa-1000g-cfe.ubi.bin     13107200  2cad6c957aa77e2c540f56eab96707c0  1b8fe837962c5debc173f7b858cef18bed9e073ccb9f6e2870ef3207c285b128
+openwrt-bcm4908-generic-tianyi_tewa-1000g-initramfs.bin  27817992  abc705891399e4304a5509c36b88536d  abbfbb3a37d3ecb70c0d40ede1d8c72f13bb6e1e0a02e073335e8f3c80f36cec
+openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin  13107200  2cad6c957aa77e2c540f56eab96707c0  1b8fe837962c5debc173f7b858cef18bed9e073ccb9f6e2870ef3207c285b128
 openwrt-bcm4908-generic-tianyi_tewa-1000g.manifest             5149  dbe010d0b51cc1d982f821d059a47ae4  b56e0698ff909c63f63c8f57b04ded1a7ba605ceb47c73215b02493434b0b243
 bcm6856-tewa-1000g.dtb                                         7166  4c042edf75983a16b32bfb8a8a34b08e  28f4ff5d179f5aa83c34031280dfc3b8e29d79252e0744276379a566a5070971
 
