@@ -14,13 +14,17 @@
 ### 1.2 当前已实机验证的资产基线
 | 子系统 | 当前状态 | 权威路径 / Commit |
 | :--- | :--- | :--- |
+| **仓库基线（本地已提交、未推送）** | 📌 HEAD = `e7fcea4`（M2/M3/M4 交付提交为 `c1c6677`）；`origin/main` 仍为 `76baecf`，**领先 2 个提交，推送待网络恢复** | `git rev-parse HEAD` → `e7fcea442c08…` |
 | **OpenWrt 25.12 + Linux 6.12.120** | ✅ 纯 RAM 稳定启动、SSH/LuCI HTTP 200 | PVE CT 210 `/root/work/openwrt-25.12/` |
 | **U-Boot `2025.10` v3** | ✅ 纯 RAM `ping 192.168.1.2 is alive` | `bcm6856-uboot-v3.patch`、`u-boot-512M-0x10000000-v3.bin` |
 | **GPON Phase 1 (`v0.4.0-phase1.7-rxonly`)** | ✅ 已内置 `AUTOLOAD@90` + `/usr/bin/gpon-watch`；五重 TX 熔断 `LOCKED`（`TX_Bias=0.000 mA`）；I2C DOM + SerDes PMI 只读实机打通；支持 `serdes_rx_45=1` | `openwrt_packages/bcm6856-gpon-rx/`（`commit da20442`） |
 | **GPON Phase 2 静态逆向蓝图** | ✅ 100% 完成（SerDes PMI/95 步分类、PMD、Runner 14 核微码窗口） | `docs/BCM6856_GPON_Phase2_Blueprint.md` 及 5 份 `GPON_P2_*.md` |
 | **原厂 CFE 按键/Web 恢复审计** | ✅ 实锤无 GPIO 按键轮询、Web POST 拒收裸 UBI，确定社区免串口走原厂 Telnet `;` 提权 | `docs/CFE_Button_Web_Audit.md` |
 | **双槽格式与分区核验** | ✅ `cfe.ubi.bin` 100% 兼容原厂 CFE 冷启；`mtd1`=备槽，`mtd2`=原厂主槽，CFE `Boot image=1` | 零写 Flash，原厂 `mtd2` 完好 |
-| **`eth0` XRDP 满 MTU 514 包冻结** | 🔄 正在 `session-8f91564f` (`hrun-mxf15rab-cedbbe`) 实测 `v1.0.9`（基于 `cferam.000` 反汇编的 Feed Ring 修复） | `mainline_6.12_patches/0006-bcm6856-xrdp-eth-diagnostic-driver.patch` |
+| **M1 `eth0` XRDP 满 MTU 514 包冻结** | ❌ **未闭环**：v1.0.8 / v1.0.9 / v1.0.10 三版实测全 FAIL（19.2 / 20.3 / 19.3 s Broken pipe，`retok` 冻在 514）。根因已定位到指令级方向（CPU RX ring `+0x0C` 硬件 READ INDEX 从未被推进），v1.0.11 未生成。补丁内 `DRV_VERSION` 仍为 `v1.0.9` | `mainline_6.12_patches/0006-bcm6856-xrdp-eth-diagnostic-driver.patch`；`docs/M1_Test_Record.md`、`docs/XRDP_v109_Refill_Audit.md`、`docs/XRDP_CPURX_Refill_Protocol.md` |
+| **M2 Runner 微码 + GEM 数据面** | 🟡 **离线已交付 / 门禁未跑**（4 文件 1473 行；五重熔断 + `pon0` 零发射；CT210 编译门禁与真机门禁未执行） | `openwrt_packages/bcm6856-gpon-runner/`；`docs/GPON_M2_Runner_GEM_Design.md` |
+| **M3 PLOAM/OMCI 用户态栈** | 🟡 **离线已交付 / 单测未留痕**（13 文件 3575 行；23 测试函数 / 166 条断言静态可数；仓库内无单测运行日志） | `openwrt_packages/bcm6856-gpon-ploam/`；`docs/GPON_M3_PLOAM_OMCI_Design.md` |
+| **M4 社区免串口安装与 sysupgrade** | 🟡 **离线已交付 / 真机未验**（6 脚本 1544 行；`bash -n` 6/6、`ubiformat` 唯一写入点 `/dev/mtd1`、危险 CFE 命令 0 命中；免串口切槽仍待实机确认） | `scripts/community_install/`、`releases/openwrt-25.12-tewa1000g/FLASH_GUIDE.md`；`docs/GPON_M4_Community_Install_Design.md` |
 
 ---
 

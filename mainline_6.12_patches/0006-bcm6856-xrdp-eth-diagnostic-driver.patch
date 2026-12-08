@@ -1,10 +1,10 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.9
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.10
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v1.0.9 (FEED RING hand-back -- the actual 514-packet freeze fix).
+v1.0.10 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
 v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
 exactly the CFE feed ring capacity (512) plus two in flight.  That number is
@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2973 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2999 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,2973 @@
+@@ -0,0 +1,2999 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -357,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.9"
++#define DRV_VERSION "v1.0.10"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -831,6 +831,7 @@ new file mode 100644
 +	u32  feed_desc_sz;		/* 8 per cferam.000 @0x1003214 */
 +	u32  feed_ring_off;		/* feed base relative to CFE_POOL_PHYS */
 +	u16  feed_wr_idx;		/* shadow write index we push to HW */
++	u16  feed_pushed_idx;		/* last write index actually pushed */
 +	u32  feed_refilled;		/* buffers handed back to the Runner */
 +	u32  feed_idx_pushes;		/* write-index stores issued */
 +	u32  feed_fail;			/* refill attempts rejected */
@@ -2072,11 +2073,17 @@ new file mode 100644
 +#define FEED_OWN_BIT	(1ULL << 40)
 +#define FEED_HEADROOM	0x140u		/* rdpa: buf + 0x140 */
 +#define FEED_IDX_PUSH_EVERY	128u	/* rdpa: WRITE_IDX_UPDATE_THR */
++/* v1.0.10: conservative un-pushed window cap.  The Runner's feed read
++ * pointer offset is not yet confirmed, so instead of guessing we bound how
++ * far the shadow write index may run ahead of the last pushed write index.
++ * Half the ring keeps the Runner supplied while leaving the other half as
++ * slack for the true read pointer to lag behind. */
++#define FEED_INFLIGHT_MAX	(FEED_IDX_PUSH_EVERY * 2u)
 +
 +static int xrdp_feed_refill_one(struct bcm6856_xrdp_priv *priv, u32 paddr)
 +{
 +	u64 val, be;
-+	u32 slot, next, base_off;
++	u32 slot, next, base_off, inflight;
 +	void __iomem *ring;
 +
 +	if (!priv->feed_ok || !priv->cfe_pool)
@@ -2085,17 +2092,35 @@ new file mode 100644
 +	slot = priv->feed_wr_idx & (priv->feed_entries - 1);
 +	next = (slot + 1) & (priv->feed_entries - 1);
 +
-+	/* Do not overrun the read pointer the Runner has published. */
-+	if (next == (le16_to_cpup((const __le16 *)
-+				  ((const u8 *)priv->cfe_pool +
-+				   priv->feed_ring_off + 0x06)) & 0xffff))
++	/* v1.0.10: the v1.0.9 guard compared "next" against feed[+0x06], but
++	 * +0x06 is the WRITE index we ourselves push (rdpa 773ec), not the
++	 * Runner's read pointer -- and it was read with le16_to_cpup while
++	 * being written with cpu_to_be16, so the comparison was against a
++	 * byte-swapped garbage value.  The hardware read pointer offset has
++	 * NOT been located in the disassembly yet, so instead of guessing an
++	 * offset we cap the un-pushed window: never let more than
++	 * FEED_INFLIGHT_MAX descriptors accumulate without a write-index
++	 * push.  Once the read pointer is confirmed on real hardware this
++	 * can be tightened to the true ring-full test.
++	 */
++	inflight = (priv->feed_wr_idx - priv->feed_pushed_idx) &
++		   (priv->feed_entries - 1);
++	if (inflight >= FEED_INFLIGHT_MAX)
 +		return -ENOSPC;
 +
 +	/* paddr is the descriptor's own buffer address; rdpa stores buf+0x140
-+	 * so the Runner sees the skb head it originally handed us. */
++	 * so the Runner sees the skb head it originally handed us.
++	 *
++	 * v1.0.10: vendor rdpa.ko 76c60 uses REV32 (AArch64 REV32 <Xd>,<Xn>),
++	 * which reverses the bytes WITHIN each 32-bit word and leaves the two
++	 * words in place.  v1.0.9 implemented a full 64-bit byte reversal, so
++	 * the physical address and the OWN bit landed in each other's word.
++	 * With paddr=0x01170000: vendor stores 01 17 01 40 00 00 01 00,
++	 * v1.0.9 stored 00 00 01 00 01 17 01 40.  Keep the words in place.
++	 */
 +	val = ((u64)(paddr + FEED_HEADROOM) & 0xffffffffffULL) | FEED_OWN_BIT;
-+	be = ((u64)__builtin_bswap32((u32)(val >> 32))) |
-+	     (((u64)__builtin_bswap32((u32)val)) << 32);
++	be = ((u64)__builtin_bswap32((u32)(val >> 32)) << 32) |
++	     (u64)__builtin_bswap32((u32)val);
 +
 +	base_off = priv->feed_base - (u32)CFE_POOL_PHYS;
 +	ring = (void __iomem *)((u8 *)priv->cfe_pool + base_off +
@@ -2111,6 +2136,7 @@ new file mode 100644
 +		writew(cpu_to_be16((u16)next),
 +		       (void __iomem *)((u8 *)priv->cfe_pool +
 +					priv->feed_ring_off + 0x06));
++		priv->feed_pushed_idx = next;
 +		priv->feed_idx_pushes++;
 +	}
 +	return 0;
@@ -2141,7 +2167,7 @@ new file mode 100644
 +	wi      = le32_to_cpup((const __le32 *)(obj + ROBJ_WRITE_IDX));
 +
 +	netdev_warn(ndev,
-+	    "XRDP v1.0.9 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++	    "XRDP v1.0.10 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +	    (u32)CFE_RING_OBJ_ARR + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ,
 +	    rid, valid, entries, esz, maxf, type, mem, base, ri, wi);
 +
@@ -2157,7 +2183,7 @@ new file mode 100644
 +		u32 wi0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_WRITE_IDX));
 +
 +		netdev_warn(ndev,
-+		    "XRDP v1.0.9 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++		    "XRDP v1.0.10 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
 +	}
 +
@@ -2170,7 +2196,7 @@ new file mode 100644
 +			const u8 *h = pool + off;
 +
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.9 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
++			    "XRDP v1.0.10 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
 +			    base,
 +			    be16_to_cpup((const __be16 *)(h + 0x00)),
 +			    be16_to_cpup((const __be16 *)(h + 0x02)),
@@ -2185,7 +2211,7 @@ new file mode 100644
 +			priv->feed_ok = true;
 +		} else {
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.9 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
++			    "XRDP v1.0.10 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
 +			    base, (u32)CFE_POOL_PHYS,
 +			    (u32)CFE_POOL_PHYS + (u32)CFE_POOL_SIZE);
 +		}
@@ -3110,7 +3136,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.9 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.10 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
