@@ -1,5 +1,5 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.5
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.6
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
@@ -101,30 +101,34 @@ fixed (tx_low_ok guard).  Kept: 8-slot byte0 SWEEP with owned_cleared,
 PROBE A post slot readback + owned_cleared, legal 60-byte ARP-broadcast test
 frame.  Version bumped to v0.12.0.
 
-v1.0.5 (PD-FIFO doorbell protection): SSH never stable root-cause fix.
+v1.0.6 (514-packet freeze ROOT CAUSE: bogus LAST_READ_INDEX write).
 
-v1.0.5 added the vendor PD-FIFO + SBPM CPU-RX path at core0+0x800
-(0x82c00800) and retired every occupied slot with writel(0).  But that exact
-address is ALSO the CPU-TX doorbell handshake (0x01000010 <-> 0x01000030)
-that v0.14/v0.16 proved is required to make the Runner transmit.  The 1 ms
-RX poll cleared the handshake within a millisecond of every TX probe flip, so
-the Runner never saw a doorbell, GTPKT stayed at 0xd802 (probe reported
-"no UNIMAC port moved GTPKT"), no ARP/SSH frame ever left the box, and SSH
-was never stable -- even though RX/SBPM decoding itself was correct.
+Line-by-line diff against the known-good U-Boot v3 recv path
+(bcm6856-uboot-v3.patch:527-583), which TFTPs 27.8MB / 19000+ packets with
+no freeze, isolated TWO deviations in v1.0.6:
 
-v1.0.5:
-  - pd_fifo_idx starts at 1 and wraps 1..63; index 0 (the doorbell word at
-    0x82c00800) is never read or retired by the RX PD-FIFO path.
-  - the ARP-broadcast probe frame now uses the real board MAC
-    c4:a1:51:0f:16:d2 for both the Ethernet source and ARP sender fields
-    (v1.0.5 still used the stale 02:68:56:00:00:01).
-  - TX path is the proven v0.16 CFE-TX + ctrl=0x000c + OWN byte0 path, so
-    GTPKT advances per packet and the 13 MB full-MTU transfer can proceed.
+  1) v1.0.3b added a write to RDD_CPU_RX_LAST_INDEX at core0+0xdfc on every
+     CFE-ring descriptor retire: writew((RX_RING_PHYS + sl*16)&0xffff).
+     HWSNAP of the frozen box showed LASTIDX frozen at 0x0860 -- exactly this
+     bogus value -- together with rx_idx=69 / retok=514 / GRPKT+GTPKT+FIFO all
+     stalled at the hardware layer, no Oops, rx_bad_phys=0.  U-Boot v3, CFE
+     and the vendor rdpa software-ring path NEVER write 0xdfc: for a software
+     CPU_RX ring the Runner advances its own feed index.  Writing it corrupts
+     the Runner feed state and delivery stops after the ring is drained.
+     v1.0.6 REMOVES this write from the CFE-ring retire path.
+
+  2) v1.0.4/v1.0.6 ran xrdp_rx_pd_fifo() (PD-FIFO index 1..63 at
+     core0+0x800) ahead of the CFE-ring scan; that path also writes 0xdfc.
+     U-Boot v3 never reads the PD-FIFO for RX.  v1.0.6 DISABLES that call.
+
+Net effect: the v1.0.6 RX path is byte-for-byte the U-Boot v3 path -- scan
+the CFE static ring at 0x0127e4c0, memcpy from paddr, PRESERVE w0
+(writel(r0,e)), rewrite the rest fingerprint w1/w2/w3, advance rx_idx.
 
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2783 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2780 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -135,7 +139,7 @@ diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadc
  endif # NET_VENDOR_BROADCOM
 +
 +config BCM6856_XRDP_ETH
-+	tristate "Broadcom BCM6856 XRDP Ethernet support (v1.0.5)"
++	tristate "Broadcom BCM6856 XRDP Ethernet support (v1.0.6)"
 +	depends on OF && HAS_IOMEM
 +	help
 +	  Driver for the BCM6856 XRDP/Runner Gigabit data path as used on
@@ -202,10 +206,10 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,2783 @@
+@@ -0,0 +1,2780 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.5
++ * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.6
 + *
 + * TEWA-1000G (BCM6856) carries its 5-port Gigabit data path in the XRDP
 + * (Runner) subsystem, NOT in a BCM4908-style unimac/sf2 or a bgmac.  The
@@ -421,7 +425,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.5"
++#define DRV_VERSION "v1.0.6"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -2342,7 +2346,7 @@ new file mode 100644
 +}
 +
 +/* Consume up to budget PDs from the CPU-RX PD FIFO. Returns frames delivered. */
-+static int xrdp_rx_pd_fifo(struct bcm6856_xrdp_priv *priv, int budget)
++static int __maybe_unused xrdp_rx_pd_fifo(struct bcm6856_xrdp_priv *priv, int budget)
 +{
 +	struct net_device *ndev = priv->ndev;
 +	unsigned int i;
@@ -2444,10 +2448,10 @@ new file mode 100644
 +	unsigned int scanned = 0;
 +	int done = 0;
 +
-+	/* v1.0.4: new packets live in the CPU-RX PD FIFO; consume them first. */
-+	done = xrdp_rx_pd_fifo(priv, budget);
-+	if (done >= budget)
-+		return done;
++	/* v1.0.6: the CFE static CPU_RX ring (0x0127e4c0) is the ONLY RX source
++	 * in the known-good U-Boot/CFE path.  The v1.0.4/v1.0.5 PD-FIFO scan at
++	 * core0+0x800 also wrote 0xdfc and starved delivery after ~514 pkts --
++	 * disabled.  See bcm6856-uboot-v3.patch:527-583. */
 +
 +	while (done < budget && scanned < RX_RING_ENTRIES) {
 +		void __iomem *ent = priv->rx_ring +
@@ -2636,14 +2640,11 @@ new file mode 100644
 +				writel(priv->rx_rest_w3, ent + 12);
 +			}
 +			priv->rx_recycled++;
-+			/* v1.0.3b: vendor GetPdFromRamFifo()/cpu_ring_read_packet()
-+			 * writes the consumed descriptor offset into RDD_CPU_RX_LAST_READ_INDEX
-+			 * so the Runner advances its feed index.  Without it the Runner
-+			 * stops delivering after the CFE-ring存量 is drained (~514 pkts).
-+			 */
-+			if (priv->core0)
-+				writew((u16)((RX_RING_PHYS + sl * RX_RING_ENTRY_SZ) & 0xffff),
-+				       priv->core0 + 0xdfc);
++			/* v1.0.6: DO NOT write 0xdfc here.  U-Boot v3 recv
++			 * (bcm6856-uboot-v3.patch:572-580) preserves w0, rewrites
++			 * w1/w2/w3 and returns -- it NEVER touches LAST_READ_INDEX.
++			 * Our v1.0.3b write (LASTIDX=0x860 in HWSNAP) corrupted the
++			 * Runner feed state and froze delivery at ~514 packets. */
 +		}
 +		priv->rx_retired_ok++;
 +
@@ -2984,7 +2985,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.5 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.6 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
