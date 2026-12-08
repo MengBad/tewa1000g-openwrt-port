@@ -1,5 +1,5 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v0.11
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.2
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
@@ -115,7 +115,7 @@ diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadc
  endif # NET_VENDOR_BROADCOM
 +
 +config BCM6856_XRDP_ETH
-+	tristate "Broadcom BCM6856 XRDP Ethernet support (v0.11)"
++	tristate "Broadcom BCM6856 XRDP Ethernet support (v1.0.2)"
 +	depends on OF && HAS_IOMEM
 +	help
 +	  Driver for the BCM6856 XRDP/Runner Gigabit data path as used on
@@ -182,7 +182,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,2491 @@
+@@ -0,0 +1,2565 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v0.12.0
@@ -334,6 +334,34 @@ new file mode 100644
 + *   PSRAM               0x82600000   PSRAM_MEM_ADDRS (CONFIG_BCM6856)
 + *   UNIMAC              0x82da0000   MIB at +0x8000 = 0x82da8000
 + *   RX ring table       0x0127e4c0   final_tx.c:39, 1024 * 16B
++ *
++ * ---------------------------------------------------------------------
++ * v1.0.2 changes (abs=1 full-MTU RX buffer recycle fix)
++ *   - v1.0.1 resolved full-MTU frames from the xrdp-cfe-pool but handed
++ *     back rx_slot_buf[sl] (open-time sample) instead of the physical
++ *     buffer actually delivered (paddr=0x0117xxxx, stride 0x840).  The
++ *     real cfe-pool buffers were never returned to the CPU_RX feed pool,
++ *     so sustained 1514B RX exhausted it in ~19s and the link froze with
++ *     no Oops and rx_bad_phys=0.  v1.0.2 restores w0 with the ACTUAL
++ *     paddr (rdpa_cpu_ring_rest_desc(desc, info->data) semantics), always
++ *     restores w0 even without a rest fingerprint, and counts rx_recycled.
++ *
++ * v1.0.1 changes (full-MTU RX fix)
++ * ---------------------------------------------------------------------
++ * stageC_step1_flash_mtd1_serial.log:429-432 showed 1514-byte frames being
++ * retired as rx_bad_phys while ping/SSH small frames were fine:
++ *     XRDP v0.18.1 RX bad slot 403 RETIRED: be32 w0=01176bc0 abs=1
++ *                   plen=1514 off=0 valid=1 | fpm_idx(c2)=-1
++ * w0=0x01176bc0.. with a constant 0x840 stride sits in the DTS-reserved
++ * xrdp-cfe-pool@0x01000000 (16 MiB, no-map), BELOW the rx-pool base
++ * 0x011aa000.  v1.0.0 mapped only rx-pool and fpm-pool, so xrdp_rx_resolve()
++ * could not resolve these recycled full-MTU buffers and dropped them --
++ * which is exactly why scp/wget of the 13 MiB cfe.ubi.bin killed the link.
++ * v1.0.1 maps the CFE low pool as a THIRD resolvable region and tries it
++ * after rx-pool (so the overlapping 0x011aa000..0x013c0000 span still
++ * resolves to rx-pool first).  Every candidate remains bounds-checked
++ * against a region this driver has already mapped; no phys_to_virt() on
++ * the no-map range.
 + */
 +
 +#include <linux/module.h>
@@ -369,7 +397,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.0"
++#define DRV_VERSION "v1.0.2"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -396,6 +424,11 @@ new file mode 100644
 + */
 +#define FPM_POOL_PHYS		0x0e000000UL
 +#define FPM_POOL_SIZE		0x02000000UL
++
++/* v1.0.1: CFE low DRAM pool, reserved no-map in the DTS.  Full-MTU
++ * recycled RX buffers (w0=0x0117xxxx, stride 0x840) live here. */
++#define CFE_POOL_PHYS		0x01000000UL
++#define CFE_POOL_SIZE		0x01000000UL	/* 16 MiB */
 +#define FPM_BUF_SIZE		2048U
 +
 +#define SUBBLK_SIZE		0x1000
@@ -796,6 +829,8 @@ new file mode 100644
 +	void __iomem *rx_ring;	/* rx_pool + RX_POOL_RING_OFF */
 +	unsigned int rx_bad_phys;	/* descriptors outside every region */
 +	void __iomem *fpm_pool;		/* devm_memremap of the CFE FPM pool */
++	void __iomem *cfe_pool;		/* v1.0.1: CFE low DRAM pool @0x01000000 */
++	bool cfe_pool_hit_reported;	/* v1.0.1: one-shot full-MTU fix log */
 +	unsigned int rx_raw_cnt;	/* full raw dumps emitted (max 3) */
 +	bool tx_fail_dumped;
 +	unsigned int rx_idx;
@@ -828,6 +863,7 @@ new file mode 100644
 +	int rx_dbg_cnt;		/* v0.16: log first 10 RX frames */
 +	unsigned int rx_retired_bad;	/* v0.17: dead slots retired */
 +	unsigned int rx_retired_ok;	/* v0.17: delivered slots retired */
++	unsigned int rx_recycled;	/* v1.0.2: real buffers handed back */
 +	unsigned int rx_hol_slot;	/* v0.17: first slot that was wedged */
 +	bool rx_hol_reported;		/* v0.17: one-shot HOL report */
 +	unsigned int rx_probe_cnt;	/* v0.18: probe dumps emitted */
@@ -1014,7 +1050,7 @@ new file mode 100644
 +		const u8 *base;
 +		u32 phys;
 +		u32 size;
-+	} reg[2];
++	} reg[3];
 +	int c, r;
 +
 +	reg[0].name = "rx-pool";
@@ -1025,11 +1061,17 @@ new file mode 100644
 +	reg[1].base = (const u8 *)priv->fpm_pool;
 +	reg[1].phys = (u32)FPM_POOL_PHYS;
 +	reg[1].size = (u32)FPM_POOL_SIZE;
++	/* v1.0.1: full-MTU recycled buffers.  Listed AFTER rx-pool so that the
++	 * overlapping 0x011aa000..0x013c0000 span keeps resolving to rx-pool. */
++	reg[2].name = "cfe-pool";
++	reg[2].base = (const u8 *)priv->cfe_pool;
++	reg[2].phys = (u32)CFE_POOL_PHYS;
++	reg[2].size = (u32)CFE_POOL_SIZE;
 +
 +	for (c = 0; c < 4; c++) {
 +		u32 cand = paddr & masks[c];
 +
-+		for (r = 0; r < 2; r++) {
++		for (r = 0; r < 3; r++) {
 +			u32 off;
 +
 +			if (!reg[r].base || cand < reg[r].phys)
@@ -1037,6 +1079,12 @@ new file mode 100644
 +			off = cand - reg[r].phys;
 +			if (off + need > reg[r].size)
 +				continue;
++			if (r == 2 && !priv->cfe_pool_hit_reported) {
++				priv->cfe_pool_hit_reported = true;
++				netdev_warn(priv->ndev,
++					    "XRDP v1.0.2: full-MTU RX paddr=%08x recycled via cfe-pool (abs=1 fix)\n",
++					    paddr);
++			}
 +			*region = reg[r].name;
 +			*how = c;
 +			return reg[r].base + off;
@@ -2300,12 +2348,14 @@ new file mode 100644
 +					    "XRDP v0.17 RX: further unresolvable descriptors are counted silently (rx_bad_phys=%u)\n",
 +					    priv->rx_bad_phys);
 +			}
-+			/* v0.18.1: retire preserving w0 buffer + rest triple. */
-+			if (priv->rx_have_rest) {
-+				writel(cpu_to_be32(priv->rx_slot_buf[sl]), ent + 0);
-+				writel(priv->rx_rest_w1, ent + 4);
-+				writel(priv->rx_rest_w2, ent + 8);
-+				writel(priv->rx_rest_w3, ent + 12);
++			/* v1.0.2: retire preserving the real w0 buffer. */
++			{
++				writel(cpu_to_be32(paddr ? paddr : priv->rx_slot_buf[sl]), ent + 0);
++				if (priv->rx_have_rest) {
++					writel(priv->rx_rest_w1, ent + 4);
++					writel(priv->rx_rest_w2, ent + 8);
++					writel(priv->rx_rest_w3, ent + 12);
++				}
 +			}
 +			priv->rx_retired_bad++;
 +			continue;
@@ -2341,12 +2391,21 @@ new file mode 100644
 +		 * (rest_desc with a buffer) and the 1020/1024 matching
 +		 * rest-fingerprint proves this is the shape the Runner expects.
 +		 */
-+		/* v0.18.1: hand the buffer back with its original w0 intact. */
-+		if (priv->rx_have_rest) {
-+			writel(cpu_to_be32(priv->rx_slot_buf[sl]), ent + 0);
-+			writel(priv->rx_rest_w1, ent + 4);
-+			writel(priv->rx_rest_w2, ent + 8);
-+			writel(priv->rx_rest_w3, ent + 12);
++		/* v1.0.2: hand back the ACTUAL buffer the Runner delivered.
++		 * v1.0.1 wrote rx_slot_buf[sl] (open-time sample), so every full-MTU
++		 * cfe-pool buffer (paddr=0x0117xxxx, stride 0x840) was never returned
++		 * to the hardware CPU_RX pool; sustained RX drained it in ~19s.
++		 * rdpa_cpu_ring_rest_desc(desc, info->data) (enet_ring.c:142) returns
++		 * the consumed buffer, so restore w0 with paddr.  Restore w0 even if
++		 * no rest fingerprint is available -- the buffer must never leak. */
++		{
++			writel(cpu_to_be32(paddr), ent + 0);
++			if (priv->rx_have_rest) {
++				writel(priv->rx_rest_w1, ent + 4);
++				writel(priv->rx_rest_w2, ent + 8);
++				writel(priv->rx_rest_w3, ent + 12);
++			}
++			priv->rx_recycled++;
 +		}
 +		priv->rx_retired_ok++;
 +
@@ -2541,6 +2600,21 @@ new file mode 100644
 +			 (unsigned long)FPM_POOL_PHYS);
 +
 +	/*
++	 * v1.0.1: third resolvable region -- the CFE low DRAM pool.  The DTS
++	 * reserves 0x01000000..0x01ffffff (xrdp-cfe-pool, no-map) and CFE's own
++	 * code lives at its base; the recycled full-MTU RX buffers sit above
++	 * that code at 0x0117xxxx.  Map it WC exactly like the other two
++	 * no-map pools.  A failure is non-fatal (those frames stay unresolvable).
++	 */
++	priv->cfe_pool = (void __iomem *)devm_memremap(dev, CFE_POOL_PHYS,
++							       CFE_POOL_SIZE,
++							       MEMREMAP_WC);
++	if (!priv->cfe_pool)
++		dev_warn(dev,
++			 "XRDP: CFE low pool %08lx not mapped; full-MTU frames may be dropped\n",
++			 (unsigned long)CFE_POOL_PHYS);
++
++	/*
 +	 * RNR core2 holds the CFE TX frame buffer (core2+0x000) and the 16-byte
 +	 * PD ring (core2+0x780 == 0x82c40780).  One 4 KiB page covers both, and
 +	 * it is the only window the CFE TX path needs.
@@ -2672,5 +2746,5 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v0.10.0 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM resolver)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.2 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
