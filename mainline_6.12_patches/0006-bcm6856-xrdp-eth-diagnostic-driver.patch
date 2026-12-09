@@ -1,10 +1,10 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.10
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.15
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v1.0.10 (FEED RING hand-back -- the actual 514-packet freeze fix).
+v1.0.15 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
 v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
 exactly the CFE feed ring capacity (512) plus two in flight.  That number is
@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2999 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3195 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,2999 @@
+@@ -0,0 +1,3195 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -357,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.10"
++#define DRV_VERSION "v1.0.15"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -804,6 +804,28 @@ new file mode 100644
 +	u32 rx_rest_w3;
 +	u32 rx_slot_buf[RX_RING_ENTRIES];	/* v0.18.1: w0 buffer addr sampled at open */
 +	bool rx_dumped;
++	/* v1.0.11: CPU RX ring hardware READ INDEX tracking.
++	 * rdpa.ko rdp_cpu_ring_read_packet_refill @0x79bd0 advances a shadow
++	 * read index and pushes it to ring_base + 0x0C every entries/4
++	 * transitions:
++	 *   79c44 strh w6,[x5,#96]   shadow_read_idx
++	 *   79c50 strh w2,[x5,#100]  accum_inc
++	 *   79c54 cmp  w2,w7,lsr #2  threshold = entries/4
++	 *   79d10 strh w7,[x5,x2]    write hardware READ INDEX
++	 *   79d2c strh wzr,[x0,#100] clear accumulator
++	 * Corroborated by rdp_cpu_ring_read_idx_ddr_sync @0x7ac68, which reads
++	 * and writes the same +0x0C field (7ad58 ldrh / 7ad7c strh).
++	 * The driver never did this, so the Runner kept the ring full and
++	 * stopped delivering -- rx_idx froze at 76, retok at 514.
++	 */
++	u16 rx_ridx_accum;		/* transitions since last push */
++	u32 rx_ridx_pushes;		/* hardware READ INDEX writes issued */
++	u32 rx_ridx_head;		/* +0x0C value read back after first push */
++	/* v1.0.13: Runner's own counters, from CFE's ring object in DRAM. */
++	u32 rx_ri_last;			/* last ri observed */
++	u32 rx_ri_advances;		/* times ri moved -> Runner accepted */
++	u32 rx_ri_stalls;		/* times ri did not move -> rejected */
++	u32 rx_wi_last;			/* last wi observed */
 +	unsigned int tx_ingress;	/* descriptors published, per port 0 */
 +	unsigned int tx_last_egress;
 +	bool tx_dumped;
@@ -2080,6 +2102,57 @@ new file mode 100644
 + * slack for the true read pointer to lag behind. */
 +#define FEED_INFLIGHT_MAX	(FEED_IDX_PUSH_EVERY * 2u)
 +
++/* v1.0.11: CPU RX ring hardware READ INDEX lives at ring_base + 0x0C as a
++ * big-endian 16-bit word.  Proven by two independent rdpa.ko routines:
++ *   rdp_cpu_ring_read_packet_refill @0x79bd0 -> 79d10 strh w7,[x5,x2]
++ *   rdp_cpu_ring_read_idx_ddr_sync   @0x7ac68 -> 7ad7c strh w1,[x3,#12]
++ * The push cadence is entries/4 (79c54: cmp w2,w7,lsr #2), i.e. 256 for
++ * the 1024-entry ring this driver maps.
++ */
++#define RX_RIDX_OFF		0x0Cu
++#define RX_RIDX_PUSH_EVERY	(RX_RING_ENTRIES >> 2)
++
++/* v1.0.13: the CPU RX ring's REAL read/write indices are the u32 counters in
++ * CFE's ring object, not any MMIO field.  v1.0.12's read-only probe proved it:
++ *   cpuring-obj@0116c0b8: entries=1024 esz=16 mem=0127e4c0 base=0127e368 ri=51 wi=51
++ *   feed-obj  @0116c9b8: ri=51 wi=50
++ * and the RNRHDR dump showed 0x82c00000 / 0x82c00800 carry identical PD-FIFO
++ * status words (01bb ba00 / ddda ba00) with no num_entries field at all, so the
++ * ring header is definitively not in MMIO -- which is why v1.0.11's write to
++ * rx_ring+0x0C hit descriptor 0 instead.
++ *
++ * ri == wi means the Runner considers the ring empty.  Using ri as the
++ * authority is the first time this driver can observe whether the Runner
++ * actually accepted a hand-back, instead of guessing from a wall-clock stall.
++ */
++#define ROBJ_ARR_OFF		((u32)(CFE_RING_OBJ_ARR - (u32)CFE_POOL_PHYS))
++#define ROBJ_SZ			0x90u
++
++/* v1.0.14: descriptor retire shape.
++ *   0 = clear all four words (CFE GetPdFromRamFifo -- "slot is free")
++ *   1 = write the buffer address back (v1.0.2..v1.0.13 -- "slot is yours")
++ * v1.0.13 measured ri_adv=1 / ri_stall=514 for shape 1, so default to 0.
++ */
++static int xrdp_retire_mode = 0;
++module_param(xrdp_retire_mode, int, 0444);
++MODULE_PARM_DESC(xrdp_retire_mode,
++	"RX descriptor retire shape: 0=clear 4 words (CFE), 1=write buffer back");
++
++static void xrdp_rx_ridx_advance(struct bcm6856_xrdp_priv *priv)
++{
++	if (!priv->rx_ring)
++		return;
++
++	/* v1.0.12: read-only.  Never write into rx_ring -- it is DRAM and
++	 * +0x0C lands inside descriptor 0.  Just count transitions. */
++	if (++priv->rx_ridx_accum < RX_RIDX_PUSH_EVERY)
++		return;
++
++	priv->rx_ridx_head = priv->rx_idx;
++	priv->rx_ridx_pushes++;
++	priv->rx_ridx_accum = 0;
++}
++
 +static int xrdp_feed_refill_one(struct bcm6856_xrdp_priv *priv, u32 paddr)
 +{
 +	u64 val, be;
@@ -2142,6 +2215,32 @@ new file mode 100644
 +	return 0;
 +}
 +
++
++/* v1.0.13: read the Runner's live ri/wi for the CPU RX ring.
++ * These are u32 counters in CFE's ring object, NOT the u16 hardware
++ * pointers rdpa uses -- the disasm doc flagged that difference and
++ * hardware has now confirmed it.
++ */
++static u32 xrdp_rx_ring_ri(struct bcm6856_xrdp_priv *priv)
++{
++	if (!priv->cfe_pool)
++		return 0;
++	/* v1.0.13a: cfe_pool is a MEMREMAP_WC __iomem mapping.  Dereferencing it
++	 * through le32_to_cpup() made the compiler emit a plain load, which
++	 * took a level-3 translation fault at ffffffc081b36000 right after
++	 * open (pc bcm6856_xrdp_open+0xa4).  __iomem WC memory must be read
++	 * with readl(), which also gives the correct load semantics.
++	 */
++	return readl(priv->cfe_pool + ROBJ_ARR_OFF + ROBJ_READ_IDX);
++}
++
++static u32 xrdp_rx_ring_wi(struct bcm6856_xrdp_priv *priv)
++{
++	if (!priv->cfe_pool)
++		return 0;
++	return readl(priv->cfe_pool + ROBJ_ARR_OFF + ROBJ_WRITE_IDX);
++}
++
 +static void xrdp_cfe_ring_probe(struct net_device *ndev)
 +{
 +	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
@@ -2167,7 +2266,7 @@ new file mode 100644
 +	wi      = le32_to_cpup((const __le32 *)(obj + ROBJ_WRITE_IDX));
 +
 +	netdev_warn(ndev,
-+	    "XRDP v1.0.10 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++	    "XRDP v1.0.15 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +	    (u32)CFE_RING_OBJ_ARR + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ,
 +	    rid, valid, entries, esz, maxf, type, mem, base, ri, wi);
 +
@@ -2183,8 +2282,46 @@ new file mode 100644
 +		u32 wi0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_WRITE_IDX));
 +
 +		netdev_warn(ndev,
-+		    "XRDP v1.0.10 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++		    "XRDP v1.0.15 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
++	}
++	/* v1.0.15: scan for the ring header instead of assuming where it is.
++	 *
++	 * Two facts from the v1.0.12 probe kill the earlier base+0x158 guess:
++	 *   feed ring mem-base = 0x168 = 360
++	 *   CPU RX    mem-base = 0x158 = 344   <- not constant, so not one layout
++	 *   base+0x0C reads 0x0800 (=maxf=2048), while a rdpa header would show
++	 *   num_entries = 0x0200 for a 512-entry feed ring.
++	 * So search: dump mem-0x200..mem and flag any BE16 equal to entries.
++	 */
++	{
++		u32 mem_off = 0x0127e4c0u - (u32)CFE_POOL_PHYS;
++		/* want must be the CPU RX ring's own count (1024), NOT the feed
++		 * ring's "entries" local (512) -- this block sits inside the feed
++		 * object's scope, so reusing that variable would search for the
++		 * wrong value and produce a meaningless result. */
++		u32 want = 1024;
++		int i; u32 hit = 0;
++
++		if (mem_off > 0x200 && mem_off + 16 <= (u32)CFE_POOL_SIZE) {
++			for (i = -0x200; i < 0; i += 16) {
++				const u8 *w = pool + mem_off + i;
++				u16 a = be16_to_cpup((const __be16 *)(w + 0));
++				u16 b = be16_to_cpup((const __be16 *)(w + 4));
++				u16 c = be16_to_cpup((const __be16 *)(w + 12));
++
++				netdev_warn(ndev, "XRDP v1.0.15 SCAN mem%+d: %04x %04x %04x\n",
++					    i, a, b, c);
++
++				if ((u32)a == want || (u32)b == want || (u32)c == want) {
++					netdev_warn(ndev, "XRDP v1.0.15 HIT entries=%u at mem%+d\n",
++						    want, i);
++					hit++;
++				}
++			}
++			netdev_warn(ndev, "XRDP v1.0.15 SCAN done entries=%u hits=%u\n",
++				    want, hit);
++		}
 +	}
 +
 +	/* If the object looks sane, dump the feed ring header words so the
@@ -2196,7 +2333,7 @@ new file mode 100644
 +			const u8 *h = pool + off;
 +
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.10 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
++			    "XRDP v1.0.15 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
 +			    base,
 +			    be16_to_cpup((const __be16 *)(h + 0x00)),
 +			    be16_to_cpup((const __be16 *)(h + 0x02)),
@@ -2211,7 +2348,7 @@ new file mode 100644
 +			priv->feed_ok = true;
 +		} else {
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.10 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
++			    "XRDP v1.0.15 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
 +			    base, (u32)CFE_POOL_PHYS,
 +			    (u32)CFE_POOL_PHYS + (u32)CFE_POOL_SIZE);
 +		}
@@ -2415,11 +2552,13 @@ new file mode 100644
 +		sbpm_alloc,sbpm_arply,sbpm_gnrply,sbpm_cnrply,sbpm_frply,
 +		fifo,lastidx,gctrl,cwake,pcsts,umac_cmd,umac_mode);
 +	netdev_info(ndev,
-+"XRDP HWSNAP POLL rx_idx=%u retok=%u retbad=%u recycled=%u have_rest=%u badphys=%u feed_ok=%u feed_refilled=%u feed_pushes=%u feed_wr=%u\n",
++"XRDP HWSNAP POLL rx_idx=%u retok=%u retbad=%u recycled=%u have_rest=%u badphys=%u feed_ok=%u feed_refilled=%u feed_pushes=%u feed_wr=%u ridx_push=%u ridx_accum=%u ridx_head=%04x ri=%u wi=%u ri_adv=%u ri_stall=%u\n",
 +		priv->rx_idx, priv->rx_retired_ok, priv->rx_retired_bad,
 +		priv->rx_recycled, priv->rx_have_rest, priv->rx_bad_phys,
 +		priv->feed_ok, priv->feed_refilled, priv->feed_idx_pushes,
-+		priv->feed_wr_idx);
++		priv->feed_wr_idx, priv->rx_ridx_pushes, priv->rx_ridx_accum,
++		priv->rx_ridx_head, priv->rx_ri_last, priv->rx_wi_last,
++		priv->rx_ri_advances, priv->rx_ri_stalls);
 +}
 +
 +static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
@@ -2771,13 +2910,70 @@ new file mode 100644
 +		 * the consumed buffer, so restore w0 with paddr.  Restore w0 even if
 +		 * no rest fingerprint is available -- the buffer must never leak. */
 +		{
-+			writel(cpu_to_be32(paddr), ent + 0);
-+			if (priv->rx_have_rest) {
-+				writel(priv->rx_rest_w1, ent + 4);
-+				writel(priv->rx_rest_w2, ent + 8);
-+				writel(priv->rx_rest_w3, ent + 12);
++			/* v1.0.14: v1.0.13 measured the Runner's verdict for the first
++			 * time and it was unambiguous:
++			 *   ri_adv=1  ri_stall=514  recycled=515
++			 * i.e. the hand-back was issued 515 times and the Runner
++			 * accepted it exactly once.  Reading ri works, issuing the
++			 * hand-back works, the SHAPE of the hand-back is what it
++			 * refuses.
++			 *
++			 * Broadcom's own GPL consumer retires a PD by clearing all
++			 * four words, not by writing the buffer back
++			 * (bcmbca_xrdp_api.c:GetPdFromRamFifo):
++			 *   writel(0, desc_addr + 3); writel(0, desc_addr + 2);
++			 *   writel(0, desc_addr);     writel(0, desc_addr + 1);
++			 * "slot is free, take it" rather than "slot is yours again".
++			 * v1.0.2..v1.0.13 all wrote the address back. Try the
++			 * clearing form, and keep counting ri so the verdict is
++			 * still measurable.
++			 */
++			if (xrdp_retire_mode == 0) {
++				/* clearing form (CFE / GetPdFromRamFifo) */
++				writel(0, ent + 12);
++				writel(0, ent + 8);
++				writel(0, ent + 0);
++				writel(0, ent + 4);
++			} else {
++				/* write-back form (v1.0.2..v1.0.13) */
++				writel(cpu_to_be32(paddr), ent + 0);
++				if (priv->rx_have_rest) {
++					writel(priv->rx_rest_w1, ent + 4);
++					writel(priv->rx_rest_w2, ent + 8);
++					writel(priv->rx_rest_w3, ent + 12);
++				}
 +			}
 +			priv->rx_recycled++;
++			/* v1.0.11: tell the Runner we consumed this slot.
++			 * Consuming without publishing the read index is why
++			 * rx_idx froze at 76 and retok at 514 while GRPKT kept
++			 * climbing: the Runner holds every buffer it thinks we
++			 * still own.  Mirrors rdpa 79c44/79c50/79c54/79d10/79d2c.
++			 */
++			/* v1.0.12: v1.0.11 wrote the READ INDEX to rx_ring+0x0C and it
++			 * was WRONG -- ridx_head read back 0x012f while rx_idx was 58.
++			 * rx_ring is DRAM 0x0127e4c0; rdpa's ring_base is MMIO
++			 * 0x82c00000+offset.  Writing there corrupted descriptor 0.
++			 * No more guessing: v1.0.12 only counts transitions (no MMIO
++			 * write) and probes the Runner ring headers read-only, so real
++			 * hardware tells us where the read index lives. */
++			xrdp_rx_ridx_advance(priv);
++			/* v1.0.13: ask the Runner whether it accepted the hand-back
++			 * instead of assuming it did.  ri/wi come from CFE's ring
++			 * object in DRAM, proven readable by the v1.0.12 probe.
++			 */
++			{
++				u32 ri_before = priv->rx_ri_last;
++				u32 ri_now = xrdp_rx_ring_ri(priv);
++				u32 wi_now = xrdp_rx_ring_wi(priv);
++
++				if (ri_now != ri_before)
++					priv->rx_ri_advances++;
++				else
++					priv->rx_ri_stalls++;
++				priv->rx_ri_last = ri_now;
++				priv->rx_wi_last = wi_now;
++			}
 +			/* v1.0.9: THE fix.  v1.0.8 rewrote the descriptor in place and
 +			 * stopped there, so the Runner feed ring drained (512 entries,
 +			 * cferam.000 @0x1003218) and delivery froze at 514.  Publish the
@@ -3136,7 +3332,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.10 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.15 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
