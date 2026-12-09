@@ -121,3 +121,21 @@ Channel 2: WiFi TCP 3333 = JTAG remote_bitbang (GPIO0/1/6/3).
 
 下一步：确认 GPIO4(RX)/GPIO5(TX) 是否还接在光猫 UART 上；若松了重新接。
 接好后 power cycle 抓 CFE，再跑 v1.0.21 实验。
+
+## 十二、第 87 轮：确认是 ESP32 GPIO4 硬件层问题，不是软件
+
+字节级分析 bridge_capture.txt（power cycle 期间 COM3 的 34,497 字节）：
+- 34,320 字节是 NUL(0x00)，占 99.5%
+- 其余 177 字节全是 monitor 脚本自己打印的 UTF-8 中文标题/分隔线
+- 光猫 UART 有效字节数 = 0
+
+交叉核对 esp32_dual.ino：
+- setup(): Serial1.begin(115200, SERIAL_8N1, GPIO4=RX, GPIO5=TX)，串口桥在 loop 顶部每轮服务
+- 第 735 行打印的 [wifi] CONNECTED IP=... 正是我们在 COM3 看到的那行
+  → **当前烧录的就是带 UART 桥的 esp32_dual 固件，固件对、桥在跑**
+
+结论：软件层全对（固件/桥/波特率/COM3），GPIO4 读到恒定 0x00 是硬件层——
+光猫 TX 引脚未接到 ESP32 GPIO4，或动 JTAG 焊点时碰松/弄断了 UART 线。
+
+**停止一切软件尝试。需要用户重新连接 GPIO4(RX←光猫TX)/GPIO5(TX→光猫RX)/GND。**
+接好后 power cycle 抓 COM3，应能看到 CFE 启动日志。
