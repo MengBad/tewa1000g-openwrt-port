@@ -61,12 +61,16 @@ def main():
         print('baseline failing; cannot self-test')
         print(out0[-600:])
         return 1
-    print('baseline: 16/16')
+    for line in out0.split('\n'):
+        if 'passed' in line:
+            print('baseline: ' + line.strip())
+            break
     print()
 
     m2 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
     m4 = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
     m3 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/Makefile')
+    m3omci = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_omci.c')
 
     results = [
         case('ERR_PTR guard', m2,
@@ -93,14 +97,20 @@ def main():
              lambda s: s.replace('include $(TOPDIR)/rules.mk',
                                  'TARGET_CFLAGS += -DGPON_ALLOW_TX\n\ninclude $(TOPDIR)/rules.mk', 1),
              'ALLOW_TX'),
+        case('M3 OMCI ME flag', m3omci,
+             lambda s: s.replace('"T-CONT",\t\t1 },', '"T-CONT",\t\t0 },'),
+             'OMCI'),
     ]
 
     print()
-    ok1, _ = gate()
+    ok1, out1 = gate()
     if not ok1:
         print('FAIL: tree not restored to a passing state')
         return 1
-    print('restored: 16/16')
+    for line in out1.split('\n'):
+        if 'passed' in line:
+            print('restored: ' + line.strip())
+            break
 
     caught = sum(1 for r in results if r)
     print()

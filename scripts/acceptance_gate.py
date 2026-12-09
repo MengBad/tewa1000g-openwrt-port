@@ -191,6 +191,35 @@ def m3_no_allow_tx_define():
     return not hits, 'never defined' if not hits else 'FOUND: ' + ','.join(hits)
 
 
+def m3_omci_me_coverage():
+    """The four ME classes the design doc promises must be marked implemented,
+    and unimplemented classes must produce NOT_IMPLEMENTED rather than being
+    dropped silently."""
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_omci.c')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    need = ['"T-CONT"', '"GEM-Port-Network-CTP"',
+            '"VLAN-Tagging-Filter"', '"MAC-Bridge-Port-Config"']
+    missing = [n for n in need if n not in s]
+    if missing:
+        return False, 'missing ME: ' + ','.join(missing)
+    # each of those must sit on a line ending with ,1 } (implemented)
+    # Entries look like:  {	OMCI_ME_TCONT,			"T-CONT",		1 },
+    # so the implemented flag is the field just before the closing brace.
+    impl = 0
+    for n in need:
+        for line in s.split('\n'):
+            if n not in line or 'OMCI_ME_' not in line:
+                continue
+            fields = line.replace('{', '').replace('}', '').split(',')
+            fields = [f.strip() for f in fields if f.strip()]
+            if len(fields) >= 3 and fields[-1] == '1':
+                impl += 1
+                break
+    loud = 'OMCI_RES_NOT_IMPLEMENTED' in s and 'not_implemented++' in s
+    ok = impl == 4 and loud
+    return ok, '%d/4 implemented, loud refusal=%s' % (impl, loud)
+
+
 def m3_gate_order():
     """Lock 1 must be the first test in gpon_tx_gate_eval, before any
     runtime input is consulted -- otherwise a forged file or token could
@@ -276,6 +305,7 @@ def register():
     check('M3 rx_only compile-time lock', m3_rxonly_lock)
     check('M3 GPON_ALLOW_TX never defined', m3_no_allow_tx_define)
     check('M3 lock1 evaluated before runtime inputs', m3_gate_order)
+    check('M3 OMCI covers promised ME classes', m3_omci_me_coverage)
     check('M4 all scripts pass bash -n', m4_bash_n)
     check('M4 mtd1-only target + blacklist', m4_blacklist)
     check('All scripts pure LF + trailing NL', scripts_pure_lf)
