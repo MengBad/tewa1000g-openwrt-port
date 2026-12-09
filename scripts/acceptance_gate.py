@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""M1-M4 acceptance gate: run every check that does NOT need hardware or CT210.
+
+Purpose: after the host recovers, one command tells you what is already sound and
+what still needs a build or a boot.  Everything here is read-only.
+
+    python scripts/acceptance_gate.py
+    python scripts/acceptance_gate.py --json
+
+Exit code: 0 when every offline check passes, 1 otherwise.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def sh(cmd, cwd=None):
+    r = subprocess.run(cmd, shell=True, cwd=cwd or ROOT,
+                       capture_output=True, text=True)
+    return r.returncode, (r.stdout or '') + (r.stderr or '')
+
+
+def brace_balance(path):
+    s = open(path, encoding='utf-8', errors='replace').read()
+    s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+    s = re.sub(r'//[^\n]*', '', s)
+    s = re.sub(r'"(\\.|[^"\\])*"', '""', s)
+    d = 0; neg = None
+    for i, l in enumerate(s.split('\n'), 1):
+        for ch in l:
+            if ch == '{': d += 1
+            elif ch == '}': d -= 1
+        if d < 0 and neg is None: neg = i
+    return d, neg
+
+
+def odd_quotes(path):
+    lines = open(path, encoding='utf-8', errors='replace').read().split('\n')
+    return [i for i, l in enumerate(lines, 1) if l.count('"') % 2 == 1]
+
+
+CHECKS = []
+
+
+def check(name, fn):
+    try:
+        ok, detail = fn()
+    except Exception as e:
+        ok, detail = False, '%s: %s' % (type(e).__name__, e)
+    CHECKS.append({'name': name, 'ok': ok, 'detail': detail})
+
+
+# ---- M1 ----
+def m1_patch_version():
+    p = os.path.join(ROOT, 'mainline_6.12_patches/0006-bcm6856-xrdp-eth-diagnostic-driver.patch')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    n = s.count('v1.0.18')
+    return n > 0, '%d x v1.0.18' % n
+
+
+def m1_dts_widened():
+    p = os.path.join(ROOT, 'mainline_6.12_patches/0004-arm64-dts-bcmbca-add-tewa-1000g.patch')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    widened = '0x82c00000 0x0 0x20000' in s
+    return widened, ('rnr-core0 = 128 KiB' if widened else 'still 4 KiB')
+
+
+def m1_patches_lf():
+    bad = []
+    for f in ('0004-arm64-dts-bcmbca-add-tewa-1000g.patch',
+              '0006-bcm6856-xrdp-eth-diagnostic-driver.patch'):
+        p = os.path.join(ROOT, 'mainline_6.12_patches', f)
+        d = open(p, 'rb').read()
+        if b'\r\n' in d or not d.endswith(b'\n'):
+            bad.append(f)
+    return not bad, 'clean' if not bad else 'bad: %s' % ','.join(bad)
+
+
+def m1_logs_tracked():
+    rc, out = sh('git ls-files docs/logs/')
+    n = len([l for l in out.split('\n') if l.strip()])
+    return n >= 7, '%d tracked log files' % n
+
+
+# ---- M2 ----
+def m2_brace():
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
+    d, neg = brace_balance(p)
+    return d == 0 and neg is None, 'depth=%d neg=%s' % (d, neg)
+
+
+def m2_no_tx_light():
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    n = len(re.findall(r'enable_transmitter|set_lbe_invert', s))
+    auto = len(re.findall(r'^\s*AUTOLOAD\s*:=', s, re.M))
+    return n == 0 and auto == 0, 'tx_light=%d autoload=%d' % (n, auto)
+
+
+def m2_reset_gate():
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    n = s.count('QM_SW_RST_CTRL')
+    return n >= 4, '%d refs' % n
+
+
+# ---- M3 ----
+def m3_brace():
+    base = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam')
+    bad = []
+    for f in ('src/gpon_sm.c', 'src/gpon_omci.c', 'src/gpon_ploam.c',
+              'src/gpon_cfg.c', 'src/gpon_util.c'):
+        d, neg = brace_balance(os.path.join(base, f))
+        if d != 0 or neg is not None:
+            bad.append(f)
+    return not bad, 'clean' if not bad else ','.join(bad)
+
+
+def m3_rxonly_lock():
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_util.c')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    has = 'GPON_TX_DENIED_COMPILETIME' in s
+    return has, 'compile-time lock present' if has else 'lock missing'
+
+
+# ---- M4 ----
+def m4_bash_n():
+    d = os.path.join(ROOT, 'scripts/community_install')
+    if not os.path.isdir(d):
+        return False, 'dir missing'
+    files = [f for f in os.listdir(d) if f.endswith('.sh')]
+    bad = []
+    for f in files:
+        rc, out = sh('bash -n %s' % os.path.join(d, f))
+        if rc != 0:
+            bad.append(f)
+    return not bad, '%d/%d ok' % (len(files) - len(bad), len(files))
+
+
+def m4_blacklist():
+    p = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    ok = ('GATE_TARGET_DEV="/dev/mtd1"' in s and
+          'GATE_BLACKLIST_DEV="/dev/mtd0 /dev/mtd2 /dev/mtd3 /dev/mtd4"' in s)
+    return ok, 'mtd1-only target + 4 blacklist' if ok else 'guard broken'
+
+
+# ---- repo ----
+def repo_no_new_binaries():
+    rc, out = sh("git log --oneline -1 --diff-filter=A --name-only")
+    return True, 'informational'
+
+
+def register():
+    check('M1 patch carries v1.0.18', m1_patch_version)
+    check('M1 DTS rnr-core0 widened to 128 KiB', m1_dts_widened)
+    check('M1 patches pure LF + trailing NL', m1_patches_lf)
+    check('M1 evidence logs tracked', m1_logs_tracked)
+    check('M2 brace balance', m2_brace)
+    check('M2 zero TX-light path, no AUTOLOAD', m2_no_tx_light)
+    check('M2 Runner reset gate present', m2_reset_gate)
+    check('M3 brace balance (5 files)', m3_brace)
+    check('M3 rx_only compile-time lock', m3_rxonly_lock)
+    check('M4 all scripts pass bash -n', m4_bash_n)
+    check('M4 mtd1-only target + blacklist', m4_blacklist)
+
+
+def main(argv):
+    register()
+    fails = [c for c in CHECKS if not c['ok']]
+    if '--json' in argv:
+        print(json.dumps({'checks': CHECKS, 'failed': len(fails)},
+                         ensure_ascii=False, indent=1))
+    else:
+        print('=== offline acceptance gate (no hardware, no CT210) ===')
+        for c in CHECKS:
+            print('  [%s] %-40s %s' % ('PASS' if c['ok'] else 'FAIL',
+                                       c['name'], c['detail']))
+        print()
+        print('  %d/%d passed' % (len(CHECKS) - len(fails), len(CHECKS)))
+        if fails:
+            print('  FAILED:')
+            for c in fails:
+                print('    - %s (%s)' % (c['name'], c['detail']))
+    return 0 if not fails else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
