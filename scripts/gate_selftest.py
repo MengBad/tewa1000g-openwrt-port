@@ -125,6 +125,9 @@ def main():
                                  'eval "/bin/nvram set x 1" '
                                  'emit_noop_card() {', 1),
              'switch_slot'),
+        case('M4 stock magic', m4lib,
+             lambda s: s.replace('!= "55424923"', '!= "00000000"'),
+             'stock slot'),
         case('M4 CFE deny-list', m4lib,
              lambda s: s.replace('GATE_CFE_DENY="i e w wp ws kernp otpcfg saveenv"',
                                  'GATE_CFE_DENY="saveenv"'),

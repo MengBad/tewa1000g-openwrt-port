@@ -349,6 +349,46 @@ def m4_switch_slot_inert():
     return not problems, 'inert by construction' if not problems else ','.join(problems)
 
 
+def m4_stock_intact_check():
+    """Rollback only works if the stock slot is verifiably intact, and the
+    script must never write to it. Three checks in lib_gate gate_stock_slot_intact:
+    partition name, size 0x03d00000, and the UBI# magic.
+    """
+    p = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
+    r = os.path.join(ROOT, 'scripts/community_install/rollback_to_stock.sh')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    rb = open(r, encoding='utf-8', errors='replace').read()
+
+    problems = []
+    # Scope the checks to the function body: the magic and size strings also
+    # appear elsewhere in lib_gate.sh, so a file-wide search would pass even
+    # if the stock check itself had been gutted.
+    # lib_gate.sh defines it as 'gate_stock_slot_intact() {'. Searching the
+    # bare name would also match this checker, so anchor on the definition.
+    i = s.find('gate_stock_slot_intact() {')
+    if i < 0:
+        problems.append('stock check missing')
+        body = ''
+    else:
+        j = s.find('\n}', i)
+        body = s[i:j if j > 0 else i + 1200]
+    if 'GATE_STOCK_NAME' not in body:
+        problems.append('name check missing')
+    if "'03d00000'" not in body and '"03d00000"' not in body:
+        problems.append('size check missing')
+    # Require the comparison itself, not just any mention: the warning text
+    # quotes the same constant, so a body-wide search would survive the
+    # comparison being replaced.
+    if '!= "55424923"' not in body:
+        problems.append('UBI magic check missing')
+    # rollback must not write anything
+    if re.search(r'(ubiformat|nandwrite|flash_erase)\s+\S*mtd2', rb):
+        problems.append('rollback writes mtd2')
+    if not re.search(r'gate_stock_slot_intact', rb):
+        problems.append('rollback never calls the check')
+    return not problems, 'name+size+magic, read-only' if not problems else ','.join(problems)
+
+
 def m4_blacklist():
     p = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
     s = open(p, encoding='utf-8', errors='replace').read()
@@ -407,6 +447,7 @@ def register():
     check('M4 mtd1-only target + blacklist', m4_blacklist)
     check('M4 sysupgrade 4 guards intact', m4_sysupgrade_guards)
     check('M4 switch_slot inert (print-only)', m4_switch_slot_inert)
+    check('M4 stock slot intact check present', m4_stock_intact_check)
     check('All scripts pure LF + trailing NL', scripts_pure_lf)
 
 
