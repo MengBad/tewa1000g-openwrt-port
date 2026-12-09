@@ -274,3 +274,32 @@ BSP 可行性已确认 rdpa/BDMF 闭源不可移植；U-Boot 裸 ring 虽能 TFT
 
 M1 软件假设已穷尽。剩余：Runner 微码初始化（架构级工程）或战略调整。
 本轮纯静态 + 历史日志分析，未写硬件。
+
+
+## 十七、第 121 轮：U-Boot start 明确"复用 CFE ring" —— 缩小根因到 Linux 启动破坏 CFE 状态
+
+反汇编/源码核对 U-Boot bcm6856_xrdp.c:bcm6856_xrdp_start（415-431）：
+  printf("XRDP: reusing the CFE CPU-TX ring (no re-init, no Flash access)");
+  xrdp_rx_fingerprint(priv);
+  return 0;
+  （bcm6856_xrdp_stop 也是空函数 (void)dev）
+
+即 U-Boot **不重新初始化**数据面，直接复用 CFE 开机时配置好的硬件状态。
+U-Boot TFTP 27MB 成功 = CFE 状态是好的、可被简单轮询驱动消费。
+
+对比 Linux：
+- 我们的 mainline 驱动同样复用 CFE ring，但 INST@82c10000 读到 81ffc000（异常），
+  13MB scp 稳定死锁
+- Linux 内核启动过程会重新初始化时钟/DMA/内存控制器等，可能破坏了 CFE 的 Runner/ring 状态
+
+缩小后的根因假设：
+**Linux 启动过程破坏了 CFE 初始化的 Runner 数据面状态；U-Boot 阶段无此破坏。**
+
+可用资源：U-Boot 源码树里有完整 data_path_init()（rdd_layer/data_path_init.c:1747）
+和 xrdp_data_path_init()（rdd_data_structures.h:177）——官方 RDP 数据面初始化代码。
+之前 M1_UBOOT_NO_MICROCODE_PROOF.md 证实它不写微码（微码由 CFE 加载）。
+
+可能路径：在 Linux 启动后调用等价的 data_path_init 恢复数据面状态，
+而非我们手写的裸 ring 轮询。这比"重写 rdpa"更具体、有现成代码参考。
+
+本轮纯静态，未写硬件。
