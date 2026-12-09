@@ -1,3 +1,10 @@
+# 已撤回：COM3 没有变成 JTAG
+
+> 那行 JTAG 输出是设备进入 OpenWrt 后进程打印的日志（见 m1_v109_wedge_serial.md:39），
+> 不是 COM3 换线。真实原因是设备上电后跳过 CFE 等待直接自动启动了。
+> 见 docs/ENV_SERIAL_CORRECTION.md。**不要按本文检查接线。**
+
+---
 # 环境变化：COM3 现在是 JTAG 通道，不是光猫 CFE 串口
 
 > 时间：2026-12-09
