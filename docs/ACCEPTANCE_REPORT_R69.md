@@ -18,8 +18,8 @@
 |---|---|---|
 | M1 eth0 13MB | ❌ 未闭环 | 见 §3 |
 | M2 Runner 微码 | ✅ 编译验证(r2) | src 1315 行；.ko 148,840 B aarch64 BuildID 0e33f35e；含 ERR_PTR/复位门符号 |
-| M3 PLOAM/OMCI | ✅ 交付 | 6 个 .c；166 断言全绿；rx_only 三重锁 |
-| M4 安装脚本 | ✅ 交付 | 6 个 .sh；bash -n 6/6；mtd1 专属 + 黑名单 |
+| M3 PLOAM/OMCI | ✅ 交付 | 8 文件 SHA256 本地/CT210 一致；重新编译跑 166 passed/0 failed；rx_only 三重锁 |
+| M4 安装脚本 | ✅ 交付 | 6 个 .sh bash -n 6/6；mtd1 专属 + mtd0/mtd2/mtd3/mtd4 黑名单 |
 
 ---
 
@@ -144,3 +144,20 @@ scp 13MB -> 设备 ; dmesg | grep RINGHDR
 - 光猫 192.168.1.1 在线但运行旧镜像（RINGHDR=0），驱动内建；
   SSH(系统 ssh)可用，但 telnet 拒绝、paramiko key 不匹配、无 USB 串口。
   **无法加载 v1.0.21，M1 仍卡在串口硬件。**
+
+## 九、第 73 轮：M2/M3/M4 验证层级复核
+
+为避免 M2 那样的假验证，本轮逐一复核了 M3/M4：
+
+- **M3**：8 个源码文件 SHA256 本地与 CT210 全一致；用其 Makefile 重新编译并运行，
+  实测 `RESULT: 166 passed, 0 failed, 166 total`、`STATUS: PASS`。这是真实验证，
+  不是转录。
+- **M4**：6 个脚本 bash -n 全 OK；`GATE_TARGET_DEV="/dev/mtd1"` 与
+  `GATE_BLACKLIST_DEV="/dev/mtd0 /dev/mtd2 /dev/mtd3 /dev/mtd4"` 实测确认。
+- **M2**：上一轮已修正为真实编译（.ko 148,840 B，含 r2 符号）。
+
+**教训**：M2 前几轮的“编译验证”其实是 build_dir 缓存的旧产物（144,920 B，无 r2 符号）。
+rc=0 + 时间戳新 ≠ 真产物；必须核对符号。此教训已进入工作准则。
+
+M1 仍卡在无 USB 串口：COM 只有 COM1；光猫 192.168.1.1 在线但运行旧镜像
+（RINGHDR=0），SSH(系统)可用但无加载通道。
