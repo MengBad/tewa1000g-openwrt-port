@@ -220,3 +220,35 @@ Runner 微码加载需 assert reset（会让 eth0 停机），是本轮唯一未
 或改用串口抓 CFE/内核早期日志。但串口桥当前不稳定（ESP32）。
 
 红线：本轮只读诊断 + 驱动调试参数，未写 Flash/TX。
+
+
+## 十五、第 119 轮：反汇编 bcm_enet.ko —— 原厂收包是 rdpa/BDMF 架构，与自研驱动根本不同（决定性）
+
+设备当前原厂 4.1.51 运行，/proc/modules 确认加载完整闭源栈：
+  bcm_enet rdpa rdpa_gpl rdpa_gpl_ext rdpa_cmd rdpa_mw rdpa_usr bdmf bcm_pondrv ...
+
+反汇编原厂 bcm_enet.ko（152,064 B，CT210 交叉工具），重定位显示收包路径：
+  - rdpa_cpu_send_sysb         <- 通过 rdpa CPU 对象收发（BDMF 抽象）
+  - rdpa_cpu_int_disable/clear <- 用中断，不是轮询
+  - runner_ring_create_delete  <- 运行时创建 ring
+  - mux_set_rx_index           <- rdpa mux 管理
+  - enetx_rx_isr               <- RX 中断服务程序
+  - bdmf_attrelem_*/bdmf_put   <- 全部 BDMF 对象模型
+
+对比我们自研 mainline XRDP 驱动：
+  - 直接读 CFE 遗留的 DRAM ring 描述符（0x0127e4c0）
+  - 1ms hrtimer 轮询（非中断）
+  - 手写描述符解码/归还
+
+**结论：二者是完全不同的数据面架构。我们模拟的不是 bcm_enet 实际使用的路径。**
+
+这解释了 14+ 驱动侧假设为何全部证伪：我们在错误的抽象层上修修补补。
+原厂路径依赖 rdpa/BDMF 闭源框架（rdpa_gpl/bdmf 是闭源 ko），
+BSP 可行性文档已确认无法在 mainline 6.12 移植。
+
+M1 真实困境：要在 mainline 实现 eth0，要么
+(a) 重写 rdpa/BDMF 等价的开源框架（巨大工程），或
+(b) 逆向 rdpa_cpu_send_sysb 的裸寄存器操作，绕过 BDMF 直接驱动 Runner（可行但深）。
+两者都超出当前"调驱动判据"的范畴。
+
+红线：本轮纯静态反汇编（bcm_enet.ko 上传 CT210 分析），未写硬件。
