@@ -1,10 +1,10 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.18
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.19
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v1.0.18 (FEED RING hand-back -- the actual 514-packet freeze fix).
+v1.0.19 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
 v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
 exactly the CFE feed ring capacity (512) plus two in flight.  That number is
@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3387 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3448 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,3387 @@
+@@ -0,0 +1,3448 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -357,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.18"
++#define DRV_VERSION "v1.0.19"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -2394,7 +2394,7 @@ new file mode 100644
 +	wi      = le32_to_cpup((const __le32 *)(obj + ROBJ_WRITE_IDX));
 +
 +	netdev_warn(ndev,
-+	    "XRDP v1.0.18 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++	    "XRDP v1.0.19 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +	    (u32)CFE_RING_OBJ_ARR + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ,
 +	    rid, valid, entries, esz, maxf, type, mem, base, ri, wi);
 +
@@ -2410,7 +2410,7 @@ new file mode 100644
 +		u32 wi0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_WRITE_IDX));
 +
 +		netdev_warn(ndev,
-+		    "XRDP v1.0.18 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++		    "XRDP v1.0.19 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
 +	}
 +	/* v1.0.15: scan for the ring header instead of assuming where it is.
@@ -2510,7 +2510,7 @@ new file mode 100644
 +			const u8 *h = pool + off;
 +
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.18 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
++			    "XRDP v1.0.19 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
 +			    base,
 +			    be16_to_cpup((const __be16 *)(h + 0x00)),
 +			    be16_to_cpup((const __be16 *)(h + 0x02)),
@@ -2525,7 +2525,7 @@ new file mode 100644
 +			priv->feed_ok = true;
 +		} else {
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.18 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
++			    "XRDP v1.0.19 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
 +			    base, (u32)CFE_POOL_PHYS,
 +			    (u32)CFE_POOL_PHYS + (u32)CFE_POOL_SIZE);
 +		}
@@ -2686,6 +2686,64 @@ new file mode 100644
 + * SAME ioremap windows the driver already owns -- no /dev/mem (ENXIO here).
 + * Groups: (0) UNIMAC MIB RX/TX, (1) SBPM, (2) Runner PD_FIFO/CPU_RX idx,
 + * (3) UNIMAC CMD/MODE, (4) RNR global PC/WAKEUP. */
++/* v1.0.19: PD FIFO depth dump during live traffic.
++ *
++ * CFE's consumer in PON builds (XRDP_SBPM) is GetPdFromRamFifo():
++ *
++ *   desc_addr = RDD_SRAM_PD_FIFO_PTR(0)   // 0x82c00800
++ *   desc_addr += idx                      // idx steps by 4, mod 256
++ *   word0..word3 = swap4bytes(readl(...))
++ *   if (word1 == 0) return -1;            // CFE's emptiness test
++ *   writel(0, ...) x4                     // clear to retire
++ *
++ * Descriptor fields (union in bcmbca_xrdp_api.c):
++ *   bn0           = (word0 >> 14) & 0x3FFFF   // SBPM buffer number
++ *   packet_length = (word1 >> 2)  & 0x3FFF
++ *
++ * The v1.0.16 probe used "r1 || r2" as its validity test, which counted
++ * pre-filled empty slots (bn0 set, length 0) as packets. This dump uses
++ * CFE's own test and prints packet_length, so the question becomes binary:
++ *   any slot with plen > 0  -> the Runner delivers real packets here
++ *   every slot plen == 0    -> only pre-filled empties; look elsewhere
++ *
++ * Read-only; runs from the 1 s snapshot tick when xrdp_debug is on.
++ */
++static void xrdp_pdfifo_depth(struct bcm6856_xrdp_priv *priv)
++{
++	int i, live = 0, empties = 0;
++
++	if (!priv->core0)
++		return;
++
++	for (i = 0; i < 64; i++) {
++		void __iomem *s = priv->core0 + RNR_CFE_RX_RING + i * 16;
++		u32 w0 = be32_to_cpu(readl(s + 0));
++		u32 w1 = be32_to_cpu(readl(s + 4));
++		u32 bn0 = (w0 >> 14) & 0x3ffff;
++		u32 plen = (w1 >> 2) & 0x3fff;
++
++		if (!w1) {
++			empties++;
++			continue;
++		}
++		live++;
++		if (plen > 0)
++			netdev_warn(priv->ndev,
++			    "XRDP v1.0.19 PDFIFO slot%02d PKT bn0=%u plen=%u w0=%08x w1=%08x\n",
++			    i, bn0, plen, w0, w1);
++		else if (i < 8)
++			netdev_warn(priv->ndev,
++			    "XRDP v1.0.19 PDFIFO slot%02d empty-pre bn0=%u plen=0 w0=%08x w1=%08x\n",
++			    i, bn0, w0, w1);
++	}
++	netdev_warn(priv->ndev,
++	    "XRDP v1.0.19 PDFIFO depth: live=%d plen_gt0=%d empty=%d/64 -> %s\n",
++	    live, live - empties, empties,
++	    (live - empties) > 0
++		? "Runner delivers REAL packets into PD FIFO"
++		: "only pre-filled empty slots; PD FIFO not the delivery path");
++}
++
 +static void bcm6856_xrdp_hw_snap(struct bcm6856_xrdp_priv *priv)
 +{
 +	struct net_device *ndev = priv->ndev;
@@ -2739,6 +2797,9 @@ new file mode 100644
 +		priv->rx_ridx_head, priv->rx_ri_last, priv->rx_wi_last,
 +		priv->rx_ri_advances, priv->rx_ri_stalls,
 +		priv->rx_drop_invalid, priv->rx_drop_badlen);
++
++	/* v1.0.19: PD FIFO depth, the binary test for the delivery path. */
++	xrdp_pdfifo_depth(priv);
 +}
 +
 +static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
@@ -3524,7 +3585,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.18 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.19 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
