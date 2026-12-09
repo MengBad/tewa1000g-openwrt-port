@@ -233,6 +233,29 @@ def m4_blacklist():
 
 
 # ---- repo ----
+def scripts_pure_lf():
+    """Every text artefact must be LF with a trailing newline.
+
+    CRLF has already crept in twice through my own generation, silently. A
+    one-line check catches it before it reaches a patch.
+    """
+    bad = []
+    for d in ('scripts', 'openwrt_packages/bcm6856-gpon-runner/src',
+              'openwrt_packages/bcm6856-gpon-ploam/src'):
+        base = os.path.join(ROOT, d)
+        if not os.path.isdir(base):
+            continue
+        for root, _, files in os.walk(base):
+            for f in files:
+                if not f.endswith(('.py', '.sh', '.c', '.h', '.Makefile')) and f != 'Makefile':
+                    continue
+                p = os.path.join(root, f)
+                data = open(p, 'rb').read()
+                if b'\r\n' in data or not data.endswith(b'\n'):
+                    bad.append(os.path.relpath(p, ROOT))
+    return not bad, 'all LF' if not bad else 'CRLF/no-NL: %s' % ','.join(bad[:3])
+
+
 def repo_no_new_binaries():
     rc, out = sh("git log --oneline -1 --diff-filter=A --name-only")
     return True, 'informational'
@@ -255,6 +278,7 @@ def register():
     check('M3 lock1 evaluated before runtime inputs', m3_gate_order)
     check('M4 all scripts pass bash -n', m4_bash_n)
     check('M4 mtd1-only target + blacklist', m4_blacklist)
+    check('All scripts pure LF + trailing NL', scripts_pure_lf)
 
 
 def main(argv):
