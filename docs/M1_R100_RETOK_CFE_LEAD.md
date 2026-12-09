@@ -40,3 +40,19 @@ cferam.dis（1.47MB 二进制的反汇编）在 0x10a36d4~0x10a378c 有一张表
 ## 四、红线
 
 纯静态，未写任何硬件、未加载 M2、未碰 Flash。
+
+## 二、第 101 轮新增：scp 失败形态变化 + 接口计数
+
+13MB scp -O 测试：
+- rc=1，错误从早期 "Connection timed out" 变为 "Connection reset / Broken pipe"
+- eth0 /proc/net/dev: RX 51337 包, TX 56812 包（接口层面在大量收发）
+- 但 retok=279 远小于 RX 计数；ri=44 wi=44（比早期 57 换了位置），ri_stall=278
+- ridx_push=1 ridx_head=0129（READ INDEX 只推过 1 次）
+
+解读：接口 MAC 层在收发，但驱动的 NAPI 描述路径（retok）拿不到持续投递。
+"Connection reset" 比 "timeout" 更像是连接在建立/传输中被重置，
+具体原因需 dmesg debug 打开后的实时采样（本轮采样时 debug 已复位，未抓到）。
+
+结论不变：根因仍是 CFE/mainline 跨固件世界；此数据作为环境佐证归档。
+未做重复盲测（重试须带新信息）。
+
