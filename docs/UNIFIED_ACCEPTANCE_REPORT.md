@@ -129,3 +129,18 @@ core0+0x800 是 doorbell）。
 结论：静态线索要么已证伪、要么证据薄弱、要么需硬件实验确认。
 路线 A' 的边际产出趋零；M1 闭环需要路线 B（需用户批准写 TX）或原厂未公开资料。
 AI 侧纯静态分析已达极限，如实报告，不虚构进展。
+
+
+---
+
+## 十一、第 107-109 轮：Runner 初始化根因 + 可证伪驱动 bug
+
+Runner 初始化根因（强）：bcmbca_xrdp_rnr_bringup() 零调用、microcode_loader.c 不在 Makefile、
+INST 实测微码非我们的。fw_binary_0 从 rdpa.ko 提取并验证（bswap 与 INST expect 完全一致），
+二进制未入库（红线）。
+
+新可证伪 bug（第 109 轮，指令级）：rdp_recycle_buf_to_feed 每次归还都写
+[x19+2018] shadow write_idx（76c74），而驱动完全漏写，只写了每128次的 feed[+6]。
+若 Runner 用 shadow 判断新 buffer，这就是冻结根因。待 v1.0.24 补写验证（红线内驱动侧）。
+
+状态：候选修复就绪，均需硬件写验证；未获授权前不执行。
