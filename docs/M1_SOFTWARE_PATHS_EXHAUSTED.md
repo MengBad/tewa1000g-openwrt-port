@@ -139,3 +139,23 @@ Channel 2: WiFi TCP 3333 = JTAG remote_bitbang (GPIO0/1/6/3).
 
 **停止一切软件尝试。需要用户重新连接 GPIO4(RX←光猫TX)/GPIO5(TX→光猫RX)/GND。**
 接好后 power cycle 抓 COM3，应能看到 CFE 启动日志。
+
+## 十三、第 88 轮：ESP32 打开 COM3 会重启（已修脚本），但 UART 仍全 NUL
+
+新发现：ESP32-C3 (CDCOnBoot=cdc) 在每次打开 COM3 时会重启并打印
+`=== ESP32-C3 DUAL CHANNEL ===` 启动串，随后 WiFi 连上打印 `[wifi] CONNECTED IP=...`。
+启动脚本原来打开 COM3 只等 2 秒就 power cycle，此时 ESP32 可能还在重启，
+UART 桥未就绪 → 错过光猫 CFE 1 秒窗口。
+
+已修：脚本现在等 `CONNECTED IP` 出现（实测 `ESP32 bridge ready @2.0s`）
+再 power cycle。但结果仍是 `no CFE`，串口日志 45,960 字节**全是 NUL**（非零字节 0）。
+
+对照证据：
+- ESP32 固件正确（esp32_dual.ino，CONNECTED 行就是它第 735 行）
+- COM3/115200 正确，等待后桥就绪
+- 插座 power cycle 正常（7.6s，状态 ON）
+- 光猫在线（SSH/ping）
+- power cycle 后 COM3 全 NUL（0x00）
+
+结论：软件与供电全对，问题在 GPIO4(RX←光猫TX)/GPIO5(TX→光猫RX)/GND 的物理连接。
+需在用户动 JTAG 焊点后重新焊接/连接这三根 UART 线。

@@ -87,7 +87,20 @@ time.sleep(1)
 _port = 'COM3'
 P('  serial port (ESP32 bridge to ONT): %s' % _port)
 ser = serial.Serial(_port, 115200, timeout=0.01); ser.dtr = False; ser.rts = False
-time.sleep(2); ser.reset_input_buffer()
+# ESP32-C3 (CDCOnBoot=cdc) REBOOTS when COM3 is opened.  Its USB-CDC
+# startup prints '=== ESP32-C3 DUAL CHANNEL ===' then later '[wifi] CONNECTED'.
+# Wait for that full boot so the UART bridge is live BEFORE we power-cycle
+# the ONT -- otherwise the CFE 1s window is missed while ESP32 reboots.
+_t0 = time.time(); _boot = bytearray()
+while time.time() - _t0 < 25:
+    time.sleep(0.2)
+    _d = ser.read(8192)
+    if _d: _boot.extend(_d)
+    if b'CONNECTED IP' in bytes(_boot):
+        P('  ESP32 bridge ready @%.1fs' % (time.time()-_t0)); break
+else:
+    P('  WARN: ESP32 CONNECTED not seen in 25s, continuing anyway')
+time.sleep(0.5); ser.reset_input_buffer()
 buf = bytearray(); stop = [False]; slk = threading.Lock()
 def rd():
     while not stop[0]:
