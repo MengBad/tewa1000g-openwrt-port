@@ -17,7 +17,7 @@
 | 里程碑 | 状态 | 证据 |
 |---|---|---|
 | M1 eth0 13MB | ❌ 未闭环 | 见 §3 |
-| M2 Runner 微码 | ✅ 编译验证 | bcm6856_gpon_runner.c 1315 行；.ko 144,920 B aarch64 |
+| M2 Runner 微码 | ✅ 编译验证(r2) | src 1315 行；.ko 148,840 B aarch64 BuildID 0e33f35e；含 ERR_PTR/复位门符号 |
 | M3 PLOAM/OMCI | ✅ 交付 | 6 个 .c；166 断言全绿；rx_only 三重锁 |
 | M4 安装脚本 | ✅ 交付 | 6 个 .sh；bash -n 6/6；mtd1 专属 + 黑名单 |
 
@@ -131,3 +131,16 @@ scp 13MB -> 设备 ; dmesg | grep RINGHDR
 1. M1 闭环（13MB 通关）—— 卡在串口硬件
 2. 若 RINGHDR 假设成立，还需一次编译+上机验证 13MB
 3. 之后才能 ubiformat mtd1 + CFE 切槽 + 冷启
+
+---
+
+## 八、第 72 轮更新
+
+- M2 r2 **真正编译通过**（c754bbe）：.ko 144,920 → 148,840 B，含新增符号；
+  此前几轮所谓编译验证用的是 build_dir 缓存旧产物，本轮抓到并修复。
+- 修复 M2 源码格式串断裂（rnr_map 的 \n 写成真实换行），这是此前从未编译
+  暴露的 bug；修后 odd-quote=0，编译 rc=0。
+- 验收门抓到 M2 源码 CRLF 并已修回 LF（工作树问题，git 版本本就正确）。
+- 光猫 192.168.1.1 在线但运行旧镜像（RINGHDR=0），驱动内建；
+  SSH(系统 ssh)可用，但 telnet 拒绝、paramiko key 不匹配、无 USB 串口。
+  **无法加载 v1.0.21，M1 仍卡在串口硬件。**
