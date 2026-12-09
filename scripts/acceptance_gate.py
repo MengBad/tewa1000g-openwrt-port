@@ -70,6 +70,33 @@ def m1_dts_widened():
     return widened, ('rnr-core0 = 128 KiB' if widened else 'still 4 KiB')
 
 
+def m1_patch_hunk_counts():
+    import re as _re
+    bad = []
+    for f in ('0004-arm64-dts-bcmbca-add-tewa-1000g.patch',
+              '0006-bcm6856-xrdp-eth-diagnostic-driver.patch'):
+        p = os.path.join(ROOT, 'mainline_6.12_patches', f)
+        lines = open(p, encoding='utf-8', errors='replace').read().split(chr(10))
+        for i, l in enumerate(lines):
+            m = _re.match(r'@@ -[0-9]+,[0-9]+ [+]?([0-9]+),([0-9]+) @@', l)
+            if not m:
+                continue
+            declared = int(m.group(2))
+            cnt = 0
+            for j in range(i + 1, len(lines)):
+                x = lines[j]
+                if x.startswith('@@ ') or x.startswith('diff --git'):
+                    break
+                if x.startswith('+++') or x.startswith('---'):
+                    break
+                if x.startswith(('+', '-', ' ', chr(92))):
+                    cnt += 1
+                else:
+                    break
+            if cnt != declared:
+                bad.append(f + ' line ' + str(i+1) + ' (' + str(declared) + '!=' + str(cnt) + ')')
+    return not bad, 'all hunks consistent' if not bad else '; '.join(bad)
+
 def m1_patches_lf():
     bad = []
     for f in ('0004-arm64-dts-bcmbca-add-tewa-1000g.patch',
@@ -471,6 +498,7 @@ def register():
     check('M1 patch carries v1.0.18', m1_patch_version)
     check('M1 DTS rnr-core0 widened to 128 KiB', m1_dts_widened)
     check('M1 patches pure LF + trailing NL', m1_patches_lf)
+    check('M1 patch hunk counts match', m1_patch_hunk_counts)
     check('M1 no PON register access', m1_no_pon_registers)
     check('M1 no flash operations', m1_no_flash_ops)
     check('M1 evidence logs tracked', m1_logs_tracked)

@@ -67,6 +67,7 @@ def main():
             break
     print()
 
+    m1dts = os.path.join(ROOT, 'mainline_6.12_patches/0004-arm64-dts-bcmbca-add-tewa-1000g.patch')
     m2 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
     m4 = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
     m3 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/Makefile')
@@ -77,6 +78,9 @@ def main():
     m4lib = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
 
     results = [
+        case('M1 hunk count', m1dts,
+             lambda s: s.replace('@@ -0,0 +1,417 @@', '@@ -0,0 +1,418 @@'),
+             'hunk counts'),
         case('ERR_PTR guard', m2,
              lambda s: s.replace(
                  'if (IS_ERR(g_gpon) || IS_ERR(g_wan) || !g_gpon || !g_wan) {',
