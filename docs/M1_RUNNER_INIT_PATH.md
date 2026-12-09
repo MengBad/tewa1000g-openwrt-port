@@ -198,3 +198,25 @@ U-Boot 判据对齐（valid-bit + no-refill）。
 Runner 微码加载需 assert reset（会让 eth0 停机），是本轮唯一未试的实质路径。
 
 红线：本轮驱动改动 + RAM 镜像测试，未碰 TX/Flash/mtd0/mtd2。
+
+
+## 十四、第 116 轮：scp 稳定触发 eth0 死锁（可复现），诊断探针来不及打印
+
+尝试用驱动内建的 v0.18.1 拒绝原因诊断（done=0 且 GRPKT 涨时打印
+每个 valid 槽被哪个判据拒绝：PADDR0/BADPLEN/RESTED/RESOLVE?）：
+- 开 xrdp_debug=1
+- 跑 13MB scp 触发
+- 结果：设备 PING_FAIL、SSH 超时（eth0 死锁），PROBE 输出没来得及落盘
+
+重要结论：
+1. **13MB scp 稳定触发 eth0 死锁，可复现**（v1.0.23/1.0.24/1.0.25 都这样）
+2. 死锁速度极快，来不及读 dmesg
+3. 驱动侧已有 NAPI（1ms hrtimer + budget 256），不是调度不足
+
+这提示：死锁可能是硬件/微码层面（Runner 停止投递 + ring 状态卡死），
+不是驱动判据问题——与"Runner 微码从未初始化"根因一致。
+
+下一步若继续：需要把诊断输出改到串口（不死锁前可见），
+或改用串口抓 CFE/内核早期日志。但串口桥当前不稳定（ESP32）。
+
+红线：本轮只读诊断 + 驱动调试参数，未写 Flash/TX。
