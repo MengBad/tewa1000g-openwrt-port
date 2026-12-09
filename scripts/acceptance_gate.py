@@ -128,6 +128,43 @@ def m3_rxonly_lock():
     return has, 'compile-time lock present' if has else 'lock missing'
 
 
+def m3_no_allow_tx_define():
+    """Lock 1 only holds if nothing ever defines GPON_ALLOW_TX.
+
+    Check build files only -- comments mention the macro by name, so a bare
+    grep would false-positive.  A real define looks like -DGPON_ALLOW_TX.
+    """
+    hits = []
+    for mk in ('Makefile', 'tests/Makefile', 'src/Makefile'):
+        p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam', mk)
+        if not os.path.isfile(p):
+            continue
+        for i, l in enumerate(open(p, encoding='utf-8', errors='replace'), 1):
+            code = l.split('#', 1)[0]          # drop whole-line/extra comments
+            if 'DGPON_ALLOW_TX' in code:
+                hits.append('%s:%d' % (mk, i))
+    return not hits, 'never defined' if not hits else 'FOUND: ' + ','.join(hits)
+
+
+def m3_gate_order():
+    """Lock 1 must be the first test in gpon_tx_gate_eval, before any
+    runtime input is consulted -- otherwise a forged file or token could
+    reach the upstream path in a GPON_ALLOW_TX build."""
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_util.c')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    i = s.find('enum gpon_tx_verdict gpon_tx_gate_eval')
+    if i < 0:
+        return False, 'function not found'
+    body = s[i:i + 700]
+    first = -1
+    for key in ('GPON_TX_COMPILED_IN', 'mode_tx', 'cli_ack', 'auth_file'):
+        j = body.find(key)
+        if j >= 0 and (first < 0 or j < first):
+            first = j
+            first_key = key
+    return first_key == 'GPON_TX_COMPILED_IN', 'first test = %s' % first_key
+
+
 # ---- M4 ----
 def m4_bash_n():
     d = os.path.join(ROOT, 'scripts/community_install')
@@ -166,6 +203,8 @@ def register():
     check('M2 Runner reset gate present', m2_reset_gate)
     check('M3 brace balance (5 files)', m3_brace)
     check('M3 rx_only compile-time lock', m3_rxonly_lock)
+    check('M3 GPON_ALLOW_TX never defined', m3_no_allow_tx_define)
+    check('M3 lock1 evaluated before runtime inputs', m3_gate_order)
     check('M4 all scripts pass bash -n', m4_bash_n)
     check('M4 mtd1-only target + blacklist', m4_blacklist)
 
