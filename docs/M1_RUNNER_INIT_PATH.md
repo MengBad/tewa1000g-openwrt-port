@@ -64,3 +64,24 @@ microcode_loader.c 依赖 extern rnr_fw_core0[8192]（32KB 微码数据），
 ## 六、红线状态
 
 本轮纯静态分析，未写任何硬件。候选方案尚未执行。
+
+
+## 七、第 108 轮：fw_binary_0 提取与验证闭环（纯静态，不含二进制）
+
+从 rdpa.ko 提取 fw_binary_0：
+- 位置：file offset 0x203f48，8192 words x 4 = 32768 B
+- 提取命令：dd if=rdpa.ko bs=1 skip=0x203f48 count=32768
+- SHA256：d459c8c10e9d61eff42935fe...（完整数据留在 CT210，不入库——红线禁二进制）
+
+验证闭环（三重一致）：
+1. 提取的前 8 words：06800016 fc000000 fc000000 06800024 ...
+2. 经 bswap32（microcode_loader.c 的 rnr_inst_put 写法）后：
+   16008006 000000fc 000000fc 24008006 000000fc 000000fc 06f80b0a 00c03bad
+3. 与 v1.0.18 INST 探针打印的 expect 行完全一致（MATCH: True）
+
+结论：
+- fw_binary_0 提取正确、bswap 写法正确、INST expect 就是它的 bswap 形式
+- INST got（81ffc000...）与 expect 不符 -> 再次确认 0x82c10000 跑的不是我们的微码
+- 加载探针的数据源与算法已就绪，只差硬件写授权
+
+红线：二进制未入库（提取后立即删除，门 24/24），本轮纯静态。
