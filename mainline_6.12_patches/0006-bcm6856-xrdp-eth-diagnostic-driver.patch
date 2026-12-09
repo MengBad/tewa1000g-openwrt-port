@@ -1,10 +1,10 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.17
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.18
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v1.0.17 (FEED RING hand-back -- the actual 514-packet freeze fix).
+v1.0.18 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
 v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
 exactly the CFE feed ring capacity (512) plus two in flight.  That number is
@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3324 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3387 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,3324 @@
+@@ -0,0 +1,3387 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -357,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.17"
++#define DRV_VERSION "v1.0.18"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -829,6 +829,12 @@ new file mode 100644
 +	unsigned int tx_ingress;	/* descriptors published, per port 0 */
 +	unsigned int tx_last_egress;
 +	bool tx_dumped;
++	/* v1.0.18: Runner instruction SRAM.  core0's mapping was widened to
++	 * 0x20000 in the DTS precisely so this window is reachable: RNR_INST
++	 * lives at 0x82c10000, which used to sit 60 KiB past the old 4 KiB
++	 * rnr-core0 end and could therefore never be read. */
++#define RNR_INST_OFF		0x10000UL
++#define RNR_INST_WORDS_8	8
 +	void __iomem *core2;		/* RNR core2: CFE TX frame + PD ring */
 +	u32 tx_dump_b[4];		/* words of the last published PD */
 +	void *tx_buf;			/* DMA-coherent CPU-TX frame buffer */
@@ -2265,6 +2271,62 @@ new file mode 100644
 + *
 + * Read-only: readl() on priv->core0, no writes anywhere.
 + */
++/* v1.0.18: is 0x82c10000 actually running our firmware?
++ *
++ * U-Boot never loads Runner microcode: microcode_loader.c is absent from every
++ * Makefile and bcmbca_xrdp_rnr_bringup() has zero call sites; data_path_6856.c
++ * only lists 0x82c10000 in an MMU table with attribute 0xfc000000, it writes no
++ * instruction.  And the driver could never check, because rnr-core0 mapped a
++ * mere 4 KiB ending at 0x82c01000 while INST begins 60 KiB later.
++ *
++ * With the DTS now mapping 0x20000, compare the first eight words against
++ * fw_binary_0.bin.  Both byte orders are tested because we do not know whether
++ * CFE loaded the firmware the same way microcode_loader.c would have
++ * (writel(bswap32(v))):
++ *   swap_match >= 6 or raw_match >= 6 -> the firmware is ours
++ *   neither                           -> CFE loaded something else
++ *
++ * Read-only.
++ */
++static void xrdp_inst_verify(struct net_device *ndev)
++{
++	/* fw_binary_0.bin, first 8 LE32 words */
++	static const u32 fw[8] = {
++		0x06800016, 0xfc000000, 0xfc000000, 0x06800024,
++		0xfc000000, 0xfc000000, 0x0a0bf806, 0xad3bc000,
++	};
++	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
++	u32 got[8];
++	int i, swap_match = 0, raw_match = 0;
++
++	if (!priv->core0)
++		return;
++
++	for (i = 0; i < 8; i++) {
++		got[i] = readl(priv->core0 + RNR_INST_OFF + i * 4);
++		if (got[i] == (u32)__builtin_bswap32(fw[i]))
++			swap_match++;
++		if (got[i] == fw[i])
++			raw_match++;
++	}
++
++	netdev_warn(ndev,
++	    "XRDP v1.0.18 INST@82c10000 got   : %08x %08x %08x %08x %08x %08x %08x %08x\n",
++	    got[0], got[1], got[2], got[3], got[4], got[5], got[6], got[7]);
++	netdev_warn(ndev,
++	    "XRDP v1.0.18 INST@82c10000 expect: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++	    (u32)__builtin_bswap32(fw[0]), (u32)__builtin_bswap32(fw[1]),
++	    (u32)__builtin_bswap32(fw[2]), (u32)__builtin_bswap32(fw[3]),
++	    (u32)__builtin_bswap32(fw[4]), (u32)__builtin_bswap32(fw[5]),
++	    (u32)__builtin_bswap32(fw[6]), (u32)__builtin_bswap32(fw[7]));
++	netdev_warn(ndev,
++	    "XRDP v1.0.18 INST verdict: swap_match=%d/8 raw_match=%d/8 -> %s\n",
++	    swap_match, raw_match,
++	    (swap_match >= 6 || raw_match >= 6)
++		? "firmware IS ours"
++		: "firmware NOT ours -- CFE loaded something else");
++}
++
 +static void xrdp_pdfifo_dump(struct net_device *ndev)
 +{
 +	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
@@ -2332,7 +2394,7 @@ new file mode 100644
 +	wi      = le32_to_cpup((const __le32 *)(obj + ROBJ_WRITE_IDX));
 +
 +	netdev_warn(ndev,
-+	    "XRDP v1.0.17 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++	    "XRDP v1.0.18 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +	    (u32)CFE_RING_OBJ_ARR + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ,
 +	    rid, valid, entries, esz, maxf, type, mem, base, ri, wi);
 +
@@ -2348,7 +2410,7 @@ new file mode 100644
 +		u32 wi0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_WRITE_IDX));
 +
 +		netdev_warn(ndev,
-+		    "XRDP v1.0.17 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++		    "XRDP v1.0.18 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
 +	}
 +	/* v1.0.15: scan for the ring header instead of assuming where it is.
@@ -2448,7 +2510,7 @@ new file mode 100644
 +			const u8 *h = pool + off;
 +
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.17 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
++			    "XRDP v1.0.18 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
 +			    base,
 +			    be16_to_cpup((const __be16 *)(h + 0x00)),
 +			    be16_to_cpup((const __be16 *)(h + 0x02)),
@@ -2463,7 +2525,7 @@ new file mode 100644
 +			priv->feed_ok = true;
 +		} else {
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.17 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
++			    "XRDP v1.0.18 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
 +			    base, (u32)CFE_POOL_PHYS,
 +			    (u32)CFE_POOL_PHYS + (u32)CFE_POOL_SIZE);
 +		}
@@ -2479,6 +2541,7 @@ new file mode 100644
 +	napi_enable(&priv->napi);
 +	xrdp_cfe_ring_probe(ndev);
 +	xrdp_pdfifo_dump(ndev);
++	xrdp_inst_verify(ndev);
 +	xrdp_dump_state(ndev);
 +	xrdp_dump_tx_state(ndev);
 +	xrdp_tx_probe_rings(ndev);
@@ -3461,7 +3524,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.17 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.18 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
