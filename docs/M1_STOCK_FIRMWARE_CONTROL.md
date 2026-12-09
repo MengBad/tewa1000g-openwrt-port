@@ -49,3 +49,20 @@ local/device SHA256 = 1576abdfaadf58c03ea830ba16ac5256bf59453fceef9a5ea255fd1f04
 ## 五、红线
 
 全程只读观测 + scp 测试，未写 mtd0/mtd2、未 ubiformat、未切槽、未写 TX。
+
+## 六、第 106 轮补充：原厂固件只读调试面探查
+
+试图在原厂固件（唯一 eth0 正常的状态）下读 ring 状态作参照：
+- /dev/mem：Operation not permitted（原厂 4.1.51 也开 STRICT_DEVMEM）
+- /proc/bcmlog：空（0 字节）
+- debugfs：无 bcm/xrdp/rdpa 专用接口（只有 bdi/clk/memblock/ubi 等通用项）
+- ethtool / devmem 工具：不存在
+
+结论：两个固件（原厂 4.1.51 与 mainline 6.12）都没有可用的软件只读硬件调试面。
+无法在"驱动正常工作"状态下读 ring 索引作参照。
+
+这进一步说明：要定位 mainline 驱动与 CFE 微码的交互差异，
+只能靠反汇编推理 + 写探针（需编译+上机），或加载自研微码（路线 B，需批准）。
+纯 shell 层只读探查已穷尽。
+
+红线：本轮全程只读，未写任何硬件。
