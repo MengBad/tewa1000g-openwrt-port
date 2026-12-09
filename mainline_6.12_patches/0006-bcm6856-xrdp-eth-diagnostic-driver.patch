@@ -1,10 +1,10 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.20
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.21
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v1.0.20 (FEED RING hand-back -- the actual 514-packet freeze fix).
+v1.0.21 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
 v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
 exactly the CFE feed ring capacity (512) plus two in flight.  That number is
@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3467 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3508 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,3467 @@
+@@ -0,0 +1,3508 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -357,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.20"
++#define DRV_VERSION "v1.0.21"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -2744,6 +2744,45 @@ new file mode 100644
 +		: "only pre-filled empty slots; PD FIFO not the delivery path");
 +}
 +
++/* v1.0.21: READ-ONLY probe of the CPU-RX ring header.
++ *
++ * Disassembly of rdp_cpu_ring_read_idx_ddr_sync (7acc8) writes the hardware
++ * READ INDEX to ring->base[0] as 16-bit BE.  The driver's own cpuring object
++ * (ring_id 0) exposes base via ROBJ_BASE_PHYS.  This probe reads base[0..7]
++ * and mem[0..3] through the cfe_pool mapping and prints them beside retok so
++ * a single boot can settle two questions without any write:
++ *   - does base[0] look like a read index (small value, changes with retok)?
++ *   - is base distinct from mem (the 344-byte gap)?
++ *
++ * No write of any kind. Runs from the 1 s snapshot tick with xrdp_debug on.
++ */
++static void xrdp_ringhdr_readonly(struct bcm6856_xrdp_priv *priv)
++{
++	const u8 *pool;
++	u32 base, mem;
++	int i;
++
++	if (!priv->cfe_pool)
++		return;
++	pool = (const u8 *)priv->cfe_pool;
++	base = le32_to_cpup((const __le32 *)(pool + ROBJ_ARR_OFF + ROBJ_BASE_PHYS));
++	mem  = le32_to_cpup((const __le32 *)(pool + ROBJ_ARR_OFF + ROBJ_MEM_VIRT));
++	if (!base || base < CFE_POOL_PHYS ||
++	    (base - CFE_POOL_PHYS) + 16 > CFE_POOL_SIZE)
++		return;
++
++	{
++		const u8 *hdr = pool + (base - CFE_POOL_PHYS);
++		u16 be[8];
++		for (i = 0; i < 8; i++)
++			be[i] = be16_to_cpup((const __be16 *)(hdr + i * 2));
++		netdev_warn(priv->ndev,
++		    "XRDP v1.0.21 RINGHDR base=%08x mem=%08x retok=%u be16: %04x %04x %04x %04x %04x %04x %04x %04x\n",
++		    base, mem, priv->rx_retired_ok,
++		    be[0], be[1], be[2], be[3], be[4], be[5], be[6], be[7]);
++	}
++}
++
 +static void bcm6856_xrdp_hw_snap(struct bcm6856_xrdp_priv *priv)
 +{
 +	struct net_device *ndev = priv->ndev;
@@ -2800,6 +2839,8 @@ new file mode 100644
 +
 +	/* v1.0.19: PD FIFO depth, the binary test for the delivery path. */
 +	xrdp_pdfifo_depth(priv);
++	/* v1.0.21: read-only ring header / READ INDEX observation. */
++	xrdp_ringhdr_readonly(priv);
 +}
 +
 +static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
@@ -3604,7 +3645,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.20 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.21 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
