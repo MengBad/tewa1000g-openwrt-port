@@ -1,3 +1,10 @@
+# 已撤回：见 docs/M1_CORE3_RETRACTED.md
+
+> 本文结论（驱动读错核心、应改读 core3+0x2680）已被 docs/UBoot网卡问题完整档案.md:82-90 推翻。
+> core3+0x2680 在 CFE 下全为 0 且会导致 Synchronous Abort，早有修复记录改用 core0+0x800。
+> 驱动读 core0 是对的。本文保留仅作过程记录，**不要按本文实施 v1.0.21**。
+
+---
 # 重大发现：CFE 收包在 core3 的 RX_COPY_PD，驱动一直读错地方
 
 > 时间：2026-12-09

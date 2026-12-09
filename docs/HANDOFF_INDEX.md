@@ -6,6 +6,8 @@ M1 经 12 个版本排除了所有驱动侧机制，根因定位到 Runner 微�
 不把包投给 CPU。唯一有希望的方向是加载 M2 自己的微码，但那会写 TX 寄存器
 （关激光方向，属硬件写操作）。**未经用户批准不执行。**
 
+补充：一度以为应改读 core3+0x2680，已证伪并撤回；该表 CFE 下全为 0 且会 Synchronous Abort，驱动读 core0+0x800 是对的。见 docs/M1_CORE3_RETRACTED.md。
+
 详见 `docs/M1_DECISION_TX_MICROCODE.md`，两个选项：
 1. 批准加载 M2 微码（先 dry_run 验熔断，再 runner_load=1，全程 RAM）
 2. 不批准，M1 停在纯静态逆向，不写任何硬件
