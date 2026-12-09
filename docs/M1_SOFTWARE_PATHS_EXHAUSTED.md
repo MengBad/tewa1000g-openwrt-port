@@ -62,3 +62,16 @@ scp 13mb.bin root@192.168.1.1:/tmp/ ; dmesg | grep RINGHDR
   no-map 区对内核不可见，kcore 也读不到。
 
 结论不变：v1.0.21 必须有物理串口。
+
+## 七、第 79 轮：COM3 重新出现但仍是 ESP32，不可用
+
+本轮 COM3 从消失变为重新枚举（状态 OK），但核对 VID/PID 仍是
+USB\VID_303A&PID_1001 (ESP32-S3)，读取 8 秒输出仍是
+[wifi] CONNECTED ... JTAG TCP: remote_bitbang ...
+不是光猫串口。
+
+按工作准则（跑脚本前核设备身份），不把它当光猫串口用——否则会重演
+前几轮在 ESP32 串口上抓 CFE 的白跑。
+
+历史成功启动（v1.0.18/19/20）也用 COM3，说明那时 COM3 插的是光猫
+USB-TTL，后来被 ESP32 替换。需要用户明确插回光猫串口并告知端口。
