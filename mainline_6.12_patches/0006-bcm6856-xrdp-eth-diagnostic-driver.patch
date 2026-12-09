@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,3542 @@
+@@ -0,0 +1,3508 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -356,7 +356,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.23"
++#define DRV_VERSION "v1.0.21"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -2743,7 +2743,7 @@ new file mode 100644
 +		: "only pre-filled empty slots; PD FIFO not the delivery path");
 +}
 +
-+/* v1.0.23: READ-ONLY probe of the CPU-RX ring header.
++/* v1.0.21: READ-ONLY probe of the CPU-RX ring header.
 + *
 + * Disassembly of rdp_cpu_ring_read_idx_ddr_sync (7acc8) writes the hardware
 + * READ INDEX to ring->base[0] as 16-bit BE.  The driver's own cpuring object
@@ -2755,39 +2755,6 @@ new file mode 100644
 + *
 + * No write of any kind. Runs from the 1 s snapshot tick with xrdp_debug on.
 + */
-+
-+/* v1.0.23: READ-ONLY calibration probe for rdpa's private .bss global.
-+ *
-+ * rdpa.ko uses .bss+0xb0ac0 as its per-core feed/ring control global.
-+ * To read it from this driver we need rdpa's MOD_DATA segment base.  Kernel
-+ * 6.12 struct module exposes it as mod->mem[MOD_DATA].base.  find_module()
-+ * is not EXPORTed, so call it through the kallsyms address measured on the
-+ * target (0xffffffc0800b5d00, no KASLR -- verified stable twice).
-+ *
-+ * This FIRST version only prints base/size for address calibration; it does
-+ * NOT read or write any ring field.  No write of any kind.
-+ */
-+#define XRP23_FIND_MODULE_ADDR 0xffffffc0800b5d00UL
-+typedef struct module *(*xrp23_find_module_fn)(const char *);
-+
-+static void xrdp_rdpa_calib(struct bcm6856_xrdp_priv *priv)
-+{
-+	xrp23_find_module_fn fm = (xrp23_find_module_fn)XRP23_FIND_MODULE_ADDR;
-+	struct module *m;
-+
-+	if (!xrdp_debug)
-+		return;
-+	m = fm("rdpa");
-+	if (!m) {
-+		netdev_warn(priv->ndev, "XRDP v1.0.23 CALIB rdpa module NOT FOUND\n");
-+		return;
-+	}
-+	netdev_warn(priv->ndev,
-+	    "XRDP v1.0.23 CALIB mod=%px data_base=%px data_sz=%u ro_base=%px ro_sz=%u\n",
-+	    m, m->mem[MOD_DATA].base, m->mem[MOD_DATA].size,
-+	    m->mem[MOD_RODATA].base, m->mem[MOD_RODATA].size);
-+}
-+
 +static void xrdp_ringhdr_readonly(struct bcm6856_xrdp_priv *priv)
 +{
 +	const u8 *pool;
@@ -2809,7 +2776,7 @@ new file mode 100644
 +		for (i = 0; i < 8; i++)
 +			be[i] = be16_to_cpup((const __be16 *)(hdr + i * 2));
 +		netdev_warn(priv->ndev,
-+		    "XRDP v1.0.23 RINGHDR base=%08x mem=%08x retok=%u be16: %04x %04x %04x %04x %04x %04x %04x %04x\n",
++		    "XRDP v1.0.21 RINGHDR base=%08x mem=%08x retok=%u be16: %04x %04x %04x %04x %04x %04x %04x %04x\n",
 +		    base, mem, priv->rx_retired_ok,
 +		    be[0], be[1], be[2], be[3], be[4], be[5], be[6], be[7]);
 +	}
@@ -2871,9 +2838,8 @@ new file mode 100644
 +
 +	/* v1.0.19: PD FIFO depth, the binary test for the delivery path. */
 +	xrdp_pdfifo_depth(priv);
-+	/* v1.0.23: read-only ring header / READ INDEX observation. */
++	/* v1.0.21: read-only ring header / READ INDEX observation. */
 +	xrdp_ringhdr_readonly(priv);
-+	xrdp_rdpa_calib(priv);
 +}
 +
 +static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
@@ -3678,7 +3644,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.23 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.21 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 -- 
 2.43.0

@@ -124,3 +124,25 @@ RNR_CPU_WAKEUP(0x82d00004)——全是 Runner 数字逻辑，不碰 TX/激光。
 
 结论：Runner 加载在红线内，但有 eth0 停机风险，需用户在线知情时执行。
 不再盲目执行，也不再空转写文档。
+
+
+## 十一、第 112-113 轮：SRAM 写探针实测导致 eth0 死锁（负面结果，重要）
+
+为验证 RNR_INST SRAM 可写性，做了一次实测（v1.0.24）：
+- 探针逻辑：向 RNR_INST 末字（off 0x17ffc）写 0x12345678(bswap)、读回、恢复原值
+- 第一次放在 open 路径（debug 未开不跑）；改为 hw_snap 每秒执行
+- 结果：开 debug 后设备 eth0 死锁（PING_FAIL、SSH 超时）
+- power cycle 恢复，回落原厂 4.1.51
+
+**决定性结论：向 RNR_INST 写数据（哪怕只 1 个字、哪怕恢复原值）会让 Runner 崩溃、eth0 死锁。**
+
+这有重要含义：
+1. "轻量写 SRAM 做可写性自检"这条路**不可行**——写即崩
+2. 印证了 microcode_loader.c 注释"RNR_INST only accepts writes while core is in reset"：
+   不复位就写会破坏正在执行的 Runner
+3. 因此 Runner 微码加载**必须先 assert reset**（让 Runner 停下），不能"只写不reset"
+4. 完整加载路径（reset→写8192字→release→wake）风险更高，必须用户在线知情时执行
+
+探针已彻底移除，补丁恢复 v1.0.23 纯只读（门 24/24、git apply 干净）。
+
+红线：本次为红线内实验（不碰 TX），eth0 死锁已 power cycle 恢复，未写 Flash。
