@@ -123,6 +123,47 @@ def m2_no_tx_light():
     return n == 0 and auto == 0, 'tx_light=%d autoload=%d' % (n, auto)
 
 
+def m2_killswitch_first():
+    """The laser kill-switch must execute before any other hardware work,
+    regardless of module parameters.
+
+    In probe the order is: killswitch_assert() -> gem_netdev_register() ->
+    dbgfs_init() -> (only if runner_load) runner_bringup().  If that order ever
+    inverted, a mis-set parameter could reach SRAM with the laser still live.
+    Also requires a re-verify after the SRAM traffic, and all parameters
+    read-only (0444) so nothing can be flipped at runtime.
+    """
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
+    s = open(p, encoding='utf-8', errors='replace').read()
+
+    i = s.find('probe(')
+    first_ks = s.find('killswitch_assert()', s.find('static int gpon_runner_probe'))
+    gem = s.find('gem_netdev_register(&pdev->dev)', first_ks)
+    bring = s.find('runner_bringup(&pdev->dev)', first_ks)
+    problems = []
+    if first_ks < 0 or gem < 0 or bring < 0:
+        problems.append('probe sequence not found')
+    elif not (first_ks < gem < bring):
+        problems.append('killswitch not before bringup')
+    # The post-SRAM re-verify must live inside runner_bringup; a global count
+    # stays high even if that one call is deleted, because probe and debugfs
+    # both call it too.
+    bs = s.find('static int runner_bringup(struct device *dev)')
+    be = s.find(chr(10) + '}', s.find('return first_err;', bs)) if bs > 0 else -1
+    bringup = s[bs:be if be > bs else bs + 6000] if bs > 0 else ''
+    if 'killswitch_assert()' not in bringup:
+        problems.append('post-SRAM re-verify missing')
+    if s.count('killswitch_assert()') < 3:
+        problems.append('verifies too few')
+    # all module_param entries must be 0444
+    params = re.findall(r'module_param\([^,]+,\s*\w+,\s*(\d+)\)', s)
+    if not params or any(x != '0444' for x in params):
+        problems.append('param writable')
+    return not problems, ('killswitch first, %d verifies, %d params 0444'
+                          % (s.count('killswitch_assert()'), len(params))) \
+        if not problems else ','.join(problems)
+
+
 def m2_ioremap_errptr_safe():
     """devm_ioremap() returns ERR_PTR on failure, not NULL.
 
@@ -437,6 +478,7 @@ def register():
     check('M2 zero TX-light path, no AUTOLOAD', m2_no_tx_light)
     check('M2 Runner reset gate present', m2_reset_gate)
     check('M2 every ioremap guards ERR_PTR', m2_ioremap_errptr_safe)
+    check('M2 killswitch runs before SRAM', m2_killswitch_first)
     check('M3 brace balance (5 files)', m3_brace)
     check('M3 rx_only compile-time lock', m3_rxonly_lock)
     check('M3 GPON_ALLOW_TX never defined', m3_no_allow_tx_define)
