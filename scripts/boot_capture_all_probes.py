@@ -107,13 +107,20 @@ try:
     P('[POWER] cycle')
     subprocess.run([sys.executable, r'D:\UserData\666\vmwork\mijia_plug.py',
                     'cycle', '--delay', '6'], capture_output=True, timeout=90)
-    t0 = time.time(); marked = 0; got = False
+    # v1.0.21 fix: mijia_plug.py cycle is blocking -- by the time it returns,
+    # CFE may already have autobooted past the 'Press ty' window. spam 'ty'
+    # continuously for the first 20 s so the interrupt lands regardless of
+    # when CFE opens its window; stop once we see the prompt.
+    t0 = time.time(); marked = 0; got = False; last_ty = 0.0
     while time.time() - t0 < 180:
+        now = time.time()
         c = cur(); cnt = c.count("Press 'ty'") + c.count('Press ty')
         if cnt > marked:
-            marked = cnt; send(b'ty'); P('  ty#%d @%.1f' % (marked, time.time()-t0))
+            marked = cnt; P('  prompt seen #%d @%.1f' % (marked, now-t0))
         if 'CFE>' in c and "Press 'ty'" not in c[-500:]:
-            got = True; P('  CFE @%.1f' % (time.time()-t0)); break
+            got = True; P('  CFE @%.1f' % (now-t0)); break
+        if now - t0 < 20 and now - last_ty >= 0.15:
+            send(b'ty'); last_ty = now
         time.sleep(0.02)
     if not got: raise RuntimeError('no CFE')
     time.sleep(0.4); send(b'\r\n'); time.sleep(0.6)
