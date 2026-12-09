@@ -56,3 +56,16 @@ ack/base[0]/MMIO +0x0C）都无法改变 Runner 的行为——因为那是微�
 
 全程未写 mtd0/mtd2、未 ubiformat、未切槽、未冷启、未写 TX 寄存器。
 v1.0.21 镜像在 RAM 运行。
+
+## 六、第 95 轮：路线 B 的红线边界精确确认
+
+核对 M2 加载器 bcm6856_gpon_runner.c：
+- killswitch_assert() 是 probe() 第一个硬件写，**不受 dry_run 门控**
+- 即使 dry_run=1，也会写 6 个 TX/激光寄存器：
+  WAN_FORCE_LBE, GPON_TEN(0x82db0004), WAN_GEARBOX_0,
+  WAN_EARLY_TXEN, GPON_MISCAC2, WAN_MISC_2/3
+- 这些是"关激光"方向写，但仍是 TX 寄存器写 -> 属红线
+
+**结论：路线 B 的任何执行（含 dry_run）都需用户明确批准。**
+"dry_run 只跳过 SRAM"不代表"不碰 TX"——它恰恰先写死激光熔断。
+未获批准前，M1 停在路线 A（纯静态逆向），不加载 M2。
