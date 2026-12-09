@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3195 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3244 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,3195 @@
+@@ -0,0 +1,3244 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -2286,43 +2286,92 @@ new file mode 100644
 +		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
 +	}
 +	/* v1.0.15: scan for the ring header instead of assuming where it is.
++
 +	 *
-+	 * Two facts from the v1.0.12 probe kill the earlier base+0x158 guess:
-+	 *   feed ring mem-base = 0x168 = 360
-+	 *   CPU RX    mem-base = 0x158 = 344   <- not constant, so not one layout
-+	 *   base+0x0C reads 0x0800 (=maxf=2048), while a rdpa header would show
-+	 *   num_entries = 0x0200 for a 512-entry feed ring.
-+	 * So search: dump mem-0x200..mem and flag any BE16 equal to entries.
++
++	 * The base+0x158 guess died: mem-base is 360 for the feed ring but 344 for
++
++	 * CPU RX (not one layout), and base+0x0C reads 0x0800 where a raw rdpa
++
++	 * header would show num_entries=0x0200 for a 512-entry ring.
++
++	 *
++
++	 * Do NOT scan for num_entries alone. The one header we can read (the feed
++
++	 * ring at its base) contains neither 0x0200 nor 0x0400, yet 0x0800>>2==512,
++
++	 * so entries may be encoded raw, or shifted, or absent from MMIO entirely.
++
++	 * Three readings of the same word are all consistent with the data we have,
++
++	 * and static analysis cannot pick one. So dump the window verbatim and let
++
++	 * the hardware decide; flag candidates only as hints, never as proof.
++
++	 *
++
++	 * Window: mem-0x200 .. mem, 16 bytes per line, three BE16 samples each,
++
++	 * plus the raw LE32 at +0 so the operator can reinterpret offline.
++
 +	 */
++
 +	{
++
 +		u32 mem_off = 0x0127e4c0u - (u32)CFE_POOL_PHYS;
-+		/* want must be the CPU RX ring's own count (1024), NOT the feed
-+		 * ring's "entries" local (512) -- this block sits inside the feed
-+		 * object's scope, so reusing that variable would search for the
-+		 * wrong value and produce a meaningless result. */
-+		u32 want = 1024;
-+		int i; u32 hit = 0;
++
++		int i; u32 cand = 0;
++
++		const u32 want_raw = 1024u;        /* num_entries as-is            */
++
++		const u32 want_shl2 = 1024u << 2;  /* if stored value>>2 == entries */
++
++		const u32 want_shl6 = 1024u << 6;  /* the (entries+31)>>6 form      */
 +
 +		if (mem_off > 0x200 && mem_off + 16 <= (u32)CFE_POOL_SIZE) {
++
 +			for (i = -0x200; i < 0; i += 16) {
++
 +				const u8 *w = pool + mem_off + i;
++
 +				u16 a = be16_to_cpup((const __be16 *)(w + 0));
++
 +				u16 b = be16_to_cpup((const __be16 *)(w + 4));
++
 +				u16 c = be16_to_cpup((const __be16 *)(w + 12));
 +
-+				netdev_warn(ndev, "XRDP v1.0.15 SCAN mem%+d: %04x %04x %04x\n",
-+					    i, a, b, c);
++				u32 le = le32_to_cpup((const __le32 *)(w + 0));
 +
-+				if ((u32)a == want || (u32)b == want || (u32)c == want) {
-+					netdev_warn(ndev, "XRDP v1.0.15 HIT entries=%u at mem%+d\n",
-+						    want, i);
-+					hit++;
-+				}
++				netdev_warn(ndev,
++
++				    "XRDP v1.0.15 SCAN mem%+04d: be16 %04x %04x %04x  le32 %08x\n",
++
++				    i, a, b, c, le);
++
++				if ((u32)a == want_raw || (u32)b == want_raw || (u32)c == want_raw ||
++
++				    (u32)a == want_shl2 || (u32)b == want_shl2 ||
++
++				    (u32)c == want_shl2 || (u32)a == want_shl6 ||
++
++				    (u32)b == want_shl6 || (u32)c == want_shl6)
++
++					cand++;
++
 +			}
-+			netdev_warn(ndev, "XRDP v1.0.15 SCAN done entries=%u hits=%u\n",
-+				    want, hit);
++
++			netdev_warn(ndev,
++
++			    "XRDP v1.0.15 SCAN done entries=%u candidates=%u (hints only)\n",
++
++			    want_raw, cand);
++
 +		}
++
 +	}
++
++
 +
 +	/* If the object looks sane, dump the feed ring header words so the
 +	 * +0x00/+0x02/+0x06/+0x08/+0x0C layout can be confirmed on real HW. */
