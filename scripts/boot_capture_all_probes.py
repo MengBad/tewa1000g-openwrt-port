@@ -10,7 +10,7 @@ v1.0.18 folds every probe that preceded it, so a single boot answers:
 Then it runs the 13 MB transfer and prints the HWSNAP line.
 Writes nothing to flash.
 """
-import serial, time, sys, threading, os, socket, struct, subprocess
+import serial, time, sys, threading, os, socket, struct, subprocess, re
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 ROOT = r'D:\UserData\666\mainline_6.12\openwrt_initramfs'
@@ -82,7 +82,30 @@ state = {'stop': False}
 threading.Thread(target=listener, args=(state,), daemon=True).start()
 time.sleep(1)
 
-ser = serial.Serial('COM3', 115200, timeout=0.01); ser.dtr = False; ser.rts = False
+# v1.0.21: discover the ONT serial instead of hardcoding COM3.  COM3 has
+# been an ESP32-S3 (VID 303A) JTAG bridge; using it silently misses CFE.
+import serial.tools.list_ports
+ESP32_VID = '303A'
+def find_ont_port():
+    for cand in serial.tools.list_ports.comports():
+        m = re.search(r'VID[_:]([0-9A-Fa-f]{4})|VID:PID=([0-9A-Fa-f]{4})', cand.hwid or '')
+        vid = ((m.group(1) or m.group(2)) if m else '').upper()
+        if not vid:
+            P('  skip %s: no USB VID (onboard serial)' % cand.device)
+            continue
+        if not cand.hwid.upper().startswith('USB'):
+            P('  skip %s: not a USB adapter' % cand.device)
+            continue
+        if vid == ESP32_VID:
+            P('  skip %s: ESP32 JTAG bridge' % cand.device)
+            continue
+        return cand.device
+    return None
+_port = find_ont_port()
+if not _port:
+    raise RuntimeError('no ONT serial found (only ESP32/no USB-serial) -- plug the USB-TTL adapter')
+P('  serial port: %s' % _port)
+ser = serial.Serial(_port, 115200, timeout=0.01); ser.dtr = False; ser.rts = False
 time.sleep(2); ser.reset_input_buffer()
 buf = bytearray(); stop = [False]; slk = threading.Lock()
 def rd():
