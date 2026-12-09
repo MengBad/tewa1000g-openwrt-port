@@ -1,6 +1,13 @@
 # 项目交接索引
 
-## 置顶：M1 需要用户决策
+## 置顶：当前状态见 docs/ACCEPTANCE_REPORT_R69.md
+
+M1 卡在硬件串口：光猫 USB-TTL 不在本机（COM3 是 ESP32-S3，状态 Unknown）。
+插回串口后跑 scripts/boot_capture_all_probes.py 即可继续。
+
+---
+
+## M1 微码加载决策（待批准，暂缓）
 
 M1 经 12 个版本排除了所有驱动侧机制，根因定位到 Runner 微码（CFE 的）
 不把包投给 CPU。唯一有希望的方向是加载 M2 自己的微码，但那会写 TX 寄存器
