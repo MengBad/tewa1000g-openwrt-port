@@ -14,10 +14,10 @@ import serial, time, sys, threading, os, socket, struct, subprocess
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
 ROOT = r'D:\UserData\666\mainline_6.12\openwrt_initramfs'
-IMAGE = 'Image.v120'
+IMAGE = 'Image.v121'
 DTB = 'bcm6856-tewa-1000g.dtb'
 UBOOT = 'u-boot-512M-0x10000000.bin'
-UBI = os.path.join(ROOT, 'squashfs.ubi.bin.v120')
+UBI = os.path.join(ROOT, 'squashfs.ubi.bin.v121')
 HOST = '192.168.1.2'
 LOG = r'D:\UserData\666\m1_v118_all_probes.log'
 
