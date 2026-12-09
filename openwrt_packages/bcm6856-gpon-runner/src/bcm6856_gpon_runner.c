@@ -336,6 +336,31 @@ static void __iomem *g_mem[RNR_CORES];
 static void __iomem *g_gpon;
 static void __iomem *g_wan;
 static struct device *g_dev;
+
+/* v1.1.0: devm_ioremap() returns ERR_PTR on failure, not NULL.  Every mapping
+ * in this module used to test only for NULL, which is the exact shape of the
+ * v0.10 eth0 bug (dereferenced ERR_PTR, Oopsed at 0x26fa).  One helper so no
+ * call site can get it wrong again: on failure it stores NULL and returns the
+ * errno, so callers keep their simple null test.
+ */
+static int rnr_map(void __iomem **out, unsigned long phys, unsigned long len)
+{
+	*out = devm_ioremap(g_dev, phys, len);
+	if (IS_ERR(*out)) {
+		int e = PTR_ERR(*out);
+
+		*out = NULL;
+		pr_err("ioremap %08lx+%lx failed (%d)
+", phys, len, e);
+		return e;
+	}
+	if (!*out) {
+		pr_err("ioremap %08lx+%lx returned NULL
+", phys, len);
+		return -ENOMEM;
+	}
+	return 0;
+}
 static struct dentry *g_dbg_root;
 static struct platform_device *g_pdev;
 static struct net_device *g_pon0;
@@ -490,41 +515,46 @@ static int runner_read_fw(struct device *dev, unsigned int slot, const char *kin
 static int runner_map_core(unsigned int core)
 {
 	if (!g_inst[core]) {
-		g_inst[core] = devm_ioremap(g_dev, RNR_INST_BASE(core), RNR_INST_SIZE);
-		if (!g_inst[core]) {
-			pr_err("core %u: ioremap INST@%08lx failed\n",
+		int e = rnr_map(&g_inst[core], RNR_INST_BASE(core), RNR_INST_SIZE);
+
+		if (e) {
+			pr_err("core %u: INST@%08lx unavailable\n",
 			       core, RNR_INST_BASE(core));
-			return -ENOMEM;
+			return e;
 		}
 	}
 	if (!g_pred[core]) {
-		g_pred[core] = devm_ioremap(g_dev, RNR_PRED_BASE(core), RNR_PRED_SIZE);
-		if (!g_pred[core]) {
-			pr_err("core %u: ioremap PRED@%08lx failed\n",
+		int e = rnr_map(&g_pred[core], RNR_PRED_BASE(core), RNR_PRED_SIZE);
+
+		if (e) {
+			pr_err("core %u: PRED@%08lx unavailable\n",
 			       core, RNR_PRED_BASE(core));
-			return -ENOMEM;
+			return e;
 		}
 	}
 	if (!g_regs[core]) {
-		g_regs[core] = devm_ioremap(g_dev, RNR_REGS_BASE(core), RNR_REGS_SIZE);
-		if (!g_regs[core]) {
-			pr_err("core %u: ioremap REGS@%08lx failed\n",
+		int e = rnr_map(&g_regs[core], RNR_REGS_BASE(core), RNR_REGS_SIZE);
+
+		if (e) {
+			pr_err("core %u: REGS@%08lx unavailable\n",
 			       core, RNR_REGS_BASE(core));
-			return -ENOMEM;
+			return e;
 		}
 	}
 	if (runner_mem_init) {
 		if (!g_cntxt[core]) {
-			g_cntxt[core] = devm_ioremap(g_dev, RNR_CNTXT_BASE(core),
-						     RNR_CNTXT_SIZE);
-			if (!g_cntxt[core])
-				return -ENOMEM;
+			int e = rnr_map(&g_cntxt[core], RNR_CNTXT_BASE(core),
+					RNR_CNTXT_SIZE);
+
+			if (e)
+				return e;
 		}
 		if (!g_mem[core]) {
-			g_mem[core] = devm_ioremap(g_dev, RNR_MEM_BASE(core),
-						   RNR_MEM_SIZE);
-			if (!g_mem[core])
-				return -ENOMEM;
+			int e = rnr_map(&g_mem[core], RNR_MEM_BASE(core),
+					RNR_MEM_SIZE);
+
+			if (e)
+				return e;
 		}
 	}
 	return 0;
@@ -641,11 +671,12 @@ static void __iomem *g_qm_rst;
 static int runner_reset_assert(void)
 {
 	if (!g_qm_rst) {
-		g_qm_rst = devm_ioremap(g_dev, QM_SW_RST_CTRL_PHYS, 4);
-		if (!g_qm_rst) {
-			pr_err("QM_SW_RST_CTRL %08lx not mapped; refusing to program SRAM\n",
+		int e = rnr_map(&g_qm_rst, QM_SW_RST_CTRL_PHYS, 4);
+
+		if (e) {
+			pr_err("QM_SW_RST_CTRL %08lx unavailable; refusing to program SRAM\n",
 			       (unsigned long)QM_SW_RST_CTRL_PHYS);
-			return -ENOMEM;
+			return e;
 		}
 	}
 
@@ -1123,9 +1154,14 @@ static int gpon_runner_probe(struct platform_device *pdev)
 	g_dev = &pdev->dev;
 	pr_info("probe begin (%s)\n", DRV_VER);
 
+	/* These two mappings are what killswitch_assert() writes through, so an
+	 * ERR_PTR slipping past a NULL-only test would turn the very first
+	 * laser-disabling write into a fault.  Validate both properly before
+	 * anything touches hardware.
+	 */
 	g_gpon = devm_ioremap(&pdev->dev, GPON_MAC_PHYS, GPON_MAC_SIZE);
 	g_wan  = devm_ioremap(&pdev->dev, WAN_TOP_PHYS, WAN_TOP_SIZE);
-	if (!g_gpon || !g_wan) {
+	if (IS_ERR(g_gpon) || IS_ERR(g_wan) || !g_gpon || !g_wan) {
 		pr_err("ioremap failed (gpon=%p wan=%p)\n", g_gpon, g_wan);
 		g_gpon = NULL;
 		g_wan = NULL;
