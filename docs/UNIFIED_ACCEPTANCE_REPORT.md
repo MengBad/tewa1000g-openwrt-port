@@ -106,3 +106,26 @@ M5 runbook 已完成：docs/M5_FiberRoom_Acceptance_Runbook.md
 ## 八、红线遵守
 
 全程：无 wincu、无 git gc、无二进制提交、未解锁 TX、push 全用 git -c http.sslBackend=openssl、未碰 mtd0/mtd2、未 ubiformat/切槽/冷启。
+
+---
+
+## 九、第 104 轮补充：用户指定基线核查
+
+用户在目标第 1 步要求核查 "hrun-mxf15rab-cedbbe 的 eth0 v1.0.9 13MB 压测结果"：
+- "hrun-mxf15rab-cedbbe" 在整个工作区无引用（疑似历史会话 ID / 已失效轨迹）
+- v1.0.9 13MB 实测日志 docs/logs/m1_v109_scp13mb.md：结果 = "squashfs.ubi.bin.v109: Broken pipe"
+- 即 v1.0.9 基线失败（retok 冻结 514），与当前 v1.0.23 结果一致：问题从未解决
+
+这印证：从 v1.0.9 到 v1.0.23，14 个版本过去，13MB scp 始终 Broken pipe。
+根因已收敛到 CFE/mainline 跨固件世界（见 §二），不是某一版驱动的局部 bug。
+
+## 十、路线 A' 静态分析边际产出评估
+
+本轮核查 GPON_P2_Runner_Findings.md：Runner 微码加载机制已挖透
+（8 核基址表 RNR_*_ADDRS、rdp_core_to_image_map、镜像槽位映射）。
+cferam.bin 无 rdpa 符号（纯微码）。CPU RX core 归属文档矛盾（core3 已证伪、
+core0+0x800 是 doorbell）。
+
+结论：静态线索要么已证伪、要么证据薄弱、要么需硬件实验确认。
+路线 A' 的边际产出趋零；M1 闭环需要路线 B（需用户批准写 TX）或原厂未公开资料。
+AI 侧纯静态分析已达极限，如实报告，不虚构进展。
