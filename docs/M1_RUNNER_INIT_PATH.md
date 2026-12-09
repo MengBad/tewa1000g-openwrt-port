@@ -252,3 +252,25 @@ M1 真实困境：要在 mainline 实现 eth0，要么
 两者都超出当前"调驱动判据"的范畴。
 
 红线：本轮纯静态反汇编（bcm_enet.ko 上传 CT210 分析），未写硬件。
+
+
+## 十六、第 120 轮：排除 cache 数据损坏假设（drop_badlen=0）
+
+对比 U-Boot（能工作）与 mainline 的 cache 处理：
+- U-Boot 收包后 invalidate_dcache_range(src+off, +plen)
+- mainline 用 memremap(MEMREMAP_WC)，memcpy 前无显式 invalidate
+
+假设：cache 陈旧导致包数据损坏 -> TCP checksum 错 -> 重传 -> 死锁。
+
+实测排除：历史 145 条 HWSNAP 采样中 drop_badlen=0（147 条 badphys=0），
+retbad 恒为 6（不增长）。若包内容损坏，plen 会异常 -> drop_badlen>0，
+但全为 0。arm64 上 WC 映射本就 non-cacheable，也不需 invalidate。
+
+结论：不是 cache 数据损坏。描述符干净、物理地址合法，
+问题仍是"没有足够的包投递进来"（ri 停滞）。与 Runner 投递停止根因一致。
+
+BSP 可行性已确认 rdpa/BDMF 闭源不可移植；U-Boot 裸 ring 虽能 TFTP 27MB，
+但它是同步轮询、单流、低速场景，不能证明在 Linux 高速并发下等价。
+
+M1 软件假设已穷尽。剩余：Runner 微码初始化（架构级工程）或战略调整。
+本轮纯静态 + 历史日志分析，未写硬件。
