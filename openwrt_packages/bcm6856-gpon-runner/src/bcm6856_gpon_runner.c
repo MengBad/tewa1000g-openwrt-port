@@ -350,13 +350,11 @@ static int rnr_map(void __iomem **out, unsigned long phys, unsigned long len)
 		int e = PTR_ERR(*out);
 
 		*out = NULL;
-		pr_err("ioremap %08lx+%lx failed (%d)
-", phys, len, e);
+		pr_err("ioremap %08lx+%lx failed (%d)\n", phys, len, e);
 		return e;
 	}
 	if (!*out) {
-		pr_err("ioremap %08lx+%lx returned NULL
-", phys, len);
+		pr_err("ioremap %08lx+%lx returned NULL\n", phys, len);
 		return -ENOMEM;
 	}
 	return 0;
