@@ -87,7 +87,9 @@ def m1_patch_hunk_counts():
                 x = lines[j]
                 if x.startswith('@@ ') or x.startswith('diff --git'):
                     break
-                if x.startswith('+++') or x.startswith('---'):
+                # '-- ' is the git-format-patch signature block, not a
+                # deleted line -- do not count it into the hunk body.
+                if x.startswith('+++') or x.startswith('---') or x == '-- ':
                     break
                 if x.startswith(('+', '-', ' ', chr(92))):
                     cnt += 1
