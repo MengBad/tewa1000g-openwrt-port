@@ -72,6 +72,7 @@ def main():
     m3 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/Makefile')
     m3omci = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_omci.c')
     m3sm = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_sm.c')
+    m4su = os.path.join(ROOT, 'scripts/community_install/sysupgrade_slot.sh')
 
     results = [
         case('ERR_PTR guard', m2,
@@ -109,6 +110,14 @@ def main():
              lambda s: s.replace('if (sm->state != GPON_ST_O3_SERIAL_NUMBER) {',
                                  'if (0) {'),
              'O1-O5'),
+        case('M4 stock-overwrite flag', m4su,
+             lambda s: s.replace(
+                 '--allow-stock-overwrite)  ALLOW_STOCK_OVERWRITE=1; shift ;;',
+                 '--allow-stock-overwrite)  shift ;;'),
+             'M4 sysupgrade'),
+        case('M4 UBI magic', m4su,
+             lambda s: s.replace('55424923', '00000000'),
+             'M4 sysupgrade'),
     ]
 
     print()

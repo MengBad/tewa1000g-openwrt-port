@@ -284,6 +284,36 @@ def m4_bash_n():
     return not bad, '%d/%d ok' % (len(files) - len(bad), len(files))
 
 
+def m4_sysupgrade_guards():
+    """The dual-slot sysupgrade wrapper must keep all four of its guards:
+      - dry-run is the default (nothing writes unless asked twice)
+      - initramfs filenames are refused
+      - the UBI# magic is verified before the image is trusted
+      - running on the OpenWrt slot refuses to overwrite the stock slot
+        unless --allow-stock-overwrite is given explicitly
+    """
+    p = os.path.join(ROOT, 'scripts/community_install/sysupgrade_slot.sh')
+    lib = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
+    if not os.path.isfile(p) or not os.path.isfile(lib):
+        return False, 'scripts missing'
+    s = open(p, encoding='utf-8', errors='replace').read()
+    l = open(lib, encoding='utf-8', errors='replace').read()
+
+    checks = {
+        'dry-run default': 'GATE_DRY_RUN=1' in l,
+        'initramfs refused': '*initramfs*' in s,
+        'UBI# magic': '55424923' in s,
+        # The flag must actually be assigned by the option handler, and the
+        # refusal must test it -- merely mentioning the name proves nothing.
+        'stock overwrite gated':
+            'ALLOW_STOCK_OVERWRITE=1' in s and
+            'ALLOW_STOCK_OVERWRITE}" != "1"' in s and
+            'gate_die' in s,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, 'all 4 guards' if not bad else 'missing: ' + ','.join(bad)
+
+
 def m4_blacklist():
     p = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
     s = open(p, encoding='utf-8', errors='replace').read()
@@ -340,6 +370,7 @@ def register():
     check('M3 O1-O5 reachable and guarded', m3_state_machine_complete)
     check('M4 all scripts pass bash -n', m4_bash_n)
     check('M4 mtd1-only target + blacklist', m4_blacklist)
+    check('M4 sysupgrade 4 guards intact', m4_sysupgrade_guards)
     check('All scripts pure LF + trailing NL', scripts_pure_lf)
 
 
