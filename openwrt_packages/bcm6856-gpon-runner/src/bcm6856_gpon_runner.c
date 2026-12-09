@@ -1162,10 +1162,14 @@ static int gpon_runner_probe(struct platform_device *pdev)
 	g_gpon = devm_ioremap(&pdev->dev, GPON_MAC_PHYS, GPON_MAC_SIZE);
 	g_wan  = devm_ioremap(&pdev->dev, WAN_TOP_PHYS, WAN_TOP_SIZE);
 	if (IS_ERR(g_gpon) || IS_ERR(g_wan) || !g_gpon || !g_wan) {
-		pr_err("ioremap failed (gpon=%p wan=%p)\n", g_gpon, g_wan);
+		int eg = IS_ERR(g_gpon) ? PTR_ERR(g_gpon) : -ENOMEM;
+		int ew = IS_ERR(g_wan) ? PTR_ERR(g_wan) : -ENOMEM;
+
+		pr_err("ioremap failed (gpon=%p wan=%p) eg=%d ew=%d\n",
+		       g_gpon, g_wan, eg, ew);
 		g_gpon = NULL;
 		g_wan = NULL;
-		return -ENOMEM;
+		return eg ? eg : ew;
 	}
 
 	/* === THE FIRST HARDWARE WRITE: kill the laser, then verify. === */

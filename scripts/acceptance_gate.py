@@ -123,6 +123,30 @@ def m2_no_tx_light():
     return n == 0 and auto == 0, 'tx_light=%d autoload=%d' % (n, auto)
 
 
+def m2_ioremap_errptr_safe():
+    """devm_ioremap() returns ERR_PTR on failure, not NULL.
+
+    A NULL-only test is the v0.10 eth0 bug: it dereferenced an error cookie and
+    Oopsed at 0x26fa.  Every raw devm_ioremap call site in M2 must have IS_ERR
+    within the following few lines, or route through rnr_map() which does.
+    """
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
+    lines = open(p, encoding='utf-8', errors='replace').read().split('\n')
+    unsafe = []
+    for i, l in enumerate(lines):
+        if 'devm_ioremap' not in l:
+            continue
+        st = l.lstrip()
+        if st.startswith('/*') or (st.startswith('*') and not st.startswith('*out')):
+            continue                      # comment mention, not a dereference
+        if 'rnr_map' in l:
+            continue                      # goes through the helper
+        window = '\n'.join(lines[i:i + 12])
+        if 'IS_ERR' not in window:
+            unsafe.append(i + 1)
+    return not unsafe, 'all guarded' if not unsafe else 'unguarded at %s' % unsafe
+
+
 def m2_reset_gate():
     p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
     s = open(p, encoding='utf-8', errors='replace').read()
@@ -224,6 +248,7 @@ def register():
     check('M2 brace balance', m2_brace)
     check('M2 zero TX-light path, no AUTOLOAD', m2_no_tx_light)
     check('M2 Runner reset gate present', m2_reset_gate)
+    check('M2 every ioremap guards ERR_PTR', m2_ioremap_errptr_safe)
     check('M3 brace balance (5 files)', m3_brace)
     check('M3 rx_only compile-time lock', m3_rxonly_lock)
     check('M3 GPON_ALLOW_TX never defined', m3_no_allow_tx_define)
