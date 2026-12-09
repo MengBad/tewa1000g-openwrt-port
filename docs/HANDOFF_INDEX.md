@@ -1,11 +1,45 @@
 # 项目交接索引
 
-## 置顶：当前状态（第 80 轮）
+## 置顶：当前状态（第 117 轮）
 
-**HEAD：`c4f001b` · 门 24/24 · 自测 14/14**
+**门 24/24 · 自测 14/14 · M2/M3/M4 已闭环 · M1 未闭环**
 
 | 里程碑 | 状态 | 证据 |
 |---|---|---|
+| M1 eth0 13MB | 未闭环（14+ 假设证伪）| docs/M1_RUNNER_INIT_PATH.md、logs/m1_v123_calib.md |
+| M2 Runner 微码 | 交付+编译验证 | .ko 148,840B aarch64，commit c1c6677/8a75ee1/71325f6/c754bbe |
+| M3 PLOAM/OMCI | 交付+166 断言 | commit c1c6677、复核 0f5a33f |
+| M4 社区安装 | 交付+门检 6/6 | commit c1c6677/46a5397/a678d5f/6857450 |
+| M5 光纤房 | 预案就绪 | docs/M5_FiberRoom_Acceptance_Runbook.md |
+
+### M1 关键事实（强证据）
+
+1. **原厂 4.1.51 同硬件 13MB scp 两次通关（SHA256 一致）** → 硬件/网线/环境全正常
+2. **mainline 6.12 + XRDP 驱动：13MB scp 稳定触发 eth0 死锁（可复现）** → 故障在 mainline 驱动与 CFE 微码交互层
+3. **rdpa 是 CFE 固件，不在 mainline 内核**（/proc/modules、kallsyms 皆无）
+4. **Runner 微码从未被初始化**：bcmbca_xrdp_rnr_bringup() 零调用、microcode_loader.c 不在 Makefile、INST 实测微码非我们的
+5. 驱动 open 路径无破坏性写（tx_sweep 只读）；NAPI 正常（1ms hrtimer + budget 256）
+
+### M1 已证伪清单（14+）
+
+环格式、refill 字节序、读索引位置（DRAM +0x0C / base[0]）、归还格式、PD FIFO 投递、
+consumer 接线、0xdfc ack、MMIO ring 头、rdpa 模块定位、U-Boot 判据对齐（valid-bit + no-refill）、
+SRAM 写自检（写即死锁）。
+
+### M1 唯一剩余路径
+
+**Runner 微码加载**（从 rdpa.ko 提取 fw_binary_0 已验证，加载算法已确认，
+必须 assert reset → 写 8192 words → release → wake）。
+写的是 Runner 数字逻辑寄存器，不碰 TX/激光红线；但 reset 会让 eth0 临时停机，
+需用户在线知情时执行。M2 加载器另含 6 个激光熔断写，需 TX 批准。
+
+### 软件绕过串口：全部失败
+
+/dev/mem(STRICT_DEVMEM)、/proc/kcore(no-image)、insmod(无头文件)、telnet(拒绝)、
+JTAG(焊点损坏)、UART 桥(ESP32，重焊后仍无有效数据)。
+
+---
+---|---|---|
 | M1 eth0 13MB | ❌ 未闭环 | 唯一阻塞：光猫 USB-TTL 串口未插回 |
 | M2 Runner | ✅ 真编译通过 | .ko 148,840 B aarch64，含 r2 符号 |
 | M3 PLOAM/OMCI | ✅ 实测通过 | 166 passed / 0 failed |
