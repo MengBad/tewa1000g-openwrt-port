@@ -146,3 +146,28 @@ RNR_CPU_WAKEUP(0x82d00004)——全是 Runner 数字逻辑，不碰 TX/激光。
 探针已彻底移除，补丁恢复 v1.0.23 纯只读（门 24/24、git apply 干净）。
 
 红线：本次为红线内实验（不碰 TX），eth0 死锁已 power cycle 恢复，未写 Flash。
+
+## 十二、第 114 轮：U-Boot 工作驱动 vs mainline 驱动的 RX 判据差异
+
+U-Boot 能通过 eth0 完成 27MB TFTP，其 RX 路径 bcm6856_xrdp.c:bcm6856_xrdp_recv
+（不依赖 Runner 微码加载，bcmbca_xrdp_rnr_bringup 从未调用）判据顺序：
+
+1. rested 比对（r1/r2/r3 == rx_rest_w1/w2/w3）-> continue
+2. w1=be32(r1); w2=be32(r2); plen=(w1>>2)&0x3fff; off=(w2>>6)&0x7f
+3. if (!(w2 & 0x80000000U)) continue;   <- OWN/valid 位（bit31）检查
+4. if (!plen || plen > RX_LEN_MAX) continue
+5. paddr=be32(readl(e+0)); resolve; dcache invalidate; memcpy
+6. 归还同一 buffer 给 Runner（rest_desc）
+
+mainline 驱动 bcm6856_xrdp_eth.c poll（约 2900-2960）：
+- 有 rested 比对
+- 有 plen/data_off 解码
+- 没有 w2 & 0x80000000 的 valid 位检查
+- 用 paddr==0 恢复 rx_slot_buf 的特殊处理
+
+差异：mainline 缺 valid-bit 门控，改用 rested + paddr==0 恢复。
+可能来源但不确认为根因（rested 判据理论可替代）。
+
+价值：U-Boot 是已知可工作的 RX 参照（TFTP 27MB 成功）。
+后续改 mainline poll 应优先对齐 U-Boot 判据顺序（尤其 valid bit）。
+本轮纯静态对照，未改代码、未写硬件。
