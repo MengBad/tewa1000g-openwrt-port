@@ -221,6 +221,27 @@
 #define RNR_WAKEUP_OFF   0x0004UL
 #define RNR_WAKEUP_MASK  0x0000000fUL
 
+/* v1.1.0: Runner reset gate.
+ *
+ * RNR_INST only accepts writes while the core is held in reset.  U-Boot's
+ * microcode_loader.c documents the sequence (assert -> load -> release ->
+ * wake) and names the register: QM_SW_RST_CTRL = QM_ADDRS[0] + 4, where
+ * QM_ADDRS = 0x82100000 comes from rdpa.ko .data, so QM_SW_RST_CTRL is
+ * 0x82100004.  The toggle is a plain word store of 0 followed by 0xffffffff,
+ * not the vendor's byte-granular read-modify-write:
+ *
+ *   ag_drv_qm_reset_ctrl_set() does a byte-granular read-modify-write, but the
+ *   reset toggle itself is a plain word store of 0 followed by 0xffffffff.
+ *
+ * This module never performed the gate, so on a cold boot where U-Boot did not
+ * run it either (microcode_loader.c has no call sites in that tree), the SRAM
+ * writes could silently fail.  That is the interface between M1's eth0 problem
+ * and this loader, so add it explicitly -- still fully behind runner_load.
+ */
+#define QM_SW_RST_CTRL_PHYS	0x82100004UL
+#define QM_RST_ASSERT		0x00000000UL
+#define QM_RST_RELEASE		0xffffffffUL
+
 /* Non-identity core -> image slot map (rdpa.ko .data+0x355b0). */
 static const u8 rdp_core_to_image_map[RNR_CORES] = { 0, 3, 2, 1, 4, 5, 6, 6 };
 
@@ -609,6 +630,40 @@ static int runner_program_pred(unsigned int core, const u8 *src,
  * Runner scheduler / thread masks, which is an M6 decision taken under
  * explicit authorisation, never part of the M2 offline foundation.
  */
+/* v1.1.0: hold the Runner in reset while its SRAM is programmed, then release
+ * and wake it -- the order microcode_loader.c documents.  Returns -EIO if the
+ * reset register cannot be mapped; the caller treats that as a hard failure
+ * because programming SRAM without the gate is exactly the silent-failure mode
+ * this is meant to remove.
+ */
+static void __iomem *g_qm_rst;
+
+static int runner_reset_assert(void)
+{
+	if (!g_qm_rst) {
+		g_qm_rst = devm_ioremap(g_dev, QM_SW_RST_CTRL_PHYS, 4);
+		if (!g_qm_rst) {
+			pr_err("QM_SW_RST_CTRL %08lx not mapped; refusing to program SRAM\n",
+			       (unsigned long)QM_SW_RST_CTRL_PHYS);
+			return -ENOMEM;
+		}
+	}
+
+	writel(QM_RST_ASSERT, g_qm_rst);
+	mb();
+	udelay(1000);
+	return 0;
+}
+
+static void runner_reset_release(void)
+{
+	if (!g_qm_rst)
+		return;
+	writel(QM_RST_RELEASE, g_qm_rst);
+	mb();
+	udelay(2000);
+}
+
 static int runner_bringup(struct device *dev)
 {
 	const struct firmware *inst[RNR_IMAGES] = { NULL };
@@ -654,6 +709,22 @@ static int runner_bringup(struct device *dev)
 			if (!first_err)
 				first_err = ret;
 		}
+	}
+
+	/* v1.1.0: assert reset before any SRAM write.  RNR_INST only latches
+	 * while the core is held; without this the writes can appear to land in
+	 * the read-back (same path) yet never take effect, which is precisely
+	 * the failure mode that made M1's eth0 work unresolvable.
+	 */
+	if (!dry_run) {
+		ret = runner_reset_assert();
+		if (ret) {
+			pr_err("Runner reset gate unavailable (%d); aborting\n", ret);
+			first_err = ret;
+			goto out;
+		}
+		pr_info("Runner held in reset (QM_SW_RST_CTRL=%08lx <- 0)\n",
+			(unsigned long)QM_SW_RST_CTRL_PHYS);
 	}
 
 	for (core = 0; core < RNR_CORES; core++) {
@@ -715,6 +786,21 @@ static int runner_bringup(struct device *dev)
 		}
 	}
 
+	/* v1.1.0: release the gate and wake the CPU-TX thread, in that order,
+	 * matching microcode_loader.c steps 3 and 4.  Only release when nothing
+	 * failed, so a half-programmed core stays parked in reset instead of
+	 * executing a partial image.
+	 */
+	if (!dry_run) {
+		if (first_err) {
+			pr_err("programming failed; leaving Runner in reset (no release)\n");
+		} else {
+			runner_reset_release();
+			pr_info("Runner released from reset and woken\n");
+		}
+	}
+
+out:
 	for (slot = 0; slot < RNR_IMAGES; slot++) {
 		if (inst[slot])
 			release_firmware(inst[slot]);
