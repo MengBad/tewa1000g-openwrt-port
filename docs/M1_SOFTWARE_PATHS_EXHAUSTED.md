@@ -75,3 +75,14 @@ USB\VID_303A&PID_1001 (ESP32-S3)，读取 8 秒输出仍是
 
 历史成功启动（v1.0.18/19/20）也用 COM3，说明那时 COM3 插的是光猫
 USB-TTL，后来被 ESP32 替换。需要用户明确插回光猫串口并告知端口。
+
+## 八、第 83 轮：JTAG remote_bitbang 确认不可读
+
+10.0.0.169:3333（ESP32 的 OpenOCD remote_bitbang 服务）本轮 OPEN。
+实测发 20 个 TCK 脉冲后，socket 回读 0 字节——该协议只接收
+TMS/TDI/TCK 命令，TDO 由 ESP32 固件本地采样，不通过此 socket 回传。
+因此**无法通过它读 IDCODE 或内存**。
+
+至此所有 M1 访问路径彻底穷尽，唯一出路是物理串口。
+启动脚本已改为自动发现光猫串口（跳过 ESP32 VID 303A 与板载口），
+插回后直接跑 scripts/boot_capture_all_probes.py 即可。
