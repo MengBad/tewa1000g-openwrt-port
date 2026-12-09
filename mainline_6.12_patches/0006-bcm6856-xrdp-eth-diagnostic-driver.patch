@@ -1,10 +1,10 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.16
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.17
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v1.0.16 (FEED RING hand-back -- the actual 514-packet freeze fix).
+v1.0.17 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
 v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
 exactly the CFE feed ring capacity (512) plus two in flight.  That number is
@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3308 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3324 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,3308 @@
+@@ -0,0 +1,3324 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -357,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.16"
++#define DRV_VERSION "v1.0.17"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -845,6 +845,9 @@ new file mode 100644
 +	int rx_dbg_cnt;		/* v0.16: log first 10 RX frames */
 +	unsigned int rx_retired_bad;	/* v0.17: dead slots retired */
 +	unsigned int rx_retired_ok;	/* v0.17: delivered slots retired */
++	/* v1.0.17: silent-drop accounting for the two gates that had none. */
++	unsigned int rx_drop_invalid;	/* w2 bit31 clear */
++	unsigned int rx_drop_badlen;	/* plen 0 or > RX_LEN_MAX */
 +	unsigned int rx_recycled;	/* v1.0.2: real buffers handed back */
 +	/* v1.0.9: CFE feed-ring hand-back (see docs/XRDP_514_Freeze_Disasm_Findings.md) */
 +	bool feed_ok;			/* feed ring located and header validated */
@@ -2329,7 +2332,7 @@ new file mode 100644
 +	wi      = le32_to_cpup((const __le32 *)(obj + ROBJ_WRITE_IDX));
 +
 +	netdev_warn(ndev,
-+	    "XRDP v1.0.16 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++	    "XRDP v1.0.17 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +	    (u32)CFE_RING_OBJ_ARR + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ,
 +	    rid, valid, entries, esz, maxf, type, mem, base, ri, wi);
 +
@@ -2345,7 +2348,7 @@ new file mode 100644
 +		u32 wi0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_WRITE_IDX));
 +
 +		netdev_warn(ndev,
-+		    "XRDP v1.0.16 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++		    "XRDP v1.0.17 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
 +	}
 +	/* v1.0.15: scan for the ring header instead of assuming where it is.
@@ -2445,7 +2448,7 @@ new file mode 100644
 +			const u8 *h = pool + off;
 +
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.16 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
++			    "XRDP v1.0.17 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
 +			    base,
 +			    be16_to_cpup((const __be16 *)(h + 0x00)),
 +			    be16_to_cpup((const __be16 *)(h + 0x02)),
@@ -2460,7 +2463,7 @@ new file mode 100644
 +			priv->feed_ok = true;
 +		} else {
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.16 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
++			    "XRDP v1.0.17 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
 +			    base, (u32)CFE_POOL_PHYS,
 +			    (u32)CFE_POOL_PHYS + (u32)CFE_POOL_SIZE);
 +		}
@@ -2665,13 +2668,14 @@ new file mode 100644
 +		sbpm_alloc,sbpm_arply,sbpm_gnrply,sbpm_cnrply,sbpm_frply,
 +		fifo,lastidx,gctrl,cwake,pcsts,umac_cmd,umac_mode);
 +	netdev_info(ndev,
-+"XRDP HWSNAP POLL rx_idx=%u retok=%u retbad=%u recycled=%u have_rest=%u badphys=%u feed_ok=%u feed_refilled=%u feed_pushes=%u feed_wr=%u ridx_push=%u ridx_accum=%u ridx_head=%04x ri=%u wi=%u ri_adv=%u ri_stall=%u\n",
++"XRDP HWSNAP POLL rx_idx=%u retok=%u retbad=%u recycled=%u have_rest=%u badphys=%u feed_ok=%u feed_refilled=%u feed_pushes=%u feed_wr=%u ridx_push=%u ridx_accum=%u ridx_head=%04x ri=%u wi=%u ri_adv=%u ri_stall=%u drop_inval=%u drop_badlen=%u\n",
 +		priv->rx_idx, priv->rx_retired_ok, priv->rx_retired_bad,
 +		priv->rx_recycled, priv->rx_have_rest, priv->rx_bad_phys,
 +		priv->feed_ok, priv->feed_refilled, priv->feed_idx_pushes,
 +		priv->feed_wr_idx, priv->rx_ridx_pushes, priv->rx_ridx_accum,
 +		priv->rx_ridx_head, priv->rx_ri_last, priv->rx_wi_last,
-+		priv->rx_ri_advances, priv->rx_ri_stalls);
++		priv->rx_ri_advances, priv->rx_ri_stalls,
++		priv->rx_drop_invalid, priv->rx_drop_badlen);
 +}
 +
 +static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
@@ -2933,10 +2937,22 @@ new file mode 100644
 +			}
 +		}
 +
-+		if (!(w2 & 0x80000000u))
++		/* v1.0.17: these two gates used to drop descriptors silently, so
++		 * retok=514 could not be distinguished from "514 got through and
++		 * N were thrown away".  badphys only covers the address-resolution
++		 * gate, not these.  Count them so the next run can tell:
++		 *   drops large  -> the ring DOES hold descriptors, their content
++		 *                   is broken (hand-back / production format wrong)
++		 *   all zero     -> the ring really only ever held 514 descriptors
++		 */
++		if (!(w2 & 0x80000000u)) {
++			priv->rx_drop_invalid++;
 +			continue;
-+		if (!plen || plen > RX_LEN_MAX)
++		}
++		if (!plen || plen > RX_LEN_MAX) {
++			priv->rx_drop_badlen++;
 +			continue;
++		}
 +
 +		/*
 +		 * Both reserved regions are no-map: they have NO linear-map
@@ -3445,7 +3461,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.16 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.17 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
