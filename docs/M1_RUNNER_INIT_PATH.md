@@ -171,3 +171,30 @@ mainline 驱动 bcm6856_xrdp_eth.c poll（约 2900-2960）：
 价值：U-Boot 是已知可工作的 RX 参照（TFTP 27MB 成功）。
 后续改 mainline poll 应优先对齐 U-Boot 判据顺序（尤其 valid bit）。
 本轮纯静态对照，未改代码、未写硬件。
+
+
+## 十三、第 115 轮：U-Boot 判据对齐（v1.0.25）实测仍冻结 —— 证伪
+
+改动（v1.0.25，纯驱动逻辑、红线内）：
+1. 补 U-Boot 的 valid 位门控：if (!(w2 & 0x80000000U)) continue;
+2. feed_refill 改为 module_param 默认 OFF（U-Boot 成功路径不写 feed ring）
+
+编译 rc=0、0 error，Image.v125 含 v1.0.25 标记。
+上机启动正常（6.12.120），随后 13MB scp 测试：
+- scp rc=1，SSH "Connection timed out"
+- 设备 PING_FAIL（eth0 死锁）
+- power cycle 恢复，回落原厂 4.1.51
+
+结论：**对齐 U-Boot 的 RX 判据（valid-bit + 不 refill）不能解决 13MB 冻结。**
+这条假设被实测证伪。
+
+累积证伪清单（M1，14+ 项）：
+环格式、refill 字节序、读索引位置（DRAM +0x0C / base[0]）、归还格式、
+PD FIFO 投递、consumer 接线、0xdfc ack、MMIO ring 头、rdpa 模块定位、
+U-Boot 判据对齐（valid-bit + no-refill）。
+
+事实：UMAC 收包、Runner 执行，但 CPU 两条环都拿不到持续投递。
+原厂 4.1.51 同硬件 13MB 通关 → 故障在 mainline 驱动与 CFE 微码交互层。
+Runner 微码加载需 assert reset（会让 eth0 停机），是本轮唯一未试的实质路径。
+
+红线：本轮驱动改动 + RAM 镜像测试，未碰 TX/Flash/mtd0/mtd2。
