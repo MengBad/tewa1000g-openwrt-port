@@ -114,19 +114,18 @@ try:
         subprocess.run([sys.executable, r'D:\UserData\666\vmwork\mijia_plug.py',
                         'cycle', '--delay', '6'], capture_output=True, timeout=90)
     threading.Thread(target=_cycle, daemon=True).start()
-    t0 = time.time(); marked = 0; got = False; last_ty = 0.0
+    # v1.0.21: original working logic -- send ty ONCE as soon as the
+    # 'Press ty' line appears (the successful v1.0.18/19/20 boots did
+    # exactly this: ty#1 @2.4 -> CFE @3.9). The 0.15s spam confused CFE.
+    t0 = time.time(); marked = 0; got = False
     while time.time() - t0 < 180:
         now = time.time()
         c = cur(); cnt = c.count("Press 'ty'") + c.count('Press ty')
         if cnt > marked:
-            marked = cnt; P('  prompt seen #%d @%.1f' % (marked, now-t0))
-        # v1.0.21: after spamming ty, CFE prints its prompt; the presence of
-        # the earlier 'Press ty' line in the buffer is harmless -- do not
-        # require it to be absent, that kept us waiting past the window.
-        if 'CFE>' in c:
+            marked = cnt; send(b'ty')
+            P('  ty#%d @%.1f' % (marked, now-t0))
+        if 'CFE>' in c and "Press 'ty'" not in c[-500:]:
             got = True; P('  CFE @%.1f' % (now-t0)); break
-        if now - t0 < 20 and now - last_ty >= 0.15:
-            send(b'ty'); last_ty = now
         time.sleep(0.02)
     if not got: raise RuntimeError('no CFE')
     time.sleep(0.4); send(b'\r\n'); time.sleep(0.6)
