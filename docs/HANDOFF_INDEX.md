@@ -1,24 +1,33 @@
 # 项目交接索引
 
-## 置顶：当前状态见 docs/ACCEPTANCE_REPORT_R69.md
+## 置顶：当前状态（第 80 轮）
 
-M1 卡在硬件串口：光猫 USB-TTL 不在本机（COM3 是 ESP32-S3，状态 Unknown）。
-插回串口后跑 scripts/boot_capture_all_probes.py 即可继续。
+**HEAD：`c4f001b` · 门 24/24 · 自测 14/14**
+
+| 里程碑 | 状态 | 证据 |
+|---|---|---|
+| M1 eth0 13MB | ❌ 未闭环 | 唯一阻塞：光猫 USB-TTL 串口未插回 |
+| M2 Runner | ✅ 真编译通过 | .ko 148,840 B aarch64，含 r2 符号 |
+| M3 PLOAM/OMCI | ✅ 实测通过 | 166 passed / 0 failed |
+| M4 安装脚本 | ✅ 交付 | 6/6 bash -n + mtd1 守门 |
+
+### 恢复 M1（串口插回后一步到位）
+
+1. 核对新串口 VID/PID（当前 COM3 是 ESP32-S3 `303A:1001`，**不是**光猫串口）
+2. 若端口变了，改 `scripts/boot_capture_all_probes.py` 第 85 行的 COM 号
+3. 跑 `python scripts/boot_capture_all_probes.py` 加载 Image.v121
+4. 开 debug 跑 13MB scp，判据：`base[0]` 的 BE16 是否随 `retok` 变化
+
+v1.0.21 探针已静态审计通过（地址/解码/字节序与实测和反汇编一致），
+一切就绪只差串口。详见 docs/ACCEPTANCE_REPORT_R69.md、M1_V121_PROBE_AUDIT.md。
+
+### 软件绕过串口：全部试尽并失败
+
+/dev/mem(STRICT_DEVMEM)、/proc/kcore(no-map 区读全 ff)、insmod(无 4.1.51 头文件)、
+telnet(拒绝)、JTAG 桥(不通)、HTTP(无加载接口)。**串口是唯一出路。**
+详见 docs/M1_SOFTWARE_PATHS_EXHAUSTED.md。
 
 ---
-
-## M1 微码加载决策（待批准，暂缓）
-
-M1 经 12 个版本排除了所有驱动侧机制，根因定位到 Runner 微码（CFE 的）
-不把包投给 CPU。唯一有希望的方向是加载 M2 自己的微码，但那会写 TX 寄存器
-（关激光方向，属硬件写操作）。**未经用户批准不执行。**
-
-补充：一度以为应改读 core3+0x2680，已证伪并撤回；该表 CFE 下全为 0 且会 Synchronous Abort，驱动读 core0+0x800 是对的。见 docs/M1_CORE3_RETRACTED.md。
-
-详见 `docs/M1_DECISION_TX_MICROCODE.md`，两个选项：
-1. 批准加载 M2 微码（先 dry_run 验熔断，再 runner_load=1，全程 RAM）
-2. 不批准，M1 停在纯静态逆向，不写任何硬件
-
 ---
 
 
