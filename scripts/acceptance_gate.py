@@ -81,6 +81,27 @@ def m1_patches_lf():
     return not bad, 'clean' if not bad else 'bad: %s' % ','.join(bad)
 
 
+def m1_no_pon_registers():
+    """The eth0 driver must never touch GPON/WAN_TOP registers.
+
+    Any of these in the patch would mean the ethernet work had reached into
+    laser territory, which is a hard red line regardless of intent.
+    """
+    p = os.path.join(ROOT, 'mainline_6.12_patches/0006-bcm6856-xrdp-eth-diagnostic-driver.patch')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    pats = ['82db209c', '82db0004', '82db2004', '82db2030',
+            '82db00e0', '82db2048', '82db204c', 'LASER_OE']
+    found = [x for x in pats if x in s]
+    return not found, 'zero PON register refs' if not found else 'FOUND: ' + ','.join(found)
+
+
+def m1_no_flash_ops():
+    p = os.path.join(ROOT, 'mainline_6.12_patches/0006-bcm6856-xrdp-eth-diagnostic-driver.patch')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    found = [x for x in ('ubiformat', 'mtd write', 'nandwrite', 'flash_erase') if x in s]
+    return not found, 'no flash ops' if not found else 'FOUND: ' + ','.join(found)
+
+
 def m1_logs_tracked():
     rc, out = sh('git ls-files docs/logs/')
     n = len([l for l in out.split('\n') if l.strip()])
@@ -197,6 +218,8 @@ def register():
     check('M1 patch carries v1.0.18', m1_patch_version)
     check('M1 DTS rnr-core0 widened to 128 KiB', m1_dts_widened)
     check('M1 patches pure LF + trailing NL', m1_patches_lf)
+    check('M1 no PON register access', m1_no_pon_registers)
+    check('M1 no flash operations', m1_no_flash_ops)
     check('M1 evidence logs tracked', m1_logs_tracked)
     check('M2 brace balance', m2_brace)
     check('M2 zero TX-light path, no AUTOLOAD', m2_no_tx_light)
