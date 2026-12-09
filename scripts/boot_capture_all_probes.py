@@ -82,29 +82,10 @@ state = {'stop': False}
 threading.Thread(target=listener, args=(state,), daemon=True).start()
 time.sleep(1)
 
-# v1.0.21: discover the ONT serial instead of hardcoding COM3.  COM3 has
-# been an ESP32-S3 (VID 303A) JTAG bridge; using it silently misses CFE.
-import serial.tools.list_ports
-ESP32_VID = '303A'
-def find_ont_port():
-    for cand in serial.tools.list_ports.comports():
-        m = re.search(r'VID[_:]([0-9A-Fa-f]{4})|VID:PID=([0-9A-Fa-f]{4})', cand.hwid or '')
-        vid = ((m.group(1) or m.group(2)) if m else '').upper()
-        if not vid:
-            P('  skip %s: no USB VID (onboard serial)' % cand.device)
-            continue
-        if not cand.hwid.upper().startswith('USB'):
-            P('  skip %s: not a USB adapter' % cand.device)
-            continue
-        if vid == ESP32_VID:
-            P('  skip %s: ESP32 JTAG bridge' % cand.device)
-            continue
-        return cand.device
-    return None
-_port = find_ont_port()
-if not _port:
-    raise RuntimeError('no ONT serial found (only ESP32/no USB-serial) -- plug the USB-TTL adapter')
-P('  serial port: %s' % _port)
+# The ESP32 (VID 303A) USB-serial bridge IS the ONT console path -- its COM
+# port forwards the ONT UART.  Do NOT skip it.  Use COM3 directly.
+_port = 'COM3'
+P('  serial port (ESP32 bridge to ONT): %s' % _port)
 ser = serial.Serial(_port, 115200, timeout=0.01); ser.dtr = False; ser.rts = False
 time.sleep(2); ser.reset_input_buffer()
 buf = bytearray(); stop = [False]; slk = threading.Lock()

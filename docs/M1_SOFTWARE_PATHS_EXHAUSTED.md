@@ -95,3 +95,29 @@ TMS/TDI/TCK 命令，TDO 由 ESP32 固件本地采样，不通过此 socket 回�
 
 **JTAG 路径永久关闭。** M1 唯一剩余通道是光猫 USB-TTL 串口，
 需用户插回后跑 v1.0.21 实验。
+
+## 十、重大更正：ESP32 (VID_303A) 就是光猫串口桥，不能跳过（用户纠正）
+
+此前把 COM3 的 ESP32-S3 (VID_303A&PID_1001) 判成错误设备、在启动脚本里跳过——**这是错的**。
+用户明确纠正：ESP32 是连接光猫串口的桥。
+
+源码证据：01_router-openwrt_光猫与路由器/esp32_串口与JTAG调试/esp32_dual/esp32_dual.ino
+```
+Channel 1 (highest priority, non-blocking): USB-CDC (COM3) <-> Serial1
+  UART bridge to the ONT console.
+  GPIO4=RX(from ONT TX pin2), GPIO5=TX(to ONT RX pin1), 115200bps.
+  the UART bridge is serviced at the TOP of loop() so COM3 stays transparent.
+Channel 2: WiFi TCP 3333 = JTAG remote_bitbang (GPIO0/1/6/3).
+```
+那行 `[wifi] CONNECTED ... JTAG TCP remote_bitbang` 只是 Channel 2 的 WiFi 自述，
+不代表 COM3 不是 UART 桥。启动脚本已改回直接用 COM3（不再跳过 ESP32）。
+
+## 十一、当前真实状态（第 86 轮）
+
+- 用 bridge_monitor.py 在 power cycle 期间听 COM3：收到 34KB 数据，但全是 NUL/噪声，
+  CFE>/HELO/Booting/OpenWrt 计数全为 0 —— **光猫 UART 没有有效输出**。
+- 但光猫在线（ping/SSH 通），说明它实际已启动，只是串口没收到它的日志。
+- 用户告知 JTAG 焊点弄坏。怀疑动 JTAG 时可能碰到 GPIO4/5 UART 接线，待用户确认。
+
+下一步：确认 GPIO4(RX)/GPIO5(TX) 是否还接在光猫 UART 上；若松了重新接。
+接好后 power cycle 抓 CFE，再跑 v1.0.21 实验。
