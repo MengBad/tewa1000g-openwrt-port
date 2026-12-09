@@ -2,7 +2,7 @@ diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts b/arch/a
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,417 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * Tianyi TEWA-1000G (Broadcom BCM6856 / TY968560D9CT) Device Tree
