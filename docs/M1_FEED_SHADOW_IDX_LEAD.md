@@ -76,3 +76,25 @@ objdump -r 查 76e40 重定位：
 3. 该探针只读、RAM 镜像、不写 TX/Flash -> 红线内，但尚未实现。
 
 在结构布局未精确确认前，不写可能读错偏移的探针（避免假数据误导）。
+
+## 八、第 97 轮续：struct module 布局已确认（6.12 新模型）
+
+内核 6.12 的 struct module 用 module_memory 数组（不再是 core_layout）：
+- enum mod_mem_type { MOD_TEXT=0, MOD_DATA, MOD_RODATA, ... }
+- struct module_memory { void *base; unsigned int size; ... }
+- struct module { ... struct module_memory mem[MOD_MEM_NUM_TYPES]; }
+
+探针可用标准头包含后：
+  struct module *m = find_module("rdpa");   /* 指针从 kallsyms 取 */
+  void *base = m->mem[MOD_DATA].base;        /* .data+.bss 合并段 */
+
+唯一剩余缺口：.bss+0xb0ac0 是相对 .bss section 起点，
+而 MOD_DATA.base 是 .data 段起点；两者之间可能有 padding，
+静态无法 100% 确定 .data->bss 偏移，需上机只读实测校准。
+
+探针第一版应只打印：
+  find_module("rdpa") 指针、mem[MOD_DATA].base/size、
+  ELF .data size、.bss size，用于校准 .data->bss 偏移。
+不读/写具体 ring 字段，先校准地址。
+
+红线内：只读、RAM 镜像、无 TX/Flash 写。
