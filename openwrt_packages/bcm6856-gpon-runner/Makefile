@@ -8,7 +8,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=bcm6856-gpon-runner
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=TEWA-1000G mainline port
 
@@ -16,7 +16,7 @@ include $(INCLUDE_DIR)/package.mk
 
 define KernelPackage/bcm6856-gpon-runner
   SUBMENU:=Other modules
-  TITLE:=BCM6856 GPON M2 Runner microcode loader + GEM observability skeleton
+  TITLE:=BCM6856 GPON M2 Runner microcode loader + GEM observability skeleton (r2: + reset gate)
   DEPENDS:=@TARGET_bcm4908
   FILES:=$(PKG_BUILD_DIR)/bcm6856_gpon_runner.ko
   # NO AUTOLOAD ON PURPOSE (the exact opposite of bcm6856-gpon-rx).
