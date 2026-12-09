@@ -98,3 +98,29 @@ objdump -r 查 76e40 重定位：
 不读/写具体 ring 字段，先校准地址。
 
 红线内：只读、RAM 镜像、无 TX/Flash 写。
+
+
+## 八、第 109 轮：发现驱动漏写 vendor 的 shadow write index（可证伪 bug）
+
+精读 rdp_recycle_buf_to_feed（rdpa.ko @ 0x76c60-0x76ca8）：
+- 76c64: str x2,[x6,w5,uxtw #3]    ; 描述符写入环 — 每次归还
+- 76c74: strh w4,[x19,#2018]       ; shadow write_idx 写入 — 每次归还，无条件
+- 76c78: cmp w3,#0x80              ; 计数到128
+- 76c98: dmb oshst                 ; 屏障
+- 之后: feed[+6] = BE16(write_idx) ; 每128次
+
+驱动 xrdp_feed_refill_one 只做了 feed[+6] 的每128次写（对应后半段），
+**完全漏掉了 76c74 的 [x19+2018] 每次写**（x19=.bss+0xb0ac0）。
+
+假设：Runner 用 [x19+2018] 的 shadow write idx 判断 feed ring 有无新 buffer。
+驱动不写它 -> 虽然描述符写进了 DRAM、feed[+6] 也每128次更新，
+但 Runner 看的 shadow 没动 -> 认为没有可收 buffer -> 冻结。
+
+这与实测吻合：feed_refilled=279 但 wi 几乎不动、retok 停滞。
+
+待验证（红线内）：
+1. 确认 [x19+2018] 与 cfe_pool ring object 的关系
+2. 若是独立 shadow，v1.0.24 补写它（驱动侧、RAM 镜像、不碰 TX）
+3. 判据：13MB scp 是否通关、wi 是否推进
+
+红线：本轮纯静态反汇编，未写任何硬件。
