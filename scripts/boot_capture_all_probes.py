@@ -105,19 +105,25 @@ def wait(sub, t, frm=0):
 
 try:
     P('[POWER] cycle')
-    subprocess.run([sys.executable, r'D:\UserData\666\vmwork\mijia_plug.py',
-                    'cycle', '--delay', '6'], capture_output=True, timeout=90)
-    # v1.0.21 fix: mijia_plug.py cycle is blocking -- by the time it returns,
-    # CFE may already have autobooted past the 'Press ty' window. spam 'ty'
-    # continuously for the first 20 s so the interrupt lands regardless of
-    # when CFE opens its window; stop once we see the prompt.
+    # v1.0.21: CFE's interrupt window is only 1 s after power-on
+    # ("Press 'ty' to stop auto run (1 seconds)"). Running cycle() as a
+    # blocking call means we only start sending ty AFTER that window closes.
+    # Run the power cycle in a thread and spam ty from the main loop so the
+    # interrupt lands while CFE is still counting down.
+    def _cycle():
+        subprocess.run([sys.executable, r'D:\UserData\666\vmwork\mijia_plug.py',
+                        'cycle', '--delay', '6'], capture_output=True, timeout=90)
+    threading.Thread(target=_cycle, daemon=True).start()
     t0 = time.time(); marked = 0; got = False; last_ty = 0.0
     while time.time() - t0 < 180:
         now = time.time()
         c = cur(); cnt = c.count("Press 'ty'") + c.count('Press ty')
         if cnt > marked:
             marked = cnt; P('  prompt seen #%d @%.1f' % (marked, now-t0))
-        if 'CFE>' in c and "Press 'ty'" not in c[-500:]:
+        # v1.0.21: after spamming ty, CFE prints its prompt; the presence of
+        # the earlier 'Press ty' line in the buffer is harmless -- do not
+        # require it to be absent, that kept us waiting past the window.
+        if 'CFE>' in c:
             got = True; P('  CFE @%.1f' % (now-t0)); break
         if now - t0 < 20 and now - last_ty >= 0.15:
             send(b'ty'); last_ty = now
