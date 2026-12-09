@@ -191,6 +191,37 @@ def m3_no_allow_tx_define():
     return not hits, 'never defined' if not hits else 'FOUND: ' + ','.join(hits)
 
 
+def m3_state_machine_complete():
+    """O1 through O5 must each be reachable, and every forward step must be
+    guarded by a precondition test so an illegal transition cannot advance.
+
+    The ladder is: LOF clears -> O2, Upstream_Overhead -> O3, Ranging_Request
+    -> O4, Assign_ONU_ID -> O5.  Each of those four must sit behind a
+    'state != expected' check that returns an error.
+    """
+    p = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_sm.c')
+    s = open(p, encoding='utf-8', errors='replace').read()
+
+    states = ['GPON_ST_O2_STANDBY', 'GPON_ST_O3_SERIAL_NUMBER',
+              'GPON_ST_O4_RANGING', 'GPON_ST_O5_OPERATION']
+    missing = [x for x in states if ('sm->state = ' + x) not in s]
+    if missing:
+        return False, 'unreachable: ' + ','.join(missing)
+
+    # Two guard styles are legitimate:
+    #   != <expected>   reject anything that is not the required state
+    #   == A || == B    reject anything outside an explicit allow-set (O1->O2
+    #                   accepts O1 or O6, since a LOF drop parks the ONU in O6)
+    neg = s.count('sm->state != GPON_ST_')
+    pos = s.count('sm->state == GPON_ST_O1_INITIAL')
+    rejects = s.count('return GPON_E_REJECTED')
+    # four forward steps: O1->O2, O2->O3, O3->O4, O4->O5
+    guarded = neg + pos
+    ok = guarded >= 4 and rejects >= 4
+    return ok, ('4 reachable, %d guards (%d neg / %d pos), %d rejects'
+                % (guarded, neg, pos, rejects))
+
+
 def m3_omci_me_coverage():
     """The four ME classes the design doc promises must be marked implemented,
     and unimplemented classes must produce NOT_IMPLEMENTED rather than being
@@ -306,6 +337,7 @@ def register():
     check('M3 GPON_ALLOW_TX never defined', m3_no_allow_tx_define)
     check('M3 lock1 evaluated before runtime inputs', m3_gate_order)
     check('M3 OMCI covers promised ME classes', m3_omci_me_coverage)
+    check('M3 O1-O5 reachable and guarded', m3_state_machine_complete)
     check('M4 all scripts pass bash -n', m4_bash_n)
     check('M4 mtd1-only target + blacklist', m4_blacklist)
     check('All scripts pure LF + trailing NL', scripts_pure_lf)

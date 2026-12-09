@@ -71,6 +71,7 @@ def main():
     m4 = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
     m3 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/Makefile')
     m3omci = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_omci.c')
+    m3sm = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_sm.c')
 
     results = [
         case('ERR_PTR guard', m2,
@@ -100,6 +101,14 @@ def main():
         case('M3 OMCI ME flag', m3omci,
              lambda s: s.replace('"T-CONT",\t\t1 },', '"T-CONT",\t\t0 },'),
              'OMCI'),
+        case('M3 O5 unreachable', m3sm,
+             lambda s: s.replace('sm->state = GPON_ST_O5_OPERATION;',
+                                 'sm->state = GPON_ST_O4_RANGING;'),
+             'O1-O5'),
+        case('M3 guard removed', m3sm,
+             lambda s: s.replace('if (sm->state != GPON_ST_O3_SERIAL_NUMBER) {',
+                                 'if (0) {'),
+             'O1-O5'),
     ]
 
     print()
