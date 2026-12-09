@@ -1,0 +1,54 @@
+# M1 所有软件绕过串口的路径已耗尽（第 76 轮）
+
+> 时间：2026-12-09
+> 结论：v1.0.21 实验**必须**有光猫 USB-TTL 串口，软件无法绕过
+
+---
+
+## 一、逐一排除
+
+| 路径 | 实测 | 结论 |
+|---|---|---|
+| USB 串口 (COM3) | 只有 COM1；COM3 是 ESP32-S3 (VID_303A) Unknown | 光猫串口线未插 |
+| ESP32 JTAG 桥 | 10.0.0.169:3333 超时 | 不可用 |
+| SSH 到光猫 | 系统 ssh 可执行命令 | 但驱动内建、无模块参数、无 /dev/mem 权限 |
+| /dev/mem 直读物理地址 | `dd: Operation not permitted` | CONFIG_STRICT_DEVMEM 拒绝 |
+| 原厂 telnet | 端口 23 拒绝 | 当前镜像未开 |
+| HTTP/HTTPS | 80/443 OPEN | 但无加载镜像/操作 CFE 的接口 |
+
+## 二、SSH 能做什么、不能做什么
+
+能：
+- 读 /proc/net/dev、dmesg、uptime
+- 确认当前镜像（RINGHDR=0 = 旧镜像）
+
+不能：
+- 读物理内存（/dev/mem 被 STRICT_DEVMEM 拒绝）
+- 开 xrdp_debug（驱动内建，无 /sys/module 参数目录）
+- 加载 v1.0.21（需要 CFE loadb，无串口/telnet 通道）
+- 操作 CFE（无中断通道）
+
+## 三、结论
+
+**没有软件路径可以把 v1.0.21 加载到光猫上，也没有软件路径可以读 ring header。**
+
+唯一出路：人工把光猫 USB-TTL 串口线插回这台机器。
+
+## 四、恢复后一步到位
+
+串口回来后（若仍是 COM3）：
+```bash
+cd /d/UserData/666/tewa1000g-openwrt-port
+python scripts/boot_capture_all_probes.py   # Image.v121 已就位
+ssh root@192.168.1.1 'echo 1 > /sys/module/bcm6856_xrdp_eth/parameters/xrdp_debug'
+scp 13mb.bin root@192.168.1.1:/tmp/ ; dmesg | grep RINGHDR
+```
+
+若 COM 号变了，改脚本第 85 行的 `COM3`。
+
+判据：base[0] 的 BE16 值是否随 retok 变化。
+
+## 五、红线
+
+全程未碰 mtd0/mtd2、未 ubiformat/切槽/冷启、未写 TX 寄存器。
+本轮只读尝试，未修改设备状态。
