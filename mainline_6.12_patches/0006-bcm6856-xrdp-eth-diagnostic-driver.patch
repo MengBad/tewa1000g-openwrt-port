@@ -1,10 +1,10 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.19
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.20
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
 
-v1.0.19 (FEED RING hand-back -- the actual 514-packet freeze fix).
+v1.0.20 (FEED RING hand-back -- the actual 514-packet freeze fix).
 
 v1.0.8 removed the SBPM BN leak and still froze at 514 packets, which is
 exactly the CFE feed ring capacity (512) plus two in flight.  That number is
@@ -59,7 +59,7 @@ byte-for-byte v1.0.8.  No SBPM allocation was reintroduced.
 ---
  drivers/net/ethernet/broadcom/Kconfig            |  58 +
  drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3448 +
+ drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 3467 +
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
@@ -138,7 +138,7 @@ new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
 
-@@ -0,0 +1,3448 @@
+@@ -0,0 +1,3467 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -357,7 +357,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.19"
++#define DRV_VERSION "v1.0.20"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -2394,7 +2394,7 @@ new file mode 100644
 +	wi      = le32_to_cpup((const __le32 *)(obj + ROBJ_WRITE_IDX));
 +
 +	netdev_warn(ndev,
-+	    "XRDP v1.0.19 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++	    "XRDP v1.0.20 PROBE feed-obj@%08x: id=%u valid=%u entries=%u esz=%u maxf=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +	    (u32)CFE_RING_OBJ_ARR + (u32)FEED_RING_ID * (u32)CFE_RING_OBJ_SZ,
 +	    rid, valid, entries, esz, maxf, type, mem, base, ri, wi);
 +
@@ -2410,7 +2410,7 @@ new file mode 100644
 +		u32 wi0 = le32_to_cpup((const __le32 *)(o0 + ROBJ_WRITE_IDX));
 +
 +		netdev_warn(ndev,
-+		    "XRDP v1.0.19 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
++		    "XRDP v1.0.20 PROBE cpuring-obj@%08x: entries=%u esz=%u type=%u mem=%08x base=%08x ri=%u wi=%u\n",
 +		    (u32)CFE_RING_OBJ_ARR, e0, s0, t0, m0, b0, ri0, wi0);
 +	}
 +	/* v1.0.15: scan for the ring header instead of assuming where it is.
@@ -2510,7 +2510,7 @@ new file mode 100644
 +			const u8 *h = pool + off;
 +
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.19 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
++			    "XRDP v1.0.20 PROBE feed-hdr@%08x: w00=%04x w02=%04x w06=%04x w08=%08x w0c=%04x w0f=%02x\n",
 +			    base,
 +			    be16_to_cpup((const __be16 *)(h + 0x00)),
 +			    be16_to_cpup((const __be16 *)(h + 0x02)),
@@ -2525,7 +2525,7 @@ new file mode 100644
 +			priv->feed_ok = true;
 +		} else {
 +			netdev_warn(ndev,
-+			    "XRDP v1.0.19 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
++			    "XRDP v1.0.20 PROBE feed base %08x outside cfe-pool [%08x..%08x)\n",
 +			    base, (u32)CFE_POOL_PHYS,
 +			    (u32)CFE_POOL_PHYS + (u32)CFE_POOL_SIZE);
 +		}
@@ -2729,15 +2729,15 @@ new file mode 100644
 +		live++;
 +		if (plen > 0)
 +			netdev_warn(priv->ndev,
-+			    "XRDP v1.0.19 PDFIFO slot%02d PKT bn0=%u plen=%u w0=%08x w1=%08x\n",
++			    "XRDP v1.0.20 PDFIFO slot%02d PKT bn0=%u plen=%u w0=%08x w1=%08x\n",
 +			    i, bn0, plen, w0, w1);
 +		else if (i < 8)
 +			netdev_warn(priv->ndev,
-+			    "XRDP v1.0.19 PDFIFO slot%02d empty-pre bn0=%u plen=0 w0=%08x w1=%08x\n",
++			    "XRDP v1.0.20 PDFIFO slot%02d empty-pre bn0=%u plen=0 w0=%08x w1=%08x\n",
 +			    i, bn0, w0, w1);
 +	}
 +	netdev_warn(priv->ndev,
-+	    "XRDP v1.0.19 PDFIFO depth: live=%d plen_gt0=%d empty=%d/64 -> %s\n",
++	    "XRDP v1.0.20 PDFIFO depth: live=%d plen_gt0=%d empty=%d/64 -> %s\n",
 +	    live, live - empties, empties,
 +	    (live - empties) > 0
 +		? "Runner delivers REAL packets into PD FIFO"
@@ -2864,7 +2864,22 @@ new file mode 100644
 +}
 +
 +/* Consume up to budget PDs from the CPU-RX PD FIFO. Returns frames delivered. */
-+static int __maybe_unused xrdp_rx_pd_fifo(struct bcm6856_xrdp_priv *priv, int budget)
++/* v1.0.20: re-enabled. This function was written in v1.0.4/1.0.5 and then
++ * disabled in v1.0.6 because delivery starved at ~514 packets and the PD-FIFO
++ * scan was blamed. Eight versions later the CPU RX ring it fell back to has
++ * been measured to never receive anything (ri==wi==57 for eleven seconds under
++ * a 13MB transfer), while PD FIFO still holds only pre-filled empty slots --
++ * so the v1.0.6 attribution was wrong and the alternative was never working.
++ *
++ * The implementation here matches CFE's GetPdFromRamFifo in
++ * bcmbca_xrdp_api.c: same bn0 = (w0>>14)&0x3ffff, same plen = (w1>>2)&0x3fff,
++ * same data_offset = (w2>>6)&0x7f, same four-word clear to retire, and it
++ * writes the 0xdfc read-index ack the way CFE does.
++ *
++ * v1.0.20 calls it from the NAPI poll before the CPU RX ring scan, so if it
++ * yields nothing the previous behaviour is unchanged.
++ */
++static int xrdp_rx_pd_fifo(struct bcm6856_xrdp_priv *priv, int budget)
 +{
 +	struct net_device *ndev = priv->ndev;
 +	unsigned int i;
@@ -2966,10 +2981,14 @@ new file mode 100644
 +	unsigned int scanned = 0;
 +	int done = 0;
 +
-+	/* v1.0.6: the CFE static CPU_RX ring (0x0127e4c0) is the ONLY RX source
-+	 * in the known-good U-Boot/CFE path.  The v1.0.4/v1.0.5 PD-FIFO scan at
-+	 * core0+0x800 also wrote 0xdfc and starved delivery after ~514 pkts --
-+	 * disabled.  See bcm6856-uboot-v3.patch:527-583. */
++	/* v1.0.20: try PD FIFO first.  v1.0.6 disabled this and pointed at the
++	 * static CPU RX ring instead, but that ring has since been measured to
++	 * never carry anything (ri==wi==57 for 11 s during a 13MB push), so the
++	 * fallback below has been running on a path that produces nothing.
++	 * Ordering it first is safe: if the FIFO holds no valid slots this
++	 * returns 0 and the ring scan runs exactly as before.
++	 */
++	done = xrdp_rx_pd_fifo(priv, budget);
 +
 +	while (done < budget && scanned < RX_RING_ENTRIES) {
 +		void __iomem *ent = priv->rx_ring +
@@ -3585,7 +3604,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.19 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.20 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 
 -- 
