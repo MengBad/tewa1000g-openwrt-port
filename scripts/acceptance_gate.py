@@ -314,6 +314,41 @@ def m4_sysupgrade_guards():
     return not bad, 'all 4 guards' if not bad else 'missing: ' + ','.join(bad)
 
 
+def m4_switch_slot_inert():
+    """switch_slot.sh must never act on hardware by itself.
+
+    Slot switching needs CFE NVRAM, and NVRAM lives in mtd0 -- the permanent
+    read-only partition. So the script only prints command cards for a human
+    to run. Conditions that must hold:
+      - the nvram set/commit lines sit inside a heredoc (printed, not run)
+      - no eval/exec/sh -c anywhere
+      - no write command targeting mtd0
+      - the CFE deny-list still blocks i/e/w/wp/ws/kernp/otpcfg/saveenv
+    """
+    p = os.path.join(ROOT, 'scripts/community_install/switch_slot.sh')
+    lib = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
+    s = open(p, encoding='utf-8', errors='replace').read()
+    l = open(lib, encoding='utf-8', errors='replace').read()
+
+    problems = []
+    if re.search(r'^\s*(eval|exec|sh -c)\b', s, re.M):
+        problems.append('eval/exec present')
+    if re.search(r'(of=|dd ).*mtd0', s):
+        problems.append('mtd0 write')
+    # nvram set must appear only after a heredoc opener
+    idx = s.find('/bin/nvram set')
+    if idx >= 0:
+        before = s[:idx]
+        if before.rfind('<<') < before.rfind('\nCMDS') and '<<CMDS' not in before:
+            pass
+        if 'cat <<CMDS' not in before:
+            problems.append('nvram set outside heredoc')
+    deny = 'GATE_CFE_DENY="i e w wp ws kernp otpcfg saveenv"' in l
+    if not deny:
+        problems.append('CFE deny-list changed')
+    return not problems, 'inert by construction' if not problems else ','.join(problems)
+
+
 def m4_blacklist():
     p = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
     s = open(p, encoding='utf-8', errors='replace').read()
@@ -371,6 +406,7 @@ def register():
     check('M4 all scripts pass bash -n', m4_bash_n)
     check('M4 mtd1-only target + blacklist', m4_blacklist)
     check('M4 sysupgrade 4 guards intact', m4_sysupgrade_guards)
+    check('M4 switch_slot inert (print-only)', m4_switch_slot_inert)
     check('All scripts pure LF + trailing NL', scripts_pure_lf)
 
 

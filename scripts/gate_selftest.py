@@ -73,6 +73,8 @@ def main():
     m3omci = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_omci.c')
     m3sm = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/src/gpon_sm.c')
     m4su = os.path.join(ROOT, 'scripts/community_install/sysupgrade_slot.sh')
+    m4sw = os.path.join(ROOT, 'scripts/community_install/switch_slot.sh')
+    m4lib = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
 
     results = [
         case('ERR_PTR guard', m2,
@@ -118,6 +120,15 @@ def main():
         case('M4 UBI magic', m4su,
              lambda s: s.replace('55424923', '00000000'),
              'M4 sysupgrade'),
+        case('M4 switch_slot eval', m4sw,
+             lambda s: s.replace('emit_noop_card() {',
+                                 'eval "/bin/nvram set x 1" '
+                                 'emit_noop_card() {', 1),
+             'switch_slot'),
+        case('M4 CFE deny-list', m4lib,
+             lambda s: s.replace('GATE_CFE_DENY="i e w wp ws kernp otpcfg saveenv"',
+                                 'GATE_CFE_DENY="saveenv"'),
+             'switch_slot'),
     ]
 
     print()
