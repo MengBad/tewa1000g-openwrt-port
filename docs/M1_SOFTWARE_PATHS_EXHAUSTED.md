@@ -159,3 +159,19 @@ UART 桥未就绪 → 错过光猫 CFE 1 秒窗口。
 
 结论：软件与供电全对，问题在 GPIO4(RX←光猫TX)/GPIO5(TX→光猫RX)/GND 的物理连接。
 需在用户动 JTAG 焊点后重新焊接/连接这三根 UART 线。
+
+## 十四、第 89 轮：重焊串口后仍恒定 NUL，需确认光猫 TX 引脚
+
+用户重焊串口后，多方式验证 COM3：
+- 启动脚本（含等 ESP32 ready @2.2s）：power cycle 期间 45,840 字节全 NUL
+- 纯 raw 监听（不 reset、不发 ty）：34,320 字节全 NUL
+- 空闲态：只有 ESP32 的 CONNECTED 行，无光猫 UART 数据
+
+对照历史：boot_v112b.py 打开 COM3 只等 2 秒就抓到了 63KB 完整 CFE 日志，
+证明当时 COM3/ESP32/光猫 UART 链路是通的。当前固件/COM3/电源均证明正确，
+唯独 GPIO4 读到恒定 0x00。
+
+结论：问题在 GPIO4(RX←光猫TX) 的物理连接——重焊后可能接错引脚
+（first-row pin2）或焊到 GND/其它脚。**需用户确认接线**。
+
+已停止一切软件尝试，等待用户确认 UART 引脚。
