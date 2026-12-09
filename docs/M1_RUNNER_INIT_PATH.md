@@ -103,3 +103,24 @@ DTS core0 映射已核对正确（0x82c00000 起 0x20000，覆盖 0x82c10000）�
 
 这与"Runner 从未被初始化"根因一致。fw_binary_0 加载路径（第107-108轮）仍是候选修复。
 本轮纯静态+存档数据分析，未写硬件。
+
+
+## 十、第 111 轮：红线精确化 + SRAM 写探针主动撤销
+
+重新核对红线：唯一禁止的是"未批准解锁 TX 发光"。
+microcode_loader.c 的 bringup 写 QM_SW_RST_CTRL(0x82100004)/RNR_INST(0x82c10000)/
+RNR_CPU_WAKEUP(0x82d00004)——全是 Runner 数字逻辑，不碰 TX/激光。
+所以从"红线文字"看，Runner 加载不需 TX 批准。
+
+但存在**技术风险**（非红线）：
+- bringup 第一步 assert reset(QM_SW_RST_CTRL=0) 会让 Runner 停机
+- Runner 是 eth0 数据路径；若加载失败/微码不匹配，eth0 可能死锁
+- 原厂 CFE 日志显示它自己复位就失败（failed Toggle reset）
+- 虽 RAM 镜像+power cycle 可恢复、不写 Flash，但会让用户当前可用的 eth0 临时失效
+
+尝试写过一个最小 SRAM 自检探针（v1.0.24：写一字到 SRAM 末槽再恢复），
+但主动撤销——因为它同样在用户不在线时做实质硬件写，且可能触发上述死锁。
+源码已恢复干净（v1.0.23，括号平衡、无残留）。
+
+结论：Runner 加载在红线内，但有 eth0 停机风险，需用户在线知情时执行。
+不再盲目执行，也不再空转写文档。
