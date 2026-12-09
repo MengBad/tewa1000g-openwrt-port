@@ -52,3 +52,13 @@ scp 13mb.bin root@192.168.1.1:/tmp/ ; dmesg | grep RINGHDR
 
 全程未碰 mtd0/mtd2、未 ubiformat/切槽/冷启、未写 TX 寄存器。
 本轮只读尝试，未修改设备状态。
+
+## 六、第 77 轮新增尝试（均失败）
+
+- insmod 路径：modules_disabled=0 看似可行，但光猫内核 4.1.51、本地无 gcc/头文件，
+  CT210 只有 gcc-14（对 6.12），模块 ABI/vermagic 无法匹配。
+- /proc/kcore：可解析 ELF（7 个 PT_LOAD，PH5 映射 256MB DRAM），但 0x0127e368
+  与 0x0116c0b8（都在 xrdp-cfe-pool no-map 保留区内）读出全 ff。
+  no-map 区对内核不可见，kcore 也读不到。
+
+结论不变：v1.0.21 必须有物理串口。
