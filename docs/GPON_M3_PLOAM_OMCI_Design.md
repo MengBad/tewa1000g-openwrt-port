@@ -285,6 +285,11 @@ enum gpon_tx_verdict gpon_tx_gate_eval(const struct gpon_tx_gate *g)
 
 `make -C tests run` 共 **23 个测试函数 / 166 条断言**。
 
+> **数字口径说明**：源码里 `grep -c 'CHECK('` 得到 **154**（含 1 处 `#define CHECK`），
+> 静态断言点是 **153**；差额来自 3 处 `for` 循环里的断言，按实际迭代次数展开后合计 **166**，
+> 与运行时输出 `RESULT: 166 passed, 0 failed, 166 total` 一致。
+> 两个数字都对，只是「源码条数」与「运行时条数」口径不同。
+
 | # | 测试函数 | 覆盖点 |
 | :--- | :--- | :--- |
 | 1 | `test_ploam_crc_and_parse` | CRC-8 正确性、单比特翻转必须失败、长度 12/14 必须拒绝 |
