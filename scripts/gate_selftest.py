@@ -2,13 +2,18 @@
 # -*- coding: utf-8 -*-
 """Negative self-test for acceptance_gate.py.
 
-A gate that can never fail is worthless. This proves the ERR_PTR check
-actually detects an unguarded devm_ioremap: it copies the M2 source, strips the
-IS_ERR guard, runs the gate, asserts a failure is reported, then restores.
+A gate that cannot fail proves nothing. This mutates a real file for each guard,
+asserts the gate rejects it *by the specific check*, and restores in a finally
+block. Every mutation targets a distinct safety property:
+
+  1. ERR_PTR guard   strip IS_ERR around devm_ioremap -> laser write could fault
+  2. M4 target       point ubiformat at mtd2         -> stock slot could be erased
+  3. M4 blacklist    shrink it to mtd0 only          -> mtd2/3/4 unprotected
+  4. M3 ALLOW_TX     inject -DGPON_ALLOW_TX          -> laser path compiled in
 
     python scripts/gate_selftest.py
 
-Exit 0 when the gate correctly rejects the broken source and accepts the good one.
+Exit 0 only when all four mutations are caught and the tree is restored.
 """
 import os
 import shutil
@@ -17,60 +22,93 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SRC = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
-
-ANCHOR = 'if (IS_ERR(g_gpon) || IS_ERR(g_wan) || !g_gpon || !g_wan) {'
-BROKEN = 'if (!g_gpon || !g_wan) {'
+TMP = tempfile.gettempdir()
 
 
-def gate_ok():
+def gate():
     r = subprocess.run([sys.executable, 'scripts/acceptance_gate.py'],
                        cwd=ROOT, capture_output=True, text=True)
     return r.returncode == 0, r.stdout
 
 
-def main():
-    ok, out = gate_ok()
-    if not ok:
-        print('baseline already failing; cannot self-test')
-        print(out[-800:])
-        return 1
-    print('baseline: gate passes')
-
-    bak = os.path.join(tempfile.gettempdir(), 'm2_gate_selftest.c')
-    shutil.copy(SRC, bak)
+def case(name, path, mutate, expect_token):
+    """mutate(path) -> broken text; gate must fail and mention expect_token."""
+    bak = os.path.join(TMP, 'selftest_' + os.path.basename(path))
+    shutil.copy(path, bak)
     try:
-        s = open(bak, encoding='utf-8').read()
-        if ANCHOR not in s:
-            print('anchor not found; M2 source changed, update this self-test')
-            return 1
-        broken = s.replace(ANCHOR, BROKEN)
-        broken = broken.replace(
-            'int eg = IS_ERR(g_gpon) ? PTR_ERR(g_gpon) : -ENOMEM;', 'int eg = -ENOMEM;')
-        broken = broken.replace(
-            'int ew = IS_ERR(g_wan) ? PTR_ERR(g_wan) : -ENOMEM;', 'int ew = -ENOMEM;')
-        open(SRC, 'w', encoding='utf-8').write(broken)
-
-        ok2, out2 = gate_ok()
-        if ok2:
-            print('FAIL: gate accepted an unguarded ioremap -- the check is broken')
-            return 1
-        hit = 'ERR_PTR' in out2 and 'unguarded' in out2
-        print('negative: gate rejected the stripped source (%s)' %
-              ('correctly' if hit else 'but not via the ERR_PTR check'))
-        if not hit:
-            return 1
+        good = open(bak, encoding='utf-8').read()
+        broken = mutate(good)
+        if broken == good:
+            print('  %-22s SKIP (anchor not found, source changed)' % name)
+            return False
+        open(path, 'w', encoding='utf-8').write(broken)
+        ok, out = gate()
+        if ok:
+            print('  %-22s FAIL (gate accepted broken input)' % name)
+            return False
+        if expect_token not in out:
+            print('  %-22s FAIL (rejected, but not by this check)' % name)
+            return False
+        print('  %-22s OK (caught by %s)' % (name, expect_token))
+        return True
     finally:
-        shutil.copy(bak, SRC)
+        shutil.copy(bak, path)
 
-    ok3, _ = gate_ok()
-    if not ok3:
-        print('FAIL: source not restored to a passing state')
+
+def main():
+    ok0, out0 = gate()
+    if not ok0:
+        print('baseline failing; cannot self-test')
+        print(out0[-600:])
         return 1
-    print('restored: gate passes')
+    print('baseline: 16/16')
     print()
-    print('SELFTEST OK -- the ERR_PTR check detects a real regression')
-    return 0
+
+    m2 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-runner/src/bcm6856_gpon_runner.c')
+    m4 = os.path.join(ROOT, 'scripts/community_install/lib_gate.sh')
+    m3 = os.path.join(ROOT, 'openwrt_packages/bcm6856-gpon-ploam/Makefile')
+
+    results = [
+        case('ERR_PTR guard', m2,
+             lambda s: s.replace(
+                 'if (IS_ERR(g_gpon) || IS_ERR(g_wan) || !g_gpon || !g_wan) {',
+                 'if (!g_gpon || !g_wan) {'
+             ).replace(
+                 'int eg = IS_ERR(g_gpon) ? PTR_ERR(g_gpon) : -ENOMEM;',
+                 'int eg = -ENOMEM;'
+             ).replace(
+                 'int ew = IS_ERR(g_wan) ? PTR_ERR(g_wan) : -ENOMEM;',
+                 'int ew = -ENOMEM;'),
+             'ERR_PTR'),
+        case('M4 target device', m4,
+             lambda s: s.replace('readonly GATE_TARGET_DEV="/dev/mtd1"',
+                                 'readonly GATE_TARGET_DEV="/dev/mtd2"'),
+             'M4 mtd1-only'),
+        case('M4 blacklist', m4,
+             lambda s: s.replace(
+                 'readonly GATE_BLACKLIST_DEV="/dev/mtd0 /dev/mtd2 /dev/mtd3 /dev/mtd4"',
+                 'readonly GATE_BLACKLIST_DEV="/dev/mtd0"'),
+             'M4 mtd1-only'),
+        case('M3 ALLOW_TX', m3,
+             lambda s: s.replace('include $(TOPDIR)/rules.mk',
+                                 'TARGET_CFLAGS += -DGPON_ALLOW_TX\n\ninclude $(TOPDIR)/rules.mk', 1),
+             'ALLOW_TX'),
+    ]
+
+    print()
+    ok1, _ = gate()
+    if not ok1:
+        print('FAIL: tree not restored to a passing state')
+        return 1
+    print('restored: 16/16')
+
+    caught = sum(1 for r in results if r)
+    print()
+    if caught == len(results):
+        print('SELFTEST OK -- %d/%d mutations caught' % (caught, len(results)))
+        return 0
+    print('SELFTEST INCOMPLETE -- %d/%d caught' % (caught, len(results)))
+    return 1
 
 
 if __name__ == '__main__':
