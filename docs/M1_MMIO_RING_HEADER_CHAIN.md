@@ -50,3 +50,17 @@ kcore 在 v1.0.21 镜像不可用（CONFIG 未编），
 ## 五、红线
 
 纯静态分析，未碰硬件，未写任何寄存器。
+
+## 六、第 93 轮追加：符号未导出（实现约束）
+
+实机/交叉核对：
+- nm -D rdpa.ko 查 RDD_CPU_RING_DESCRIPTORS_TABLE / cpu_ring_read_idx -> 无
+- ONT /proc/kallsyms 查同名 -> 无
+
+即该地址表符号**未导出**，v1.0.22 外部驱动无法用符号名访问。
+可选路径：
+1. 通过 rdpa 模块 .data 基址 + 固定偏移 0x32890 直接读（需先定位模块基址）
+2. 反汇编确认 cfe_pool 那条 CFE ring-object 链是否另有等价 READ INDEX
+3. 回到 M2 微码加载方案（需用户批准写 TX）
+
+在解决跨模块访问前，不写任何硬件。
