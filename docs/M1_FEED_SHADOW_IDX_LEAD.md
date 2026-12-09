@@ -57,3 +57,22 @@ objdump -r 查 76e40 重定位：
 - 只读 dump 该结构 +2018 偏移、以及描述符表指针
 
 在拿到实测值前仍不写任何东西。
+
+## 七、第 97 轮：探针可行性前提已核实
+
+实测（实机 6.12.120，无 KASLR）：
+- find_module @ ffffffc0800b5d00（T，kallsyms 可见，两次读数一致）
+- kallsyms_lookup_name @ ffffffc0800d4560
+- module_address_lookup / __module_address 均可见
+- cmdline 无 kaslr -> 地址稳定，可用函数指针直接调用
+- rdpa.ko .bss: VMA=0 size=0x2b6878，.bss+0xb0ac0 在范围内（合法）
+
+实现 v1.0.23 只读探针的剩余前提：
+1. 需要内核真正的 struct module 定义（含 core_layout.base/size），
+   用户态 tools 头是截断版，必须取内核源码 include/linux/module.h 的完整定义。
+2. .bss+0xb0ac0 处结构的内部布局需从反汇编交叉确认：
+   - feed shadow_write_idx 在 +2018 (0x7e2)
+   - CPU ring 描述符表指针字段名/偏移待定
+3. 该探针只读、RAM 镜像、不写 TX/Flash -> 红线内，但尚未实现。
+
+在结构布局未精确确认前，不写可能读错偏移的探针（避免假数据误导）。
