@@ -303,3 +303,33 @@ U-Boot TFTP 27MB 成功 = CFE 状态是好的、可被简单轮询驱动消费�
 而非我们手写的裸 ring 轮询。这比"重写 rdpa"更具体、有现成代码参考。
 
 本轮纯静态，未写硬件。
+
+
+## 十八、第 122-123 轮：CPU_WAKEUP 写成功但 scp 仍冻结 —— 假设证伪
+
+假设：CWAKE@0x82d00004 恒 0（15/15 HWSNAP），U-Boot tx_cmd.c:252 明示
+"Without this the Runner never looks at the ring"。Linux 启动把 CFE 设置的
+wakeup 清零且驱动从不写 -> Runner 不看 ring -> 死锁。
+
+v1.0.26 在 open 时加 writel(1, GLOBAL_CPU_WAKEUP)（Runner 数字寄存器，
+红线外，非 TX/激光、非 0x82c00800 doorbell）。
+
+实测：
+- CPU_WAKEUP <- 1 写成功，readback=00000001（探针打印 2 次，证明 open 执行）
+- 13MB scp 仍 rc=1 Broken pipe，设备随后 eth0 死锁（PING_DOWN）
+- dev sha 为空（文件未传完）
+
+结论：**CPU_WAKEUP 写成功但 Runner 仍不投递。假设证伪。**
+CWAKE=0 不是根因（或不是唯一因素）——wakeup 已设，死锁照旧。
+
+boot 时序说明：v126 加载尝试 6 次，3 次抓到 CFE 成功 booti，3 次因
+CFE 中断窗口抖动失败（no CFE）或 U-Boot loadb 竞争失败。这是已知老问题。
+
+至此 M1 驱动侧单点假设全部证伪（14+ 项 + CPU_WAKEUP）。
+联合前几轮：原厂闭源 rdpa 栈能通、U-Boot 复用 CFE 状态能通、
+mainline 自研裸 ring 驱动所有单点修复都失败。
+
+故障层级已确定在 CFE 闭源微码/数据面架构层，非 Linux 驱动单点 bug。
+补丁恢复 v1.0.23 只读基线（v1.0.26 wakeup 写无效，不保留）。
+
+红线：wakeup 写在红线外，scp 死锁已 power cycle 可恢复，未写 Flash/mtd。
