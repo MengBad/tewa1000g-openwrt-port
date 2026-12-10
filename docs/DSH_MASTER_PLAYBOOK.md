@@ -1,30 +1,29 @@
 # TEWA-1000G (BCM6856) OpenWrt 25.12 全能力开源攻坚 — DSH 独立推进总纲与多 Agent 协同作战手册
 
-> **生效日期**：2026-12-09 | **仓库路径**：`D:\UserData\666\tewa1000g-openwrt-port\` | **远端**：`https://github.com/MengBad/tewa1000g-openwrt-port.git`
-> **编写目的**：本手册汇聚了截至 2026-12-09 全部真机实测铁证、寄存器映射、已证伪坑点、安全红线、分阶段路线图与多 Agent 并行协同协议。**DSH（DeepSeek Harness）可直接以本文件为最高行动纲领，无须 Antigravity 介入即可独立、安全、零踩坑推进至最终目标。**
+> **生效日期**：2026-12-10（v2.0 更新） | **仓库路径**：`D:\UserData\666\tewa1000g-openwrt-port\` | **远端**：`https://github.com/MengBad/tewa1000g-openwrt-port.git`
+> **编写目的**：本手册汇聚了截至 2026-12-10 全部真机实测铁证、寄存器映射、已证伪坑点、安全红线、分阶段路线图与多 Agent 并行协同协议。**DSH（DeepSeek Harness）必须严格以本文件为最高行动纲领推进至最终目标，严禁偏航。**
 
 ---
 
-## 一、项目终极目标与当前精确基线（2026-12-09 03:29）
+## 一、项目终极目标与当前精确基线（2026-12-10 15:50）
 
-### 1.1 终极目标
-1. **全能力主线 OpenWrt `25.12`（Linux `6.12.120` LTS）**：稳定千兆满 MTU `eth0`、Wi-Fi、USB、双槽安全 NAND 冷启动、`sysupgrade`、社区免焊串口一键刷入方案。
-2. **Route 3 完全开源 GPON 光口**：先在书房把全套软件地基（Runner 14 核 PON 微码 + GEM 数据面 + PLOAM `O2→O5` + 轻量 OMCI + SN/LOID/VLAN 配置）做到位并双槽落盘，让用户**只跑一趟光纤房**完成 `O1→O2` 物理层验收；后续在严格 TX 突发安全门禁下再冲刺 `O3→O5` 真正光口上网。
+### 1.1 终极目标（绝对不可偏离！）
+1. **全能力主线开源 OpenWrt `25.12`（Linux `6.12.120` LTS）**：稳定千兆满 MTU `eth0`、Wi-Fi、USB、双槽安全 NAND 冷启动、`sysupgrade`、社区免焊串口一键刷入方案。
+2. **Route 3 完全开源 GPON 光口**：先把书房能做的全套地基（千兆满 MTU `eth0` + 双槽免串口冷启 + Runner 14 核 PON 微码 + GEM 数据面 + PLOAM `O2→O5` + 轻量 OMCI + SN/LOID/VLAN 配置）做稳验实，让用户**只跑一趟光纤房**完成 `O1→O2` 物理层验收；后续在严格 TX 突发安全门禁下再冲刺 `O3→O5` 真正光口上网。
+3. **绝对禁令：严禁倒退回旧 `v9/v13`（OpenWrt 21.02 + Linux `4.1.51` 闭源 Broadcom HAL）路线！** 任何 Agent 都不得再查 `v5root` / `owrt_v9` / `v13` / `opticaldetect` 或推销闭源/混合方案。
 
 ### 1.2 当前已实机验证的资产基线
 | 子系统 | 当前状态 | 权威路径 / Commit |
 | :--- | :--- | :--- |
-| **仓库基线（本地已提交、未推送）** | 📌 HEAD = `e7fcea4`（M2/M3/M4 交付提交为 `c1c6677`）；`origin/main` 仍为 `76baecf`，**领先 2 个提交，推送待网络恢复** | `git rev-parse HEAD` → `e7fcea442c08…` |
 | **OpenWrt 25.12 + Linux 6.12.120** | ✅ 纯 RAM 稳定启动、SSH/LuCI HTTP 200 | PVE CT 210 `/root/work/openwrt-25.12/` |
 | **U-Boot `2025.10` v3** | ✅ 纯 RAM `ping 192.168.1.2 is alive` | `bcm6856-uboot-v3.patch`、`u-boot-512M-0x10000000-v3.bin` |
 | **GPON Phase 1 (`v0.4.0-phase1.7-rxonly`)** | ✅ 已内置 `AUTOLOAD@90` + `/usr/bin/gpon-watch`；五重 TX 熔断 `LOCKED`（`TX_Bias=0.000 mA`）；I2C DOM + SerDes PMI 只读实机打通；支持 `serdes_rx_45=1` | `openwrt_packages/bcm6856-gpon-rx/`（`commit da20442`） |
-| **GPON Phase 2 静态逆向蓝图** | ✅ 100% 完成（SerDes PMI/95 步分类、PMD、Runner 14 核微码窗口） | `docs/BCM6856_GPON_Phase2_Blueprint.md` 及 5 份 `GPON_P2_*.md` |
-| **原厂 CFE 按键/Web 恢复审计** | ✅ 实锤无 GPIO 按键轮询、Web POST 拒收裸 UBI，确定社区免串口走原厂 Telnet `;` 提权 | `docs/CFE_Button_Web_Audit.md` |
+| **原厂 4.1.51 13MB 对照实验** | ✅ 连跑两次 13 MB `scp` SHA256 100% 一致，彻底排除硬件/网线/PC 网卡故障 | `commit 1def51f` |
 | **双槽格式与分区核验** | ✅ `cfe.ubi.bin` 100% 兼容原厂 CFE 冷启；`mtd1`=备槽，`mtd2`=原厂主槽，CFE `Boot image=1` | 零写 Flash，原厂 `mtd2` 完好 |
-| **M1 `eth0` XRDP 满 MTU 514 包冻结** | ❌ **未闭环**：v1.0.8 / v1.0.9 / v1.0.10 三版实测全 FAIL（19.2 / 20.3 / 19.3 s Broken pipe，`retok` 冻在 514）。根因已定位到指令级方向（CPU RX ring `+0x0C` 硬件 READ INDEX 从未被推进），v1.0.11 未生成。补丁内 `DRV_VERSION` 仍为 `v1.0.9` | `mainline_6.12_patches/0006-bcm6856-xrdp-eth-diagnostic-driver.patch`；`docs/M1_Test_Record.md`、`docs/XRDP_v109_Refill_Audit.md`、`docs/XRDP_CPURX_Refill_Protocol.md` |
-| **M2 Runner 微码 + GEM 数据面** | 🟡 **离线已交付 / 门禁未跑**（4 文件 1473 行；五重熔断 + `pon0` 零发射；CT210 编译门禁与真机门禁未执行） | `openwrt_packages/bcm6856-gpon-runner/`；`docs/GPON_M2_Runner_GEM_Design.md` |
-| **M3 PLOAM/OMCI 用户态栈** | 🟡 **离线已交付 / 单测未留痕**（13 文件 3575 行；23 测试函数 / 166 条断言静态可数；仓库内无单测运行日志） | `openwrt_packages/bcm6856-gpon-ploam/`；`docs/GPON_M3_PLOAM_OMCI_Design.md` |
-| **M4 社区免串口安装与 sysupgrade** | 🟡 **离线已交付 / 真机未验**（6 脚本 1544 行；`bash -n` 6/6、`ubiformat` 唯一写入点 `/dev/mtd1`、危险 CFE 命令 0 命中；免串口切槽仍待实机确认） | `scripts/community_install/`、`releases/openwrt-25.12-tewa1000g/FLASH_GUIDE.md`；`docs/GPON_M4_Community_Install_Design.md` |
+| **M1 `eth0` 主线 6.12 满 MTU（硬熔断停机）** | ❌ **2 轮实质编译+实机已用尽，未闭环，按 §5.3 硬熔断停止盲改**。第 1 轮 hunk 头行数错误（4721→4742 已修）；第 2 轮 `make -j4 V=s` 编译 PASS（v2.0.0 驱动 + XR2 rebuild，0 error），纯 RAM 实机驱动加载零 Oops，但 **13MB scp 门禁因 SSH 不通未能启动**。串口铁证：`INST verdict swap_match=0/8 raw_match=0/8 -> firmware NOT ours -- CFE loaded something else`（Runner 微码不属于本驱动）+ `no OWN position moved GTPKT` + `PDFIFO slots_with_data=0/64`。根因：缺 Runner 14 核 INST/PRED 微码二进制（未公开），`init_data[]` 只配寄存器不含微码。设备已断电恢复原厂 21.02.7，零 flash 写入、零变砖。详见阻塞清单。 | `docs/M1_V200_HARDWALL_BLOCKER.md`、`docs/logs/m1_v200_scp13mb.md`、`mainline_6.12_patches/0006-bcm6856-xrdp-eth-diagnostic-driver.patch`（v2.0.0 编译 PASS） |
+| **M2 Runner 微码 + GEM 数据面** | ✅ **CT 210 编译门禁 PASS**（仓库版 runner.c 1313 行同步后 `make -j4` 三步法 RC=0，`kmod-bcm6856-gpon-runner-6.12.120-r1.apk` @08:46:30，0 error）；五重熔断 + `pon0` 零发射。桌边实机加载零 Oops 待 M1 微码问题解决后一并验证 | `openwrt_packages/bcm6856-gpon-runner/`；`docs/GPON_M2_Runner_GEM_Design.md` |
+| **M3 PLOAM/OMCI 用户态栈** | ✅ **本地单测 23 测试/166 断言全 PASS**（MSVC 实跑，退出码 0，`STATUS: PASS`）+ **CT 210 编译门禁 PASS**（7 源码 hash 与仓库一致，`bcm6856-gpon-ploam-1.apk`）；证据留痕 | `openwrt_packages/bcm6856-gpon-ploam/`、`docs/M3_UNITTEST_EVIDENCE.md`、`tests/unittest_native.md` |
+| **M4 社区免串口安装与 sysupgrade** | ✅ **静态 READY**（6 脚本 1544 行，唯一 mtd1 写点 `ubiformat`，危险 CFE 命令零执行，Boot image 仅 1↔0）+ **CT 210 权威 `bash -n 6/6` PASS**（bash 5.2.37）；真机动态验证随 M1 闭环后做 | `scripts/community_install/`、`docs/M4_STATIC_AUDIT.md`、`releases/openwrt-25.12-tewa1000g/FLASH_GUIDE.md` |
 
 ---
 
@@ -83,14 +82,14 @@
 - **已确认踩坑（禁止再走弯路！）**：
   1. **1514B 满 MTU 帧用 `abs=1`（`paddr=0x0117xxxx`，步长 `0x840=2112B`）**：必须经 `xrdp-cfe-pool` 虚拟地址读取，不可走 `fpm_idx()`（否则全部报 `rx_bad_phys` 丢包）。
   2. **`core0+0x800`（`0x82c00800`）是 CPU-TX doorbell handshake（`0x01000010 ↔ 0x01000030`）**：**绝不能清零**，否则 TX 死锁导致 `SSH never stable`（`v1.0.4` 教训）。
-  3. **已实机证伪、勿再盲改的方向**：
-     - 写 `0xdfc`（`LAST_READ_INDEX`）—— U-Boot/CFE 从不写此寄存器（`v1.0.6` 证伪）；
-     - 扫 PD-FIFO index 1..63 —— Runner 没往这里投包（`v1.0.5` 证伪）；
-     - `rest_w0` 四字比对 —— 破坏 SSH 握手（`v1.0.7` 证伪）；
-     - SBPM TX 泄漏 —— 修复后仍卡 514（`v1.0.8` 证伪）；
-     - 分片 `sleep` 绕路 —— 硬件缓冲池耗尽不会随时间自愈（已证伪）；
-     - `loadb 0x01000000` —— 与 CFE 自身缓冲池冲突（已证伪）。
-  4. **正确排障方法**：只信 **`cferam.000` / `rdpa.ko` 真实反汇编**（Feed Ring / Recycle Ring / FPM 归还指令）+ 实机 13 MB 标准 `MTU=1500` 单次 `scp -O`（验证 `retok > 9000`、`SHA256` 一致、`rx_bad_phys=0`、零 Oops）。
+  3. **已实机证伪、严禁再重复试的死胡同（`v1.0.4..v1.0.26` 125 轮总教训）**：
+     - 复用 CFE 残留裸环 `0x0127e4c0` 的全部微调（`0xdfc`、PD-FIFO index 1..63、`rest_w0`、SBPM TX、shadow `write_idx`、valid-bit、`CPU_WAKEUP`、NAPI、分片 `sleep`、`loadb 0x01000000`）**全部已证伪**——Linux 6.12 启动后已扰动 CFE 裸机数据面，**禁止再在 CFE 残留环上打任何补丁！**
+     - **不置位 Runner core reset 直接写 SRAM 会立刻死锁 `eth0`**（Round 111 `5da4433` 铁证）。
+  4. **唯一正确的架构级主攻路径（Round 119–121 已锁定）**：
+     - 直接从 `hardware/bcm6856_src/` 提取最小化 **ETH-only `data_path_init`**，在 Linux 6.12 驱动里完成**干净的 Linux 自有 XRDP 初始化**：
+       1. 置位 Runner core reset；
+       2. 分配 Linux 自有 `dma_alloc_coherent` RX/TX ring，初始化 FPM / SBPM / `BBH_RX` / UNIMAC / Runner 最小 ETH 收发路径（严格 ETH-only，**绝不碰任何 GPON TX 寄存器**）；
+       3. 释放 Runner core reset，验证标准 `MTU=1500` 单次 `scp -O` 13,107,200 B 100% 传完（`SHA256` 一致、`rx_bad_phys=0`、0 Oops）。
 
 ### 3.3 GPON 硬件寄存器铁证（绝对禁止用旧的 `0x57/0x58` 偏移！）
 - **致命避坑**：原厂 `gponstack.ko` 里的 `0x57/0x58/0x5b/0x5e` 是**全局寄存器索引，不是字节偏移**！真实 GPON MAC 寄存器全为 32 位 `u32`：
@@ -149,25 +148,25 @@
 [Coordinator 更新文档 + `git commit` + `git -c http.sslBackend=openssl push origin main`]
 ```
 
-### 5.3 异常处理与自动降级规则
-1. **单次实验证伪即停（防死循环）**：同一个假设实机验证失败后，**禁止连续盲改超过 2 轮**；必须回退到静态反汇编（`objdump`）或硬件寄存器对比抓凶，拿到新证据后再改代码。
-2. **PVE / CT 210 不可达**：先查本地 `ping`/`arp`/路由与 PVE `journalctl` 实证，不盲猜原因；恢复后先查 `build.done` 再决定是否 `-j2` 续编。
-3. **模型限流（429）或会话超长（11115/11133）**：按 2.4 节顺位切到下一个 Free 账号/空白会话，首条消息直接引用本文件 `docs/DSH_MASTER_PLAYBOOK.md` + `git log -n 5` 实现零上下文损耗接力。
+### 5.3 异常处理、防偏航与硬熔断规则（血泪铁律！）
+1. **防空转硬熔断**：任何驱动架构假设最多允许 **2 轮实质编译与实机验证**；2 轮仍被硬件/未公开微码卡死时，**立即停机输出精确阻塞清单（精确到寄存器/函数名）并退出 `/goal`**，绝不允许空转 100 轮！
+2. **禁止垃圾提交**：没有实质代码改动或新实机突破时，**禁止 `git commit`**（严禁每轮提交 `analys` / `handoff` / `decision brief` 刷屏）。
+3. **禁止偏航旧路线**：任何情况下**严禁切换或调研 `v9/v13`（Linux 4.1.51 闭源 HAL）**，唯一主线是 OpenWrt `25.12`（Linux `6.12.120`）+ 全开源 GPON。
+4. **PVE / CT 210 不可达**：先查本地 `ping`/`arp`/路由与 PVE `journalctl` 实证，不盲猜原因；恢复后先查 `build.done` 再决定是否 `-j2` 续编。
+5. **防会话膨胀**：单个会话超过 ~1000 条消息或触发 `code 11115`/`11133` 时，立即新开空白会话并引用本手册 + `git log -n 5` 无损接力。
 
 ---
 
-## 六、一键启动 DSH 的标准总控指令（复制即用）
-
-> 当你需要让 DSH 独立长期推进（或新开会话续接）时，直接发送下面这段提示词给 DSH（推荐使用 `/goal` 或 `/teamwork`）：
+## 六、一键启动 DSH 的标准 `/goal` 总控指令（v2.0，复制即用）
 
 ```text
-请严格阅读并遵守 D:\UserData\666\tewa1000g-openwrt-port\docs\DSH_MASTER_PLAYBOOK.md（本项目最高总纲、技术防坑库、安全红线与多 Agent 协同协议）。
+/goal 严格按 D:\UserData\666\tewa1000g-openwrt-port\docs\DSH_MASTER_PLAYBOOK.md（v2.0）完成 TEWA-1000G 主线 OpenWrt 25.12（Linux 6.12.120）M1–M4 书房全量地基闭环（千兆满 MTU eth0 + M2/M3 编译单测门禁 + 双槽 mtd1 免串口冷启）！
 
-请立即按以下流程推进：
-1. 先核查当前最新状态（`git log -n 5`、`mainline_6.12/openwrt_initramfs/` 最新实测日志以及 `hrun-mxf15rab-cedbbe` 的 `eth0 v1.0.9` 13MB 压测结果）。
-2. 启用多 Agent 协同模式（严格遵守 5.1 节排他锁：仅 1 个 Agent 碰 COM3/光猫，仅 1 个 Agent 在 CT 210 `make -j4` 编译，其余 Agent 离线并行开发与单测）：
-   - 优先完成 **M1**（`eth0` 13MB 满 MTU 100% 通关 → `ubiformat /dev/mtd1` + CFE `c` 切 `Boot image=0` + 真断电冷启验机，绝不碰 `mtd2` 原厂与 `mtd0` 代码区）；
-   - 同时离线并行推进 **M2**（Runner 14 核 PON 微码加载 + GEM 数据面）、**M3**（PLOAM O2–O5 状态机 + 轻量 OMCI + 单测，默认 `mode=rx_only` 五重 TX 熔断锁死）、**M4**（社区免串口双槽安装脚本 + `sysupgrade`）。
-3. 严守全部安全红线（严禁 `wincu`、严禁 `git gc`、严禁提交二进制、严禁在未经用户批准前解锁 TX 发光、push 必须用 `git -c http.sslBackend=openssl push origin main`）。
-4. 每完成一个里程碑（M1/M2/M3/M4）立即更新文档并推送 GitHub，给我一份带实测日志路径与 commit hash 的精炼验收报告，直到书房全量地基（M1–M4）全部闭环、具备“光纤房一趟验收 M5”的完备条件！
+铁律（违反任何一条即失败）：
+1. 唯一主线是 OpenWrt 25.12（Linux 6.12.120）+ 全开源 GPON；绝对禁止碰旧 v9/v13（4.1.51 闭源 HAL）！
+2. 禁止在 CFE 残留环（0x0127e4c0）上再打任何补丁！M1 直接从 hardware/bcm6856_src/ 提取最小化 ETH-only data_path_init（先置位 Runner core reset → 建 Linux 自有 dma_alloc_coherent RX/TX ring + FPM/SBPM + BBH_RX/UNIMAC → 释放 reset；绝不碰任何 GPON TX 寄存器，五重熔断锁死）。
+3. 并行完成已离线落盘的 M2/M3 门禁：把 openwrt_packages/bcm6856-gpon-runner（M2）与 bcm6856-gpon-ploam（M3，先跑通 23 测试 / 166 断言并留日志）接入 CT 210 `make -j4` 编译验收，绝不破坏 `gpon-watch v0.4.0` 五重 TX 硬件熔断！
+4. 没有实质代码改动或真机突破禁止 git commit；严禁刷 analys/handoff 空转提交；严禁 wincu、严禁 git gc、严禁提交二进制、CT 210 编译一律 make -j4（严禁 -j8）、push 用 git -c http.sslBackend=openssl push origin main。
+5. 硬件红线：仅当 13,107,200 B 标准 MTU=1500 scp -O 100% 传完（SHA256 一致、rx_bad_phys=0、0 Oops）后，才执行 ubiformat /dev/mtd1（绝不碰 mtd2 原厂主槽与 mtd0 代码区）→ CFE c 仅改 Boot image 1→0 → mijia_plug.py cycle 真断电免串口冷启验机（ping + SSH + gpon-watch v0.4.0 + LuCI HTTP 200）。
+6. 硬熔断：M1 data_path_init 最多允许 2 轮实质编译+实机验证；若 2 轮后仍遇未公开硬件/微码硬墙，立即停止 /goal 并输出精确到寄存器/函数名的阻塞清单汇报给用户，绝不空转！
 ```
