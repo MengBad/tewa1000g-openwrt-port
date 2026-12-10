@@ -1,5 +1,5 @@
 From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.26
+Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.23
 
 Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
 CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,3522 @@
+@@ -0,0 +1,3508 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -356,7 +356,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.26"
++#define DRV_VERSION "v1.0.21"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -2555,20 +2555,6 @@ new file mode 100644
 +	priv->tx_last_egress = readb(priv->core0 + RNR_EGRESS_CNT);
 +	priv->tx_cfe_gtpkt = priv->mib ?
 +		readl(priv->mib + UNIMAC_MIB_GTPKT) : 0;
-+	/* v1.0.26: WAKE THE RUNNER CPU.  U-Boot tx_cmd.c:252 says it plainly:
-+	 * "Without this [writel(1, TX_CPU_WAKEUP)] the Runner never looks at
-+	 * the ring."  Measured CWAKE@0x82d00004 = 00000000 on every HWSNAP
-+	 * (15/15) -- Linux boot leaves the CPU thread asleep.  CFE set it before
-+	 * Linux, which is why U-Boot TFTP (reusing CFE state) works and our
-+	 * driver does not.  This is a Runner DIGITAL register, NOT a TX/laser
-+	 * fuse (red lines are at 0x82dbxxxx) and NOT the 0x82c00800 doorbell.
-+	 */
-+	if (priv->global) {
-+		writel(1, priv->global + GLOBAL_CPU_WAKEUP);
-+		mb();
-+		netdev_warn(ndev, "XRDP v1.0.26 CPU_WAKEUP <- 1 (rb=%08x)\n",
-+			    readl(priv->global + GLOBAL_CPU_WAKEUP));
-+	}
 +	hrtimer_start(&priv->rx_hrtimer, ns_to_ktime(1000000LL), HRTIMER_MODE_REL);
 +	netdev_info(ndev, "XRDP eth0 opened (%s, BE descriptors, SBPM TX, xrdp_debug=%d)\n",
 +		    DRV_VERSION, xrdp_debug);
@@ -2757,7 +2743,7 @@ new file mode 100644
 +		: "only pre-filled empty slots; PD FIFO not the delivery path");
 +}
 +
-+/* v1.0.26: READ-ONLY probe of the CPU-RX ring header.
++/* v1.0.21: READ-ONLY probe of the CPU-RX ring header.
 + *
 + * Disassembly of rdp_cpu_ring_read_idx_ddr_sync (7acc8) writes the hardware
 + * READ INDEX to ring->base[0] as 16-bit BE.  The driver's own cpuring object
@@ -2790,7 +2776,7 @@ new file mode 100644
 +		for (i = 0; i < 8; i++)
 +			be[i] = be16_to_cpup((const __be16 *)(hdr + i * 2));
 +		netdev_warn(priv->ndev,
-+		    "XRDP v1.0.26 RINGHDR base=%08x mem=%08x retok=%u be16: %04x %04x %04x %04x %04x %04x %04x %04x\n",
++		    "XRDP v1.0.21 RINGHDR base=%08x mem=%08x retok=%u be16: %04x %04x %04x %04x %04x %04x %04x %04x\n",
 +		    base, mem, priv->rx_retired_ok,
 +		    be[0], be[1], be[2], be[3], be[4], be[5], be[6], be[7]);
 +	}
@@ -2852,7 +2838,7 @@ new file mode 100644
 +
 +	/* v1.0.19: PD FIFO depth, the binary test for the delivery path. */
 +	xrdp_pdfifo_depth(priv);
-+	/* v1.0.26: read-only ring header / READ INDEX observation. */
++	/* v1.0.21: read-only ring header / READ INDEX observation. */
 +	xrdp_ringhdr_readonly(priv);
 +}
 +
@@ -3658,7 +3644,7 @@ new file mode 100644
 +module_platform_driver(bcm6856_xrdp_driver);
 +
 +MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.26 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.21 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
 +MODULE_LICENSE("GPL");
 -- 
 2.43.0
