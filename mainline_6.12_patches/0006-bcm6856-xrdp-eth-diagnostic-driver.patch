@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,4830 @@
+@@ -0,0 +1,4874 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -4584,8 +4584,9 @@ new file mode 100644
 +{
 +	const struct firmware *fw;
 +	unsigned int slot = xr2_core2slot[core];
-+	u32 inst_off = (0x82c10000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
-+	u32 pred_off = (0x82c1c000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
++	/* v2.1.5: mmio is the DTS rnr-core0 resource, whose base is 0x82c00000. */
++	u32 inst_off = (0x82c10000UL + 0x20000UL * core) - 0x82c00000UL;
++	u32 pred_off = (0x82c1c000UL + 0x20000UL * core) - 0x82c00000UL;
 +	char name[40];
 +	int ret, i;
 +
@@ -4628,12 +4629,17 @@ new file mode 100644
 +	int core, ret;
 +	u32 cntxt_off, mem_off;
 +
-+	/* drv_rnr_mem_init: clear per-core context (0x4000) and data (0x800) SRAM. */
++	/* drv_rnr_mem_init: clear per-core context (0x4000) and data (0x800) SRAM.
++	 * v2.1.6: bounds-check against the 1 MB window (0x82c00000..0x82cfffff) —
++	 * v2.1.5c panicked in __memset_io because the mapping was smaller than the
++	 * offsets implied. */
 +	for (core = 0; core < 8; core++) {
-+		cntxt_off = (0x82c18000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
-+		mem_off   = (0x82c00000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
-+		memset_io(mmio + cntxt_off, 0, 0x4000);
-+		memset_io(mmio + mem_off, 0, 0x800);
++		cntxt_off = (0x82c18000UL + 0x20000UL * core) - 0x82c00000UL;
++		mem_off   = (0x82c00000UL + 0x20000UL * core) - 0x82c00000UL;
++		if (cntxt_off + 0x4000 <= 0x100000UL)
++			memset_io(mmio + cntxt_off, 0, 0x4000);
++		if (mem_off + 0x800 <= 0x100000UL)
++			memset_io(mmio + mem_off, 0, 0x800);
 +	}
 +
 +	/* Load INST + PRED for all 8 cores while Runner is held in reset. */
@@ -4649,18 +4655,46 @@ new file mode 100644
 +	return 0;
 +}
 +
-+static int xr2_restore_datapath(struct device *dev)
++static int xr2_restore_datapath(struct platform_device *pdev,
++				struct bcm6856_xrdp_priv *priv)
 +{
++	struct device *dev = &pdev->dev;
 +	void __iomem *mmio;
 +	const struct xr2_tuple *e = xr2_init_data, *end = xr2_init_data + XR2_INIT_COUNT;
 +	u32 qm_rst = 0x82100004UL;
 +	void __iomem *rst;
 +	int i;
 +
-+	mmio = devm_ioremap(dev, XR2_MMIO_PHYS, XR2_MMIO_SIZE);
++	/* v2.1.5: use the DTS-declared rnr-core0 resource (0x82c00000 +
++	 * 0x100000, widened to cover all 8 cores' INST/PRED SRAM) instead of a
++	 * blanket ioremap.  U1b proved a blanket-mapped 32/64-bit store to
++	 * 0x82c1xxxx was silently dropped; the declared resource is the only
++	 * mapping the kernel vouches writable.  A second overlapping ioremap of
++	 * the same page additionally raises a synchronous external abort. */
++	/* v2.1.6: U1b proved the INST SRAM silently drops writes through the
++	 * default devm_ioremap_resource() mapping (Device-nGnRnE).  The vendor
++	 * loader writes this SRAM through a normal cached/write-combining mapping
++	 * (rdpa.ko uses ioremap on the same range).  Re-map the declared rnr-core0
++	 * resource with MEMREMAP_WC and fall back to the resource mapping only if
++	 * that fails. */
++	{
++		struct resource *r0 = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++		mmio = NULL;
++		if (r0) {
++			mmio = (void __iomem *)devm_memremap(dev,
++					resource_size(r0) ? r0->start : 0,
++					r0 ? resource_size(r0) : 0, MEMREMAP_WC);
++			if (IS_ERR(mmio)) {
++				dev_warn(dev, "XR2: WC remap of core0 failed (%ld); using resource map\n",
++					 PTR_ERR(mmio));
++				mmio = NULL;
++			}
++		}
++		if (!mmio) mmio = priv->core0;
++	}
++	if (!mmio) { dev_err(dev, "XR2: core0 window missing\n"); return -ENODEV; }
 +	rst  = devm_ioremap(dev, qm_rst & PAGE_MASK, PAGE_SIZE);
-+	/* devm_ioremap() returns NULL on failure (NOT ERR_PTR). */
-+	if (!mmio || !rst) { dev_err(dev, "XR2: ioremap failed\n"); return -ENOMEM; }
++	if (!rst) { dev_err(dev, "XR2: ioremap rst failed\n"); return -ENOMEM; }
 +
 +	/* Assert Runner reset before touching INST SRAM (Round 111). */
 +	writel(0, rst + (qm_rst & ~PAGE_MASK)); mb(); udelay(1000);
@@ -4671,15 +4705,23 @@ new file mode 100644
 +		i = (int)(e - xr2_init_data);
 +		if (op == 0 || op == 1 || op == 8) { /* WRITE/MWRITE: size in high nibble */
 +			u32 sz = (x >> 28) & 0xf;
++			void __iomem *p = NULL;
 +			if (op == 8) addr = x & 0x00ffffffUL;
 +			/* ETH-ONLY hard fuse: never write the GPON/WAN 0x82dbxxxx window. */
 +			if (addr >= 0x82db0000UL && addr <= 0x82dbffffUL) { e++; continue; }
-+			if (addr < XR2_MMIO_PHYS || addr >= XR2_MMIO_PHYS + XR2_MMIO_SIZE) {
-+				e++; continue;
-+			}
-+			if (sz == 4) writel(val, mmio + (addr - XR2_MMIO_PHYS));
-+			else if (sz == 2) writew((u16)val, mmio + (addr - XR2_MMIO_PHYS));
-+			else if (sz == 1) writeb((u8)val, mmio + (addr - XR2_MMIO_PHYS));
++			/* v2.1.5: route each address to the resource that owns it. */
++			if (addr >= 0x82c00000UL && addr < 0x82d00000UL)
++				p = mmio + (addr - 0x82c00000UL);
++			else if (addr >= 0x82d00000UL && addr < 0x82d08000UL)
++				p = priv->global + (addr - 0x82d00000UL);
++			else if (addr >= 0x82d99000UL && addr < 0x82d9a000UL)
++				p = priv->sbpm + (addr - 0x82d99000UL);
++			else if (addr >= 0x82da0000UL && addr < 0x82da1000UL)
++				p = priv->unimac + (addr - 0x82da0000UL);
++			if (!p) { e++; continue; }
++			if (sz == 4) writel(val, p);
++			else if (sz == 2) writew((u16)val, p);
++			else if (sz == 1) writeb((u8)val, p);
 +			e++;
 +		} else if (op == 2 || op == 3) { /* MEMSET/MEMSET32: val=byte-count, next tuple=raw addr+fill */
 +			u32 n = val, raw, fill, j;
@@ -4687,14 +4729,14 @@ new file mode 100644
 +			if (nx >= end) break;
 +			raw = nx->addr_op_size; fill = nx->value;
 +			if (raw >= 0x82db0000UL && raw <= 0x82dbffffUL) { e += 2; continue; }
-+			if (op == 3) { /* MEMSET_32: n is u32-element count (access_macros.h) */
-+				if (raw >= XR2_MMIO_PHYS && raw + n * 4 <= XR2_MMIO_PHYS + XR2_MMIO_SIZE) {
-+					void __iomem *p = mmio + (raw - XR2_MMIO_PHYS);
++			/* v2.1.5: only the core0 window is a MEMSET target in init_data. */
++			if (raw >= 0x82c00000UL && raw + (u32)n * 4 <= 0x82d00000UL) {
++				void __iomem *p = mmio + (raw - 0x82c00000UL);
++				if (op == 3) { /* MEMSET_32: n is u32-element count */
 +					for (j = 0; j < n; j++) iowrite32(fill, p + j * 4);
++				} else if (raw + n <= 0x82d00000UL) { /* MEMSET: n is bytes */
++					memset_io(p, (u8)fill, n);
 +				}
-+			} else { /* MEMSET: n is byte count */
-+				if (raw >= XR2_MMIO_PHYS && raw + n <= XR2_MMIO_PHYS + XR2_MMIO_SIZE)
-+					memset_io(mmio + (raw - XR2_MMIO_PHYS), (u8)fill, n);
 +			}
 +			e += 2;
 +		} else if (op == 4) { udelay(val); e++;  /* SLEEP */
@@ -4705,8 +4747,8 @@ new file mode 100644
 +			const struct xr2_tuple *nx = e + 1;
 +			if (nx >= end) break;
 +			raw = nx->addr_op_size; fill = nx->value;
-+			if (raw >= XR2_MMIO_PHYS && raw + n * 4 <= XR2_MMIO_PHYS + XR2_MMIO_SIZE) {
-+				void __iomem *p = mmio + (raw - XR2_MMIO_PHYS);
++			if (raw >= 0x82c00000UL && raw + n * 4 <= 0x82d00000UL) {
++				void __iomem *p = mmio + (raw - 0x82c00000UL);
 +				sv = fill & 0xffff; dv = (fill >> 16) & 0xffff;
 +				for (j = 0; j < n; j++, sv += dv)
 +					iowrite32(sv, p + j * 4);
@@ -4724,7 +4766,9 @@ new file mode 100644
 +
 +	/* Release reset, then wake Runner CPU thread. */
 +	writel(0xffffffffUL, rst + (qm_rst & ~PAGE_MASK)); mb();
-+	writel(1, mmio + (0x82d00004UL - XR2_MMIO_PHYS)); /* CPU_WAKEUP */
++	/* v2.1.7: CPU_WAKEUP lives in the rnr-global resource, not core0. */
++	if (priv->global)
++		writel(1, priv->global + 0x04); /* CPU_WAKEUP (core0 thread mask) */
 +
 +	dev_info(dev, "XR2: datapath rebuilt from %d tuples\n", XR2_INIT_COUNT);
 +	return 0;
@@ -4765,7 +4809,7 @@ new file mode 100644
 +	MAPnamed(2, sbpm);
 +	MAPnamed(3, unimac);
 +	if (xr2_rebuild) {
-+		ret = xr2_restore_datapath(dev);
++		ret = xr2_restore_datapath(pdev, priv);
 +		if (ret) { dev_err(dev, "XR2 rebuild failed %d", ret); goto err; }
 +	}
 +	/* v0.12: read-only window over all six UNIMAC command registers. */
