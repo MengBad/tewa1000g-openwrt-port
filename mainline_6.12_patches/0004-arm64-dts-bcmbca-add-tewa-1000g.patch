@@ -2,7 +2,7 @@ diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts b/arch/a
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,454 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * Tianyi TEWA-1000G (Broadcom BCM6856 / TY968560D9CT) Device Tree
@@ -350,14 +350,38 @@ new file mode 100644
 +		 * UBUS slave windows (VPB base 0x82d00000 / APB base 0x82e00000)
 +		 * and enables the UBUS master BEFORE loading microcode; without
 +		 * that, CPU stores into 0x82c1xxxx are dropped by the UBUS route. */
-+		reg = <0x0 0x82c00000 0x0 0x100000>,
-+		      <0x0 0x82d00000 0x0 0x8000>,
++		/* v2.1.9: the tuple table xr2_init_data[] (copied 1:1 from the
++		 * vendor's data_path_6856.c) has 1119 write tuples over 25
++		 * distinct 4 KiB pages.  With the v2.1.8 window set, 466 of
++		 * those stores -- 42% -- landed on pages no declared resource
++		 * covered, so the replay loop skipped them without a trace.
++		 * The worst offenders are the Runner dispatch/table blocks at
++		 * 0x82d80000 (224 tuples) and 0x82d90000 (293 tuples); those
++		 * hold the BBH-TX ring table, the BB destination table, the
++		 * egress counters and the QM queue-group configuration, i.e.
++		 * exactly what makes the data path move frames.  Enumerate
++		 * every page the table touches, sorted ascending and
++		 * non-overlapping:
++		 *   0x82140000  RNR/QM system-level control
++		 *   0x82d00000  rnr-global widened 0x8000 -> 0x9000 (+0x82d08000)
++		 *   0x82d80000  Runner dispatch / table block A
++		 *   0x82d90000  Runner dispatch block B
++		 *   0x82d9a000  one page just past SBPM
++		 * 0x82db2000 (3 tuples) stays deliberately unmapped: that is
++		 * the GPON TX window and the hard fuse skips it on purpose. */
++		reg = <0x0 0x82140000 0x0 0x1000>,
++		      <0x0 0x82c00000 0x0 0x100000>,
++		      <0x0 0x82d00000 0x0 0x9000>,
++		      <0x0 0x82d80000 0x0 0x4000>,
++		      <0x0 0x82d90000 0x0 0x6000>,
 +		      <0x0 0x82d96000 0x0 0x2000>,
 +		      <0x0 0x82d98000 0x0 0x1000>,
 +		      <0x0 0x82d99000 0x0 0x1000>,
++		      <0x0 0x82d9a000 0x0 0x1000>,
 +		      <0x0 0x82da0000 0x0 0x1000>;
-+		reg-names = "rnr-core0", "rnr-global", "ubus-mstr", "ubus-slv",
-+			    "sbpm", "unimac";
++		reg-names = "xrdp-sys", "rnr-core0", "rnr-global", "rnr-tbl",
++			    "rnr-dsp", "ubus-mstr", "ubus-slv", "sbpm",
++			    "rnr-ext", "unimac";
 +		status = "okay";
 +	};
 +

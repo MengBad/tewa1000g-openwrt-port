@@ -1,0 +1,159 @@
+[LOCAL] UBI size=13107200 sha=1b8fe837962c5debc173f7b858cef18bed9e073ccb9f6e2870ef3207c285b128
+[IMAGE] Image.v219 size=28080136 sha=ff71c67197671cdb1e5ec125d5894f8860e48e348ccdf0cfe1174593c1900785
+[DTB] 7314 B sha=fdcb8831373a8cd1007681de88e9dcce112dc4de99c3e85f360ac081c8dfaced
+[POWER] cycle -> CFE (zero BREAK)
+  ty #1 @2.4s
+  CFE @4.0s
+[TFTP] RRQ Image.v219 (28080136 B)
+[TFTP] DONE Image.v219 (28080136 B, 54845 blocks)
+[CFE] loadb -> OK
+[TFTP] RRQ bcm6856-tewa-1000g.dtb (7314 B)
+[TFTP] DONE bcm6856-tewa-1000g.dtb (7314 B, 15 blocks)
+[CFE] loadb -> OK
+[TFTP] RRQ u-boot-512M-0x10000000.bin (483032 B)
+[TFTP] DONE u-boot-512M-0x10000000.bin (483032 B, 944 blocks)
+[CFE] loadb -> OK
+[booti] launched
+[SERIAL TAIL] [   23.767017] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-096: be16 0000 0000 0000  le32 00000000
+
+[   23.777272] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-080: be16 d824 0000 0100  le32 012824d8
+
+[   23.787570] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-064: be16 90e4 0000 0000  le32 0127e490
+
+[   23.797856] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-048: be16 0000 0000 0000  le32 00000000
+
+[   23.808121] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-032: be16 0000 0000 0000  le32 00000000
+
+[   23.818407] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-016: be16 0000 0000 0000  le32 00000000
+
+[   23.828687] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN done entries=1024 candidates=0 (hints only)
+
+[   23.838972] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.20 PROBE feed-hdr@01175a18: w00=011c w02=29c0 w06=0100 w08=011c3200 w0c=0000 w0f=00
+
+[   23.852020] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO hdr @82c00800: 01000030 00000000 00000000 00000000
+
+[   23.863084] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot00 empty (raw 01000030 00000000 00000000 00000000)
+
+[   23.874489] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot01 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.885899] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot02 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.897297] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot03 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.908700] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot04 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.920101] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot05 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.931510] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot06 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.942924] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot07 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.954350] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO done: slots_with_data=0/64 -> FIFO empty; delivery path is still the CPU RX ring
+
+[   23.967963] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.18 INST@82c10000 got   : 000000fc 000000fc 000000fc 000000fc 000000fc 000000fc 000000fc 000000fc
+
+[   23.982146] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.18 INST@82c10000 expect: 16008006 000000fc 000000fc 24008006 000000fc 000000fc 06f80b0a 00c03bad
+
+[   23.996303] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.18 INST verdict: swap_match=4/8 raw_match=0/8 -> firmware NOT ours -- CFE loaded something else
+
+[   24.522656] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v0.10 SWEEP: no OWN position moved GTPKT on any of the 8 slots; the CPU-TX thread is not polling this ring
+
+[   24.538387] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP eth0 opened (v2.1.0, BE descriptors, SBPM TX, xrdp_debug=0)
+
+[   24.549206] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v0.18.1 slot 550 truly empty (w1=00000000 w2=00000000 plen=0) -- retired preserving rest
+
+[   24.564740] br-lan: port 1(eth0) entered blocking state
+
+[   24.569868] br-lan: port 1(eth0) entered disabled state
+
+[   24.575061] bcm6856-xrdp-eth 82140000.ethernet eth0: entered allmulticast mode
+
+[   24.582352] bcm6856-xrdp-eth 82140000.ethernet eth0: entered promiscuous mode
+
+[   24.590606] br-lan: port 1(eth0) entered blocking state
+
+[   24.595733] br-lan: port 1(eth0) entered forwarding state
+
+[   25.367976] b43-phy1: Loading firmware version 784.2 (2012-08-15 21:35:19)
+
+[   25.635016] br-lan: port 2(phy1-ap0) entered blocking state
+
+[   25.641175] br-lan: port 2(phy1-ap0) entered disabled state
+
+[   25.647329] b43 bcma1:1 phy1-ap0: entered allmulticast mode
+
+[   25.654333] b43 bcma1:1 phy1-ap0: entered promiscuous mode
+
+
+[EXC] RuntimeError('SSH never stable')
+[SERIAL TAIL] [   23.767017] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-096: be16 0000 0000 0000  le32 00000000
+
+[   23.777272] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-080: be16 d824 0000 0100  le32 012824d8
+
+[   23.787570] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-064: be16 90e4 0000 0000  le32 0127e490
+
+[   23.797856] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-048: be16 0000 0000 0000  le32 00000000
+
+[   23.808121] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-032: be16 0000 0000 0000  le32 00000000
+
+[   23.818407] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN mem-016: be16 0000 0000 0000  le32 00000000
+
+[   23.828687] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.15 SCAN done entries=1024 candidates=0 (hints only)
+
+[   23.838972] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.20 PROBE feed-hdr@01175a18: w00=011c w02=29c0 w06=0100 w08=011c3200 w0c=0000 w0f=00
+
+[   23.852020] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO hdr @82c00800: 01000030 00000000 00000000 00000000
+
+[   23.863084] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot00 empty (raw 01000030 00000000 00000000 00000000)
+
+[   23.874489] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot01 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.885899] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot02 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.897297] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot03 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.908700] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot04 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.920101] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot05 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.931510] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot06 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.942924] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO slot07 empty (raw 00000000 00000000 00000000 00000000)
+
+[   23.954350] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.16 PDFIFO done: slots_with_data=0/64 -> FIFO empty; delivery path is still the CPU RX ring
+
+[   23.967963] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.18 INST@82c10000 got   : 000000fc 000000fc 000000fc 000000fc 000000fc 000000fc 000000fc 000000fc
+
+[   23.982146] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.18 INST@82c10000 expect: 16008006 000000fc 000000fc 24008006 000000fc 000000fc 06f80b0a 00c03bad
+
+[   23.996303] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v1.0.18 INST verdict: swap_match=4/8 raw_match=0/8 -> firmware NOT ours -- CFE loaded something else
+
+[   24.522656] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v0.10 SWEEP: no OWN position moved GTPKT on any of the 8 slots; the CPU-TX thread is not polling this ring
+
+[   24.538387] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP eth0 opened (v2.1.0, BE descriptors, SBPM TX, xrdp_debug=0)
+
+[   24.549206] bcm6856-xrdp-eth 82140000.ethernet eth0: XRDP v0.18.1 slot 550 truly empty (w1=00000000 w2=00000000 plen=0) -- retired preserving rest
+
+[   24.564740] br-lan: port 1(eth0) entered blocking state
+
+[   24.569868] br-lan: port 1(eth0) entered disabled state
+
+[   24.575061] bcm6856-xrdp-eth 82140000.ethernet eth0: entered allmulticast mode
+
+[   24.582352] bcm6856-xrdp-eth 82140000.ethernet eth0: entered promiscuous mode
+
+[   24.590606] br-lan: port 1(eth0) entered blocking state
+
+[   24.595733] br-lan: port 1(eth0) entered forwarding state
+
+[   25.367976] b43-phy1: Loading firmware version 784.2 (2012-08-15 21:35:19)
+
+[   25.635016] br-lan: port 2(phy1-ap0) entered blocking state
+
+[   25.641175] br-lan: port 2(phy1-ap0) entered disabled state
+
+[   25.647329] b43 bcma1:1 phy1-ap0: entered allmulticast mode
+
+[   25.654333] b43 bcma1:1 phy1-ap0: entered promiscuous mode
+
+

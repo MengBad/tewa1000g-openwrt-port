@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,5007 @@
+@@ -0,0 +1,5079 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -788,6 +788,12 @@ new file mode 100644
 +	void __iomem *unimac;
 +	void __iomem *ubus_mstr;	/* v2.1.8: UBUS master regs @0x82d96000 */
 +	void __iomem *ubus_slv;		/* v2.1.8: UBUS slave regs  @0x82d98000 */
++	/* v2.1.9: windows the vendor tuple table actually writes to but
++	 * v2.1.8 never declared, so 466/1119 stores were dropped silently. */
++	void __iomem *xrdp_sys;		/* @0x82140000 RNR/QM system control */
++	void __iomem *rnr_tbl;		/* @0x82d80000 Runner dispatch tbl A */
++	void __iomem *rnr_dsp;		/* @0x82d90000 Runner dispatch tbl B */
++	void __iomem *rnr_ext;		/* @0x82d9a000 page past SBPM */
 +	void __iomem *psram;
 +	void __iomem *mib;	/* UNIMAC MIB counters @0x82da8000 */
 +	void __iomem *rx_pool;	/* devm_memremap of the whole CFE RX region */
@@ -4569,6 +4575,9 @@ new file mode 100644
 + */
 +
 +#define XR2_MMIO_PHYS      0x82000000UL
++/* v2.1.9: number of address windows the tuple replay can reach; must match
++ * the DTS reg list and the xr2_win[] initialisation in xr2_restore_datapath. */
++#define XR2_NWIN           10
 +#define XR2_MMIO_SIZE      0x00e00000UL
 +
 +/* v2.1.0: Runner microcode loader.  Standard OpenWrt firmware model:
@@ -4743,6 +4752,31 @@ new file mode 100644
 +	u32 qm_rst = 0x82100004UL;
 +	void __iomem *rst;
 +	int i;
++	/* v2.1.9: address window table, mirrors the DTS reg order. */
++	struct { u32 base; u32 size; void __iomem *va; } xr2_win[XR2_NWIN];
++	unsigned int wi;
++	int replayed = 0, skipped_gpon = 0, skipped_nomap = 0;
++
++	xr2_win[0].base = 0x82140000UL; xr2_win[0].size = 0x1000;
++	xr2_win[0].va   = priv->xrdp_sys;
++	xr2_win[1].base = 0x82c00000UL; xr2_win[1].size = 0x100000;
++	xr2_win[1].va   = priv->core0;
++	xr2_win[2].base = 0x82d00000UL; xr2_win[2].size = 0x9000;
++	xr2_win[2].va   = priv->global;
++	xr2_win[3].base = 0x82d80000UL; xr2_win[3].size = 0x4000;
++	xr2_win[3].va   = priv->rnr_tbl;
++	xr2_win[4].base = 0x82d90000UL; xr2_win[4].size = 0x6000;
++	xr2_win[4].va   = priv->rnr_dsp;
++	xr2_win[5].base = 0x82d96000UL; xr2_win[5].size = 0x2000;
++	xr2_win[5].va   = priv->ubus_mstr;
++	xr2_win[6].base = 0x82d98000UL; xr2_win[6].size = 0x1000;
++	xr2_win[6].va   = priv->ubus_slv;
++	xr2_win[7].base = 0x82d99000UL; xr2_win[7].size = 0x1000;
++	xr2_win[7].va   = priv->sbpm;
++	xr2_win[8].base = 0x82d9a000UL; xr2_win[8].size = 0x1000;
++	xr2_win[8].va   = priv->rnr_ext;
++	xr2_win[9].base = 0x82da0000UL; xr2_win[9].size = 0x1000;
++	xr2_win[9].va   = priv->unimac;
 +
 +	/* v2.1.8c: ONE mapping only.  v2.1.6 added a MEMREMAP_WC alias of the
 +	 * same physical range on top of priv->core0 (devm_ioremap_resource,
@@ -4812,35 +4846,54 @@ new file mode 100644
 +			void __iomem *p = NULL;
 +			if (op == 8) addr = x & 0x00ffffffUL;
 +			/* ETH-ONLY hard fuse: never write the GPON/WAN 0x82dbxxxx window. */
-+			if (addr >= 0x82db0000UL && addr <= 0x82dbffffUL) { e++; continue; }
-+			/* v2.1.5: route each address to the resource that owns it. */
-+			if (addr >= 0x82c00000UL && addr < 0x82d00000UL)
-+				p = mmio + (addr - 0x82c00000UL);
-+			else if (addr >= 0x82d00000UL && addr < 0x82d08000UL)
-+				p = priv->global + (addr - 0x82d00000UL);
-+			else if (addr >= 0x82d99000UL && addr < 0x82d9a000UL)
-+				p = priv->sbpm + (addr - 0x82d99000UL);
-+			else if (addr >= 0x82da0000UL && addr < 0x82da1000UL)
-+				p = priv->unimac + (addr - 0x82da0000UL);
-+			if (!p) { e++; continue; }
++			if (addr >= 0x82db0000UL && addr <= 0x82dbffffUL) { e++; skipped_gpon++; continue; }
++			/* v2.1.9: route through a table that mirrors the DTS reg
++			 * order exactly.  v2.1.5..v2.1.8 hard-coded four windows
++			 * and silently dropped everything else: 466 of the 1119
++			 * write tuples (42%) never landed, including the whole
++			 * Runner dispatch block at 0x82d80000/0x82d90000 that
++			 * carries the BBH-TX ring table and QM group config. */
++			for (wi = 0; wi < XR2_NWIN; wi++) {
++				if (addr >= xr2_win[wi].base &&
++				    addr <  xr2_win[wi].base + xr2_win[wi].size) {
++					p = (void __iomem *)xr2_win[wi].va +
++					    (addr - xr2_win[wi].base);
++					break;
++				}
++			}
++			if (!p) { e++; skipped_nomap++; continue; }
 +			if (sz == 4) writel(val, p);
 +			else if (sz == 2) writew((u16)val, p);
 +			else if (sz == 1) writeb((u8)val, p);
++			replayed++;
 +			e++;
 +		} else if (op == 2 || op == 3) { /* MEMSET/MEMSET32: val=byte-count, next tuple=raw addr+fill */
 +			u32 n = val, raw, fill, j;
 +			const struct xr2_tuple *nx = e + 1;
 +			if (nx >= end) break;
 +			raw = nx->addr_op_size; fill = nx->value;
-+			if (raw >= 0x82db0000UL && raw <= 0x82dbffffUL) { e += 2; continue; }
-+			/* v2.1.5: only the core0 window is a MEMSET target in init_data. */
-+			if (raw >= 0x82c00000UL && raw + (u32)n * 4 <= 0x82d00000UL) {
-+				void __iomem *p = mmio + (raw - 0x82c00000UL);
++			if (raw >= 0x82db0000UL && raw <= 0x82dbffffUL) { e += 2; skipped_gpon++; continue; }
++			/* v2.1.9: resolve the memset base through the same window
++			 * table as single writes, and require the whole span to fit
++			 * inside one window. */
++			{
++				void __iomem *p = NULL;
++				u32 span = (op == 3) ? (u32)n * 4 : (u32)n;
++				for (wi = 0; wi < XR2_NWIN; wi++) {
++					if (raw >= xr2_win[wi].base &&
++					    raw + span <= xr2_win[wi].base + xr2_win[wi].size) {
++						p = (void __iomem *)xr2_win[wi].va +
++						    (raw - xr2_win[wi].base);
++						break;
++					}
++				}
++				if (!p) { e += 2; skipped_nomap++; continue; }
 +				if (op == 3) { /* MEMSET_32: n is u32-element count */
 +					for (j = 0; j < n; j++) iowrite32(fill, p + j * 4);
-+				} else if (raw + n <= 0x82d00000UL) { /* MEMSET: n is bytes */
++				} else {       /* MEMSET: n is bytes */
 +					memset_io(p, (u8)fill, n);
 +				}
++				replayed++;
 +			}
 +			e += 2;
 +		} else if (op == 4) { udelay(val); e++;  /* SLEEP */
@@ -4851,11 +4904,21 @@ new file mode 100644
 +			const struct xr2_tuple *nx = e + 1;
 +			if (nx >= end) break;
 +			raw = nx->addr_op_size; fill = nx->value;
-+			if (raw >= 0x82c00000UL && raw + n * 4 <= 0x82d00000UL) {
-+				void __iomem *p = mmio + (raw - 0x82c00000UL);
++			{
++				void __iomem *p = NULL;
++				for (wi = 0; wi < XR2_NWIN; wi++) {
++					if (raw >= xr2_win[wi].base &&
++					    raw + n * 4 <= xr2_win[wi].base + xr2_win[wi].size) {
++						p = (void __iomem *)xr2_win[wi].va +
++						    (raw - xr2_win[wi].base);
++						break;
++					}
++				}
++				if (!p) { e += 2; skipped_nomap++; continue; }
 +				sv = fill & 0xffff; dv = (fill >> 16) & 0xffff;
 +				for (j = 0; j < n; j++, sv += dv)
 +					iowrite32(sv, p + j * 4);
++				replayed++;
 +			}
 +			e += 2;
 +		} else { e++; }
@@ -4890,7 +4953,8 @@ new file mode 100644
 +	if (priv->global)
 +		writel(1, priv->global + 0x04); /* CPU_WAKEUP (core0 thread mask) */
 +
-+	dev_info(dev, "XR2: datapath rebuilt from %d tuples\n", XR2_INIT_COUNT);
++	dev_info(dev, "XR2: datapath rebuilt from %d tuples: %d replayed, %d skipped (GPON fuse), %d skipped (no window)\n",
++		 XR2_INIT_COUNT, replayed, skipped_gpon, skipped_nomap);
 +	return 0;
 +}
 +
@@ -4911,8 +4975,12 @@ new file mode 100644
 +	priv->ndev = ndev;
 +	priv->dev = dev;
 +
-+	/* Map only measured sub-blocks, never a blanket 16MB XRDP window. */
-+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	/* Map only measured sub-blocks, never a blanket 16MB XRDP window.
++	 * v2.1.9: core0 is mapped here by name too, so the numeric index is
++	 * no longer used anywhere and a second mapping of the same physical
++	 * range (which raises a synchronous external abort) cannot happen. */
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "rnr-core0");
++	if (!res) { dev_err(dev, "XRDP: missing resource 'rnr-core0'\n"); ret = -ENODEV; goto err; }
 +	priv->core0 = devm_ioremap_resource(dev, res);
 +	if (IS_ERR(priv->core0)) {
 +		ret = PTR_ERR(priv->core0);
@@ -4936,10 +5004,14 @@ new file mode 100644
 +	priv->member = devm_ioremap_resource(dev, res); \
 +	if (IS_ERR(priv->member)) { ret = PTR_ERR(priv->member); goto err; } \
 +} while (0)
++	MAPnamed("xrdp-sys", xrdp_sys);
 +	MAPnamed("rnr-global", global);
++	MAPnamed("rnr-tbl", rnr_tbl);
++	MAPnamed("rnr-dsp", rnr_dsp);
 +	MAPnamed("ubus-mstr", ubus_mstr);
 +	MAPnamed("ubus-slv", ubus_slv);
 +	MAPnamed("sbpm", sbpm);
++	MAPnamed("rnr-ext", rnr_ext);
 +	MAPnamed("unimac", unimac);
 +	if (xr2_rebuild) {
 +		ret = xr2_restore_datapath(pdev, priv);
