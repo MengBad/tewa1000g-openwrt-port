@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,5240 @@
+@@ -0,0 +1,5253 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -360,7 +360,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v2.2.2"
++#define DRV_VERSION "v2.2.3"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -4970,10 +4970,23 @@ new file mode 100644
 +		writel(0xffe00000UL, priv->ubus_slv + 0x08);
 +		writel(0x82e00000UL, priv->ubus_slv + 0x0c);
 +		writel(0xffe00000UL, priv->ubus_slv + 0x10);
++		/* v2.2.3: the third UBUS slave window was never programmed.
++		 * v2.2.2 measured DQM=00000000/ffffffff, i.e. base 0 with an
++		 * all-ones mask, so the DQM route admitted no address at all.
++		 * SBPM allocation replies and every 0x8218xxxx register sit
++		 * behind that route, which is why BN_ALLOC_RPLY stayed 0 while
++		 * the free-list store itself landed.  Values are the third pair
++		 * in rdpa.ko .rodata 0x10a68, written by
++		 * ag_drv_qm_ubus_slave_set @0xe2ef8 at +0x14 and +0x18.
++		 * VPB/APB above are left exactly as they were: v2.2.1 proved
++		 * that overwriting them breaks every route including INST. */
++		writel(0x82180000UL, priv->ubus_slv + 0x14);	/* DQM base */
++		writel(0x0c000000UL, priv->ubus_slv + 0x18);	/* DQM mask */
 +		mb();
-+		dev_info(dev, "XR2: UBUS slave windows set (VPB=%08x/%08x APB=%08x/%08x)\n",
++		dev_info(dev, "XR2: UBUS slave windows set (VPB=%08x/%08x APB=%08x/%08x DQM=%08x/%08x)\n",
 +			 readl(priv->ubus_slv + 0x04), readl(priv->ubus_slv + 0x08),
-+			 readl(priv->ubus_slv + 0x0c), readl(priv->ubus_slv + 0x10));
++			 readl(priv->ubus_slv + 0x0c), readl(priv->ubus_slv + 0x10),
++			 readl(priv->ubus_slv + 0x14), readl(priv->ubus_slv + 0x18));
 +	}
 +	if (priv->ubus_mstr) {
 +		writel(2, priv->ubus_mstr + 0x08);	/* hyst ctrl mstr0 */
