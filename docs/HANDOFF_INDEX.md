@@ -1,11 +1,39 @@
 # 项目交接索引
 
-## 置顶：当前状态（第 117 轮）
+## 置顶：战略岔路决策点（第 124 轮）
 
-**门 24/24 · 自测 14/14 · M2/M3/M4 已闭环 · M1 未闭环**
+**门 24/24 · 自测 14/14 · 两条技术路线，需用户拍板**
 
-| 里程碑 | 状态 | 证据 |
-|---|---|---|
+### 路线 A：playbook 主线（全开源）—— M1 卡死
+OpenWrt 25.12 / Linux 6.12.120 自研 XRDP 驱动，槽位 mtd1 / Boot image=0。
+- M1 eth0 13MB：❌ 120+ 轮、15+ 单点假设全证伪，根因=闭源 rdpa 数据面架构层
+- 强证据：原厂 4.1.51 同硬件 13MB 通关（SHA256 一致）→ 硬件正常，故障在 mainline 驱动
+- M2/M3/M4：✅ 离线交付+编译/单测/门检通过
+- 详见 docs/M1_RUNNER_INIT_PATH.md、docs/UNIFIED_ACCEPTANCE_REPORT.md
+
+### 路线 B：v13 发布基线（闭源 HAL）—— 已实证打通
+OpenWrt 21.02.7 + Broadcom 4.1.51 全套闭源驱动，槽位 mtd5 / Boot image=1。
+- 有线 ping 10/10 0% 丢包、动态 ARP、SSH/HTTP/HTTPS/DNS/DHCP 全通
+- 双频 WiFi + USB + NAT 全通，中文 LuCI，零 panic
+- 刷写读回 MD5 100% 一致，从未碰 mtd4/mtd0
+- 详见 docs/FINAL_REPORT_owrt_v13.md、FINAL_REPORT_owrt_v9.md（工作区根）
+
+### 关键矛盾
+- playbook 判据：M1 = mainline eth0 13MB + mtd1 切槽（全开源）
+- M4 脚本：明确拒绝 mtd5，只允许 mtd1（ACCEPTANCE_AUDIT.md 独立验证）
+- 路线 B 是"替代路径"，按工作准则**不能冒充 M1 闭环**
+
+### 需用户决策
+1. 继续死磕路线 A（全开源，需开源重写 rdpa 数据面，数周级工程）
+2. 转向路线 B（闭源 HAL 基座，承认非全开源，用它做 M5 光纤房验收）
+3. 混合：v13 做日常功能基座 + mainline 继续攻坚作为长期目标
+
+### 红线（不变）
+未解锁 TX、未碰 mtd0/mtd2/mtd4、未 ubiformat/切槽/冷启落盘、push 用 openssl。
+当前设备运行原厂 4.1.51，状态健康。
+
+---
+---|---|---|
 | M1 eth0 13MB | 未闭环（14+ 假设证伪）| docs/M1_RUNNER_INIT_PATH.md、logs/m1_v123_calib.md |
 | M2 Runner 微码 | 交付+编译验证 | .ko 148,840B aarch64，commit c1c6677/8a75ee1/71325f6/c754bbe |
 | M3 PLOAM/OMCI | 交付+166 断言 | commit c1c6677、复核 0f5a33f |
