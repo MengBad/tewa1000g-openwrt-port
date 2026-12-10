@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,5244 @@
+@@ -0,0 +1,5240 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -360,7 +360,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v2.2.1"
++#define DRV_VERSION "v2.2.2"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -4744,6 +4744,31 @@ new file mode 100644
 +	return 0;
 +}
 +
++/* v2.2.2: PSRAM control block probe (READ-ONLY).
++ * rdpa.ko keeps TWO distinct PSRAM windows and the driver so far only knew
++ * the first one:
++ *   PSRAM_MEM_ADDRS[0] = 0x82600000  (.data 0x44638)  storage body
++ *   PSRAM_ADDRS[0]     = 0x82d9a800  (.data 0x44500)  control registers
++ * SBPM allocates its buffers out of PSRAM, so BN_ALLOC_RPLY staying 0 with
++ * a correctly written free list points at the control block never having
++ * been touched.  Map it and report; do not write until the layout is
++ * proven, because v2.2.1 showed what guessing costs. */
++static void xr2_probe_psram_ctl(struct device *dev, struct bcm6856_xrdp_priv *priv)
++{
++	/* 0x82d9a800 sits inside the rnr-ext window (0x82d9a000 + 0x1000),
++	 * at offset 0x800. */
++	void __iomem *p = priv->rnr_ext;
++	int i;
++
++	if (!p) { dev_warn(dev, "XR2: rnr-ext window missing\n"); return; }
++
++	dev_info(dev, "XR2: PSRAM ctl @82d9a800:");
++	for (i = 0; i < 8; i++) {
++		pr_cont(" +%02x=%08x", i * 4, readl(p + 0x800 + i * 4));
++	}
++	pr_cont("\n");
++}
++
 +/* ================= v2.2.0 missing-init blocks =================
 + * Every function below is a 1:1 transcription of a rdpa.ko routine that
 + * _data_path_init calls but xr2_init_data[] never covered.  Addresses and
@@ -4775,37 +4800,24 @@ new file mode 100644
 +		 cfg, !!(cfg & BIT(4)), !!(cfg & BIT(16)));
 +}
 +
-+/* v2.2.1: QM UBUS slave registers.
-+ * v2.2.0 wrote 0x82140000 (QM_BLOCK + 0x4000) and read back 0xdeadbeaf on
-+ * every one of the six words -- Broadcom's marker for an address that does
-+ * not decode.  So that block is not where the QM UBUS window lives on this
-+ * part.  The UBUS slave window the driver already proved readable and
-+ * writable is 0x82d98000 (v2.1.8 read back exactly what it wrote there),
-+ * and UBUS_SLV_ADDRS[0] = 0x82d98000 in rdpa.ko .data 0x45480.  Use it. */
++/* v2.2.2: QM UBUS probe is READ-ONLY.
++ * v2.2.0 wrote the QM parameter set to 0x82140000 and read back 0xdeadbeaf
++ * on all six words -- no decode there.
++ * v2.2.1 then wrote the same six words to 0x82d98000, which is the UBUS
++ * slave VPB/APB/DQM base+mask block, i.e. the address-routing root.  That
++ * re-pointed every route: INST read back 0xafbeadde and swap_match fell
++ * 8/8 -> 0/8.  Never write this block with QM parameters.
++ * The real QM address is still unknown (see docs/M1_V222_RDPA_STATIC_RE.md);
++ * until it is proven, this function only reports. */
 +static void xr2_init_qm(struct device *dev, struct bcm6856_xrdp_priv *priv)
 +{
-+	void __iomem *qm = priv->ubus_slv;	/* 0x82d98000 */
-+	u32 before[6];
-+	int i;
++	void __iomem *slv = priv->ubus_slv;	/* 0x82d98000, read-only here */
 +
-+	if (!qm) { dev_warn(dev, "XR2: QM UBUS window missing\n"); return; }
++	if (!slv) { dev_warn(dev, "XR2: UBUS slv window missing\n"); return; }
 +
-+	for (i = 0; i < 6; i++)
-+		before[i] = readl(qm + 0x04 + i * 4);
-+
-+	writel(0x82140000UL, qm + 0x04);	/* vpb_base  */
-+	writel(0x0c000000UL, qm + 0x08);	/* vpb_mask  */
-+	writel(0x82100000UL, qm + 0x0c);	/* apb_base  */
-+	writel(0x0c000000UL, qm + 0x10);	/* apb_mask  */
-+	writel(0x82180000UL, qm + 0x14);	/* dqm_base  */
-+	writel(0x0c000000UL, qm + 0x18);	/* dqm_mask  */
-+	mb();
-+
-+	dev_info(dev, "XR2: QM UBUS slv @82d98000 pre=%08x/%08x/%08x/%08x/%08x/%08x\n",
-+		 before[0], before[1], before[2], before[3], before[4], before[5]);
-+	dev_info(dev, "XR2: QM UBUS slv @82d98000 VPB=%08x/%08x APB=%08x/%08x DQM=%08x/%08x\n",
-+		 readl(qm + 0x04), readl(qm + 0x08), readl(qm + 0x0c),
-+		 readl(qm + 0x10), readl(qm + 0x14), readl(qm + 0x18));
++	dev_info(dev, "XR2: UBUS slv @82d98000 (read-only) VPB=%08x/%08x APB=%08x/%08x DQM=%08x/%08x\n",
++		 readl(slv + 0x04), readl(slv + 0x08), readl(slv + 0x0c),
++		 readl(slv + 0x10), readl(slv + 0x14), readl(slv + 0x18));
 +}
 +
 +/* ag_drv_sbpm_regs_init_free_list_set(core=0, bn_last=0x7ff, grp=0, dir=0)
@@ -4822,7 +4834,6 @@ new file mode 100644
 +{
 +	void __iomem *sbpm = priv->sbpm;
 +	u32 before, after, get;
-+	int i;
 +
 +	if (!sbpm) { dev_warn(dev, "XR2: SBPM window missing\n"); return; }
 +
@@ -4842,22 +4853,6 @@ new file mode 100644
 +	dev_info(dev, "XR2: SBPM alloc=%08x rply=%08x gnrply=%08x cnrply=%08x\n",
 +		 readl(sbpm + 0x04), readl(sbpm + 0x08), readl(sbpm + 0x28),
 +		 readl(sbpm + 0x20));
-+
-+	/* Give the allocator a real request and watch for a reply: this is
-+	 * the only honest check that the free list is usable. */
-+	writel((u32)SBPM_ALLOC_SA << 14, sbpm + 0x04);
-+	mb();
-+	for (i = 0; i < 1000; i++) {
-+		u32 rply = readl(sbpm + 0x08);
-+		if (rply) {
-+			dev_info(dev, "XR2: SBPM alloc probe replied %08x after %d polls\n",
-+				 rply, i);
-+			return;
-+		}
-+		udelay(1);
-+	}
-+	dev_warn(dev, "XR2: SBPM alloc probe got NO reply in 1000 polls (alloc=%08x)\n",
-+		 readl(sbpm + 0x04));
 +}
 +
 +/* bbh_tx_init()  rdpa.ko 0x727c0 -- the vendor builds eight u16 threshold
@@ -5095,6 +5090,7 @@ new file mode 100644
 +	 * fuses stay locked. */
 +	xr2_init_fpm(dev, priv);
 +	xr2_init_qm(dev, priv);
++	xr2_probe_psram_ctl(dev, priv);
 +	xr2_init_sbpm(dev, priv);
 +	xr2_init_bbh(dev, priv);
 +	xr2_init_unimac(dev, priv);
