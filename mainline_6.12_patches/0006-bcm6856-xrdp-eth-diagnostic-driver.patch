@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,4742 @@
+@@ -0,0 +1,4830 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -340,6 +340,7 @@ new file mode 100644
 +#include <linux/jiffies.h>
 +#include <linux/byteorder/generic.h>
 +#include <linux/hrtimer.h>
++#include <linux/firmware.h>
 +
 +/* v1.0.0: high-frequency diagnostic logs are OFF by default.
 + * Enable with: modprobe bcm6856_xrdp_eth xrdp_debug=1  (or echo 1 > /sys/module/.../parameters/xrdp_debug)
@@ -359,7 +360,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v2.0.0"
++#define DRV_VERSION "v2.1.0"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -4568,6 +4569,86 @@ new file mode 100644
 +#define XR2_MMIO_PHYS      0x82000000UL
 +#define XR2_MMIO_SIZE      0x00e00000UL
 +
++/* v2.1.0: Runner microcode loader.  Standard OpenWrt firmware model:
++ * driver source stays GPL/open; the Broadcom-derived microcode blobs live in
++ * /lib/firmware/brcm/ and are NEVER committed to git (same as b43 Wi-Fi).
++ * Semantics reverse-engineered from rdpa.ko (docs/GPON_P2_Runner_Findings.md):
++ *   _num_of_cores = 8; core2slot = {0,3,2,1,4,5,6,6}
++ *   INST: 32768 B/slot, rev32(bswap32 each lane), write 2x u32 per 8 B
++ *   PRED: 1024 B/slot (512 u16), each u32 = h<<16, 512 writes (2048 B)
++ */
++static const unsigned int xr2_core2slot[8] = { 0, 3, 2, 1, 4, 5, 6, 6 };
++
++static int xr2_write_one_core_ucode(struct device *dev, void __iomem *mmio,
++				    int core)
++{
++	const struct firmware *fw;
++	unsigned int slot = xr2_core2slot[core];
++	u32 inst_off = (0x82c10000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
++	u32 pred_off = (0x82c1c000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
++	char name[40];
++	int ret, i;
++
++	/* INST: 4096 x u64, rev32 each 32-bit lane. */
++	snprintf(name, sizeof(name), "brcm/fw_binary_%d.bin", slot);
++	ret = request_firmware(&fw, name, dev);
++	if (ret) { dev_err(dev, "XR2: request %s failed (%d)\n", name, ret); return ret; }
++	if (fw->size < 32768) {
++		dev_err(dev, "XR2: %s too small (%zu)\n", name, fw->size);
++		release_firmware(fw); return -EINVAL;
++	}
++	for (i = 0; i < 32768; i += 8) {
++		u32 lo, hi;
++		memcpy(&lo, fw->data + i, 4);
++		memcpy(&hi, fw->data + i + 4, 4);
++		iowrite32(__swab32(lo), mmio + inst_off + i);
++		iowrite32(__swab32(hi), mmio + inst_off + i + 4);
++	}
++	release_firmware(fw);
++
++	/* PRED: 512 x u16 -> 512 x u32 (h << 16). */
++	snprintf(name, sizeof(name), "brcm/fw_predict_%d.bin", slot);
++	ret = request_firmware(&fw, name, dev);
++	if (ret) { dev_err(dev, "XR2: request %s failed (%d)\n", name, ret); return ret; }
++	if (fw->size < 1024) {
++		dev_err(dev, "XR2: %s too small (%zu)\n", name, fw->size);
++		release_firmware(fw); return -EINVAL;
++	}
++	for (i = 0; i < 1024; i += 2) {
++		u16 h;
++		memcpy(&h, fw->data + i, 2);
++		iowrite32((u32)h << 16, mmio + pred_off + i * 2);
++	}
++	release_firmware(fw);
++	return 0;
++}
++
++static int xr2_load_runner_ucode(struct device *dev, void __iomem *mmio)
++{
++	int core, ret;
++	u32 cntxt_off, mem_off;
++
++	/* drv_rnr_mem_init: clear per-core context (0x4000) and data (0x800) SRAM. */
++	for (core = 0; core < 8; core++) {
++		cntxt_off = (0x82c18000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
++		mem_off   = (0x82c00000UL + 0x20000UL * core) - XR2_MMIO_PHYS;
++		memset_io(mmio + cntxt_off, 0, 0x4000);
++		memset_io(mmio + mem_off, 0, 0x800);
++	}
++
++	/* Load INST + PRED for all 8 cores while Runner is held in reset. */
++	for (core = 0; core < 8; core++) {
++		ret = xr2_write_one_core_ucode(dev, mmio, core);
++		if (ret) {
++			dev_err(dev, "XR2: ucode load failed on core %d\n", core);
++			return ret;
++		}
++	}
++	mb();
++	dev_info(dev, "XR2: Runner microcode loaded for 8 cores (firmware from /lib/firmware/brcm)\n");
++	return 0;
++}
++
 +static int xr2_restore_datapath(struct device *dev)
 +{
 +	void __iomem *mmio;
@@ -4633,6 +4714,13 @@ new file mode 100644
 +			e += 2;
 +		} else { e++; }
 +	}
++
++	/* v2.1.1: load Runner microcode AFTER the register tuples (which also
++	 * write the 0x82c1xxxx INST window) and BEFORE releasing reset, matching
++	 * the vendor order: mem_init -> data_path tuples -> microcode -> pred -> wake.
++	 * Soft-fail keeps eth0 present if firmware is missing at builtin probe. */
++	if (xr2_load_runner_ucode(dev, mmio))
++		dev_warn(dev, "XR2: microcode load failed; datapath may stay in CFE state\n");
 +
 +	/* Release reset, then wake Runner CPU thread. */
 +	writel(0xffffffffUL, rst + (qm_rst & ~PAGE_MASK)); mb();
