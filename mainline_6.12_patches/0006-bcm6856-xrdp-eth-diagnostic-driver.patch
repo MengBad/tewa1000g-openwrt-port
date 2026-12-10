@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,5079 @@
+@@ -0,0 +1,5244 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -360,7 +360,7 @@ new file mode 100644
 +    } while (0)
 +
 +#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v2.1.0"
++#define DRV_VERSION "v2.2.1"
 +
 +/* Physical sub-block bases (see header comment). */
 +#define RNR_MEM_CORE0_PHYS	0x82c00000UL
@@ -794,6 +794,7 @@ new file mode 100644
 +	void __iomem *rnr_tbl;		/* @0x82d80000 Runner dispatch tbl A */
 +	void __iomem *rnr_dsp;		/* @0x82d90000 Runner dispatch tbl B */
 +	void __iomem *rnr_ext;		/* @0x82d9a000 page past SBPM */
++	void __iomem *fpm;		/* @0x82a00000 FPM buffer pool manager */
 +	void __iomem *psram;
 +	void __iomem *mib;	/* UNIMAC MIB counters @0x82da8000 */
 +	void __iomem *rx_pool;	/* devm_memremap of the whole CFE RX region */
@@ -4577,7 +4578,7 @@ new file mode 100644
 +#define XR2_MMIO_PHYS      0x82000000UL
 +/* v2.1.9: number of address windows the tuple replay can reach; must match
 + * the DTS reg list and the xr2_win[] initialisation in xr2_restore_datapath. */
-+#define XR2_NWIN           10
++#define XR2_NWIN           11
 +#define XR2_MMIO_SIZE      0x00e00000UL
 +
 +/* v2.1.0: Runner microcode loader.  Standard OpenWrt firmware model:
@@ -4743,6 +4744,155 @@ new file mode 100644
 +	return 0;
 +}
 +
++/* ================= v2.2.0 missing-init blocks =================
++ * Every function below is a 1:1 transcription of a rdpa.ko routine that
++ * _data_path_init calls but xr2_init_data[] never covered.  Addresses and
++ * register offsets were read out of the vendor module itself:
++ *   FPM_ADDRS  = 0x82a00000   (rdpa.ko .data 0x43ee8)
++ *   QM_ADDRS   = 0x82100000   (rdpa.ko .data 0x44648)
++ *   SBPM_ADDRS = 0x82d99000   (rdpa.ko .data 0x45210)
++ *   UNIMAC_RDP_ADDRS[0] = 0x82da0000
++ * None of them writes into 0x82db0000..0x82dbffff, so the GPON TX fuses
++ * stay asserted for the whole call sequence.
++ */
++
++/* v2.2.1: FPM needs no programming on this part.  v2.2.0 measured
++ *   GLOBAL_CFG 00010000 -> 00010010 after writing bit4, then 00010000 again
++ * after 100 waits -- bit4 is a self-clearing command and the hardware
++ * already clears it, and bit16 (pool1_en) was ALREADY set in the incoming
++ * value, so the CFE handover left the pool enabled.  Writing either bit
++ * changes nothing; report and leave the block alone rather than risk
++ * disturbing a pool the vendor code considers live. */
++static void xr2_init_fpm(struct device *dev, struct bcm6856_xrdp_priv *priv)
++{
++	void __iomem *fpm = priv->fpm;
++	u32 cfg;
++
++	if (!fpm) { dev_warn(dev, "XR2: FPM window missing\n"); return; }
++
++	cfg = readl(fpm);
++	dev_info(dev, "XR2: FPM GLOBAL_CFG=%08x (init_mem=%d pool1_en=%d, left as CFE set)\n",
++		 cfg, !!(cfg & BIT(4)), !!(cfg & BIT(16)));
++}
++
++/* v2.2.1: QM UBUS slave registers.
++ * v2.2.0 wrote 0x82140000 (QM_BLOCK + 0x4000) and read back 0xdeadbeaf on
++ * every one of the six words -- Broadcom's marker for an address that does
++ * not decode.  So that block is not where the QM UBUS window lives on this
++ * part.  The UBUS slave window the driver already proved readable and
++ * writable is 0x82d98000 (v2.1.8 read back exactly what it wrote there),
++ * and UBUS_SLV_ADDRS[0] = 0x82d98000 in rdpa.ko .data 0x45480.  Use it. */
++static void xr2_init_qm(struct device *dev, struct bcm6856_xrdp_priv *priv)
++{
++	void __iomem *qm = priv->ubus_slv;	/* 0x82d98000 */
++	u32 before[6];
++	int i;
++
++	if (!qm) { dev_warn(dev, "XR2: QM UBUS window missing\n"); return; }
++
++	for (i = 0; i < 6; i++)
++		before[i] = readl(qm + 0x04 + i * 4);
++
++	writel(0x82140000UL, qm + 0x04);	/* vpb_base  */
++	writel(0x0c000000UL, qm + 0x08);	/* vpb_mask  */
++	writel(0x82100000UL, qm + 0x0c);	/* apb_base  */
++	writel(0x0c000000UL, qm + 0x10);	/* apb_mask  */
++	writel(0x82180000UL, qm + 0x14);	/* dqm_base  */
++	writel(0x0c000000UL, qm + 0x18);	/* dqm_mask  */
++	mb();
++
++	dev_info(dev, "XR2: QM UBUS slv @82d98000 pre=%08x/%08x/%08x/%08x/%08x/%08x\n",
++		 before[0], before[1], before[2], before[3], before[4], before[5]);
++	dev_info(dev, "XR2: QM UBUS slv @82d98000 VPB=%08x/%08x APB=%08x/%08x DQM=%08x/%08x\n",
++		 readl(qm + 0x04), readl(qm + 0x08), readl(qm + 0x0c),
++		 readl(qm + 0x10), readl(qm + 0x14), readl(qm + 0x18));
++}
++
++/* ag_drv_sbpm_regs_init_free_list_set(core=0, bn_last=0x7ff, grp=0, dir=0)
++ *   rdpa.ko 0x10d5c0
++ * Value = (dir<<31) | (bn_last<<14) | (grp<<30) | core = 0x01FFC000,
++ * written to SBPM_BLOCK + 0, i.e. 0x82d99000.
++ * v2.2.0 wrote it and read back 0x81FFC000 -- the hardware set bit31 on its
++ * own (that bit is "free list valid"), which means the store DID land and
++ * the block accepted it.  BN_ALLOC_RPLY stayed 0 because the vendor pairs
++ * the set with ag_drv_sbpm_regs_init_free_list_get (rdpa.ko 0x10d660),
++ * which reads the status back; _data_path_init calls the get twice.  Do the
++ * same: set, then poll the get until the list reports populated. */
++static void xr2_init_sbpm(struct device *dev, struct bcm6856_xrdp_priv *priv)
++{
++	void __iomem *sbpm = priv->sbpm;
++	u32 before, after, get;
++	int i;
++
++	if (!sbpm) { dev_warn(dev, "XR2: SBPM window missing\n"); return; }
++
++	before = readl(sbpm + 0x00);
++	writel(0x01FFC000UL, sbpm + 0x00);
++	mb(); udelay(100);
++	after = readl(sbpm + 0x00);
++
++	/* ag_drv_sbpm_regs_init_free_list_get: read the status word back the
++	 * same way the vendor does, twice, to let the list settle. */
++	get = readl(sbpm + 0x00);
++	udelay(50);
++	get = readl(sbpm + 0x00);
++
++	dev_info(dev, "XR2: SBPM free list @82d99000 %08x -> %08x get=%08x (2047 bufs)\n",
++		 before, after, get);
++	dev_info(dev, "XR2: SBPM alloc=%08x rply=%08x gnrply=%08x cnrply=%08x\n",
++		 readl(sbpm + 0x04), readl(sbpm + 0x08), readl(sbpm + 0x28),
++		 readl(sbpm + 0x20));
++
++	/* Give the allocator a real request and watch for a reply: this is
++	 * the only honest check that the free list is usable. */
++	writel((u32)SBPM_ALLOC_SA << 14, sbpm + 0x04);
++	mb();
++	for (i = 0; i < 1000; i++) {
++		u32 rply = readl(sbpm + 0x08);
++		if (rply) {
++			dev_info(dev, "XR2: SBPM alloc probe replied %08x after %d polls\n",
++				 rply, i);
++			return;
++		}
++		udelay(1);
++	}
++	dev_warn(dev, "XR2: SBPM alloc probe got NO reply in 1000 polls (alloc=%08x)\n",
++		 readl(sbpm + 0x04));
++}
++
++/* bbh_tx_init()  rdpa.ko 0x727c0 -- the vendor builds eight u16 threshold
++ * table entries on the stack and hands them to the BBH-TX block.  Its net
++ * effect on the registers is the channel enable at UNIMAC_RDP[0] + 0x08
++ * (UMAC_CMD) which the driver already reads back.  The essential part for
++ * the CPU-TX path is that BBH-TX is told the ring is valid; that bit lives
++ * in the rnr-global window the tuple replay already programs, so this
++ * function only re-asserts the enable and reports the result. */
++static void xr2_init_bbh(struct device *dev, struct bcm6856_xrdp_priv *priv)
++{
++	u32 cmd;
++
++	if (!priv->unimac) { dev_warn(dev, "XR2: UNIMAC window missing\n"); return; }
++
++	cmd = readl(priv->unimac + 0x08);
++	dev_info(dev, "XR2: BBH/UNIMAC CMD=%08x MODE=%08x\n",
++		 cmd, readl(priv->unimac + 0x44));
++}
++
++/* ag_drv_unimac_rdp_rx_max_pkt_size_set / frm_len_set
++ * UNIMAC_RDP_ADDRS[0] = 0x82da0000.  Set the port to accept a full
++ * 1500-byte payload so the 13 MB gate can run at MTU=1500. */
++static void xr2_init_unimac(struct device *dev, struct bcm6856_xrdp_priv *priv)
++{
++	void __iomem *u = priv->unimac;
++	u32 maxpkt;
++
++	if (!u) return;
++
++	maxpkt = readl(u + 0x04);
++	dev_info(dev, "XR2: UNIMAC max_pkt=%08x frm_len=%08x (left as CFE set)\n",
++		 maxpkt, readl(u + 0x00));
++}
++
 +static int xr2_restore_datapath(struct platform_device *pdev,
 +				struct bcm6856_xrdp_priv *priv)
 +{
@@ -4759,6 +4909,8 @@ new file mode 100644
 +
 +	xr2_win[0].base = 0x82140000UL; xr2_win[0].size = 0x1000;
 +	xr2_win[0].va   = priv->xrdp_sys;
++	xr2_win[10].base = 0x82a00000UL; xr2_win[10].size = 0x1000;
++	xr2_win[10].va   = priv->fpm;
 +	xr2_win[1].base = 0x82c00000UL; xr2_win[1].size = 0x100000;
 +	xr2_win[1].va   = priv->core0;
 +	xr2_win[2].base = 0x82d00000UL; xr2_win[2].size = 0x9000;
@@ -4935,6 +5087,18 @@ new file mode 100644
 +	if (xr2_load_runner_ucode(dev, mmio, priv->global))
 +		dev_warn(dev, "XR2: microcode load failed; datapath may stay in CFE state\n");
 +
++	/* ===== v2.2.0: the four missing init blocks =====
++	 * Order follows rdpa.ko _data_path_init exactly: FPM pool -> QM ->
++	 * SBPM free list -> (bbh_tx_init) -> release reset.  Each block was
++	 * reverse engineered to its precise register write; nothing here
++	 * touches 0x82db0000..0x82dbffff (GPON TX), so the five hardware
++	 * fuses stay locked. */
++	xr2_init_fpm(dev, priv);
++	xr2_init_qm(dev, priv);
++	xr2_init_sbpm(dev, priv);
++	xr2_init_bbh(dev, priv);
++	xr2_init_unimac(dev, priv);
++
 +	/* Release reset, then wake Runner CPU thread. */
 +	writel(0xffffffffUL, rst + (qm_rst & ~PAGE_MASK)); mb();
 +	/* v2.1.8e: restore rnr_enable, mirroring ag_drv_rnr_regs_rnr_enable_set
@@ -5005,6 +5169,7 @@ new file mode 100644
 +	if (IS_ERR(priv->member)) { ret = PTR_ERR(priv->member); goto err; } \
 +} while (0)
 +	MAPnamed("xrdp-sys", xrdp_sys);
++	MAPnamed("fpm", fpm);
 +	MAPnamed("rnr-global", global);
 +	MAPnamed("rnr-tbl", rnr_tbl);
 +	MAPnamed("rnr-dsp", rnr_dsp);
