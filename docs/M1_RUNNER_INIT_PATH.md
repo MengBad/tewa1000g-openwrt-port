@@ -333,3 +333,24 @@ mainline 自研裸 ring 驱动所有单点修复都失败。
 补丁恢复 v1.0.23 只读基线（v1.0.26 wakeup 写无效，不保留）。
 
 红线：wakeup 写在红线外，scp 死锁已 power cycle 可恢复，未写 Flash/mtd。
+
+
+## 十九、第 124 轮：路线 B（v13）做 M5 的实质缺口 —— 无 gpon-watch / 光功率读取
+
+核查 v13 镜像（owrt_v9_image.bin / owrt_v9.squashfs）：
+- grep 'gpon-watch' = 0，'RX_Power' = 0 → **镜像里没有 M5 验收工具**
+- M5 硬判据需要 gpon-watch -w 读 RX_Power(-18~-26dBm)/TX_Bias(0.000)/PLL_LOCK/CAL_STATUS/LOF
+
+gpon-watch 依赖 kmod-bcm6856-gpon-rx 导出的 debugfs（/sys/kernel/debug/bcm6856_gpon_rx），
+这是 mainline 6.12 的 M2/M3 产物。v13 是 4.1.51 闭源 HAL（bcmgpon.ko/gponstack.ko），
+debugfs 接口完全不同 → gpon-watch 无法直接在 v13 上跑。
+
+结论修正：路线 B 虽 LAN 全通，但**不能直接拿去做 M5 光口验收**。
+要走路线 B 做 M5，还需：
+(a) 为 4.1.51 闭源栈重写一个光功率读取工具（bdmf_shell/opticaldetect 途径），或
+(b) 用原厂 opticaldetect/laser_dev 工具（v5root 有 laser_dev.ko，需查 CLI）
+
+这降低了路线 B 的"即插即用"吸引力，但不否定其 LAN 基座价值。
+两条路线都未具备 M5 完整条件：A 卡在 eth0，B 缺光口读数工具。
+
+本轮纯静态核查，未写硬件。
