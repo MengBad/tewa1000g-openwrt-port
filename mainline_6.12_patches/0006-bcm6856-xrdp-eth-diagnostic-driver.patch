@@ -137,7 +137,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,4874 @@
+@@ -0,0 +1,5007 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -786,6 +786,8 @@ new file mode 100644
 +	void __iomem *global;
 +	void __iomem *sbpm;
 +	void __iomem *unimac;
++	void __iomem *ubus_mstr;	/* v2.1.8: UBUS master regs @0x82d96000 */
++	void __iomem *ubus_slv;		/* v2.1.8: UBUS slave regs  @0x82d98000 */
 +	void __iomem *psram;
 +	void __iomem *mib;	/* UNIMAC MIB counters @0x82da8000 */
 +	void __iomem *rx_pool;	/* devm_memremap of the whole CFE RX region */
@@ -4590,7 +4592,12 @@ new file mode 100644
 +	char name[40];
 +	int ret, i;
 +
-+	/* INST: 4096 x u64, rev32 each 32-bit lane. */
++	/* INST: 4096 x u64, rev32 each 32-bit lane.  v2.1.8e: one 64-bit
++	 * store per instruction word, exactly as drv_rnr_load_microcode does
++	 * (rev32 x1 ; str x1,[x3,w4,uxtw #3]).  The previous version split
++	 * each word into two iowrite32() calls; the Runner instruction SRAM
++	 * is 64-bit wide and a half-written word never commits, which is why
++	 * the read-back stayed at CFE's old 0x000000fc. */
 +	snprintf(name, sizeof(name), "brcm/fw_binary_%d.bin", slot);
 +	ret = request_firmware(&fw, name, dev);
 +	if (ret) { dev_err(dev, "XR2: request %s failed (%d)\n", name, ret); return ret; }
@@ -4600,10 +4607,11 @@ new file mode 100644
 +	}
 +	for (i = 0; i < 32768; i += 8) {
 +		u32 lo, hi;
++		u64 w;
 +		memcpy(&lo, fw->data + i, 4);
 +		memcpy(&hi, fw->data + i + 4, 4);
-+		iowrite32(__swab32(lo), mmio + inst_off + i);
-+		iowrite32(__swab32(hi), mmio + inst_off + i + 4);
++		w = ((u64)__swab32(hi) << 32) | __swab32(lo);
++		writeq(w, mmio + inst_off + i);
 +	}
 +	release_firmware(fw);
 +
@@ -4624,10 +4632,69 @@ new file mode 100644
 +	return 0;
 +}
 +
-+static int xr2_load_runner_ucode(struct device *dev, void __iomem *mmio)
++static int xr2_load_runner_ucode(struct device *dev, void __iomem *mmio,
++				 void __iomem *rnr_regs)
 +{
 +	int core, ret;
 +	u32 cntxt_off, mem_off;
++
++	/* v2.1.8e: stop every Runner core before touching INST/CNTXT/PRED.
++	 * CFE leaves RNR_REGS[core]+0x00 (rnr_enable) set, and a core that is
++	 * fetching from its instruction SRAM rejects host writes to INST and
++	 * CNTXT while still allowing writes to the MEM data SRAM -- exactly
++	 * the asymmetry v2.1.8c measured (MEM writable, INST/CNTXT not).
++	 * The vendor sequence in _data_path_init proves the order: it calls
++	 * ag_drv_rnr_regs_rnr_enable_set(core, 1) only near the very end,
++	 * after load_microcode.  We must do the mirror image: clear first.
++	 * RNR_REGS_ADDRS[core] = 0x82d00000 + 0x1000 * core, which is the
++	 * rnr-global resource base plus 0x1000*core. */
++	if (rnr_regs) {
++		u32 before = readl(rnr_regs);
++		writel(before & ~1u, rnr_regs);
++		mb(); udelay(10);
++		dev_info(dev, "XR2: rnr_enable core0 %08x -> %08x (stopped before ucode)\n",
++			 before, readl(rnr_regs));
++	}
++
++	/* v2.1.8c: single-variable probe.  Write a marker through the SAME
++	 * pointer the loader will use, read it straight back, and report the
++	 * result before any firmware is involved.  This separates "the store
++	 * never reaches the SRAM" from "the store lands and something later
++	 * overwrites it", which nine earlier hypotheses could not. */
++	{
++		const u32 m0 = 0xa5a5c3c3UL, m1 = 0x11223344UL;
++		u32 r0, r1;
++
++		iowrite32(m0, mmio + 0x10000);	/* 0x82c10000 INST word 0 */
++		iowrite32(m1, mmio + 0x10004);
++		mb();
++		r0 = ioread32(mmio + 0x10000);
++		r1 = ioread32(mmio + 0x10004);
++		dev_info(dev, "XR2: SRAM probe INST@82c10000 wrote %08x %08x read %08x %08x -> %s\n",
++			 m0, m1, r0, r1,
++			 (r0 == m0 && r1 == m1) ? "WRITABLE" : "NOT WRITABLE");
++		/* Per-region write-then-read on the SAME pointer.  v2.1.8c only
++		 * proved INST is not writable; this separates MEM (works) from
++		 * INST and CNTXT (do not) and from the +0x20000 core-1 block,
++		 * which is the control that tells a per-core block write
++		 * protection apart from a whole-window failure. */
++		iowrite32(m0, mmio + 0x00000);	/* 0x82c00000 MEM core0 */
++		iowrite32(m0, mmio + 0x18000);	/* 0x82c18000 CNTXT core0 */
++		iowrite32(m0, mmio + 0x20000);	/* 0x82c20000 MEM core1 */
++		mb();
++		dev_info(dev, "XR2: SRAM probe wrote %08x -> MEM0=%08x CNTXT0=%08x MEM1=%08x\n",
++			 m0, ioread32(mmio + 0x00000), ioread32(mmio + 0x18000),
++			 ioread32(mmio + 0x20000));
++		/* 32-bit vs 64-bit store width on INST, same address. */
++		iowrite32(m1, mmio + 0x10008);
++		mb();
++		dev_info(dev, "XR2: SRAM probe INST+8 w32 %08x -> %08x\n",
++			 m1, ioread32(mmio + 0x10008));
++		writeq(((u64)m1 << 32) | m0, mmio + 0x10010);
++		mb();
++		dev_info(dev, "XR2: SRAM probe INST+16 w64 -> %08x %08x\n",
++			 ioread32(mmio + 0x10010), ioread32(mmio + 0x10014));
++	}
 +
 +	/* drv_rnr_mem_init: clear per-core context (0x4000) and data (0x800) SRAM.
 +	 * v2.1.6: bounds-check against the 1 MB window (0x82c00000..0x82cfffff) —
@@ -4652,6 +4719,18 @@ new file mode 100644
 +	}
 +	mb();
 +	dev_info(dev, "XR2: Runner microcode loaded for 8 cores (firmware from /lib/firmware/brcm)\n");
++	/* Read INST back through the loader's own pointer, before anything
++	 * else can touch it: this is the only honest verdict on the load. */
++	{
++		u32 w0 = ioread32(mmio + 0x10000);
++		u32 w1 = ioread32(mmio + 0x10004);
++		u32 w2 = ioread32(mmio + 0x10008);
++		u32 w3 = ioread32(mmio + 0x1000c);
++		dev_info(dev, "XR2: INST@82c10000 after load: %08x %08x %08x %08x -> %s\n",
++			 w0, w1, w2, w3,
++			 (w0 == 0x06800016u) ? "OURS (raw)" :
++			 (w0 == 0x16008006u) ? "OURS (bswapped)" : "STILL NOT OURS");
++	}
 +	return 0;
 +}
 +
@@ -4665,39 +4744,64 @@ new file mode 100644
 +	void __iomem *rst;
 +	int i;
 +
-+	/* v2.1.5: use the DTS-declared rnr-core0 resource (0x82c00000 +
-+	 * 0x100000, widened to cover all 8 cores' INST/PRED SRAM) instead of a
-+	 * blanket ioremap.  U1b proved a blanket-mapped 32/64-bit store to
-+	 * 0x82c1xxxx was silently dropped; the declared resource is the only
-+	 * mapping the kernel vouches writable.  A second overlapping ioremap of
-+	 * the same page additionally raises a synchronous external abort. */
-+	/* v2.1.6: U1b proved the INST SRAM silently drops writes through the
-+	 * default devm_ioremap_resource() mapping (Device-nGnRnE).  The vendor
-+	 * loader writes this SRAM through a normal cached/write-combining mapping
-+	 * (rdpa.ko uses ioremap on the same range).  Re-map the declared rnr-core0
-+	 * resource with MEMREMAP_WC and fall back to the resource mapping only if
-+	 * that fails. */
-+	{
-+		struct resource *r0 = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-+		mmio = NULL;
-+		if (r0) {
-+			mmio = (void __iomem *)devm_memremap(dev,
-+					resource_size(r0) ? r0->start : 0,
-+					r0 ? resource_size(r0) : 0, MEMREMAP_WC);
-+			if (IS_ERR(mmio)) {
-+				dev_warn(dev, "XR2: WC remap of core0 failed (%ld); using resource map\n",
-+					 PTR_ERR(mmio));
-+				mmio = NULL;
-+			}
-+		}
-+		if (!mmio) mmio = priv->core0;
-+	}
++	/* v2.1.8c: ONE mapping only.  v2.1.6 added a MEMREMAP_WC alias of the
++	 * same physical range on top of priv->core0 (devm_ioremap_resource,
++	 * Device-nGnRnE) and wrote through the alias while reading through
++	 * priv->core0.  Two different memory attributes over one physical
++	 * page is CONSTRAINED UNPREDICTABLE on arm64: the Device-nGnRnE view
++	 * may legally never observe the Normal-NC stores, which is exactly
++	 * the "wrote 0xa5a5..., read 0x000000fc" symptom.  rdpa.ko maps the
++	 * range once with ioremap().  Drop the alias; write and read the
++	 * same pointer. */
++	mmio = priv->core0;
 +	if (!mmio) { dev_err(dev, "XR2: core0 window missing\n"); return -ENODEV; }
 +	rst  = devm_ioremap(dev, qm_rst & PAGE_MASK, PAGE_SIZE);
 +	if (!rst) { dev_err(dev, "XR2: ioremap rst failed\n"); return -ENOMEM; }
 +
-+	/* Assert Runner reset before touching INST SRAM (Round 111). */
-+	writel(0, rst + (qm_rst & ~PAGE_MASK)); mb(); udelay(1000);
++	/* v2.1.8d: DO NOT assert QM_SW_RST_CTRL here.  v2.1.8c proved, with a
++	 * same-pointer write/read on a single mapping, that MEM SRAM
++	 * (0x82c00000) is writable while INST (0x82c10000) and CNTXT
++	 * (0x82c18000) silently keep their old contents:
++	 *   wrote a5a5c3c3 11223344 -> read 000000fc 000000fc (INST)
++	 *   wrote a5a5c3c3          -> read a5a5c3c3           (MEM)
++	 * 0x000000fc is CFE's already-loaded NOP word, so the SRAM exists and
++	 * decodes; only the write path is blocked.  rdpa.ko's _data_path_init
++	 * never touches 0x82100004 at all, so the assert this driver added was
++	 * itself the deviation -- a Runner/QM block held in reset can gate its
++	 * SRAM write port while leaving the MEM sub-block open.  Release the
++	 * block first, then load, matching the vendor order. */
++	writel(0xffffffffUL, rst + (qm_rst & ~PAGE_MASK)); mb(); udelay(1000);
++	dev_info(dev, "XR2: QM reset released before ucode load (rst=%08x)\n",
++		 readl(rst + (qm_rst & ~PAGE_MASK)));
++
++	/* v2.1.8: UBUS slave-window + master-enable bring-up, copied 1:1 from
++	 * rdpa.ko _data_path_init (0x73ad0) which runs this BEFORE microcode load:
++	 *   ag_drv_ubus_slv_vpb_base_set(0x82d00000)  -> UBUS_SLV+0x04
++	 *   ag_drv_ubus_slv_vpb_mask_set(0xffe00000)  -> UBUS_SLV+0x08
++	 *   ag_drv_ubus_slv_apb_base_set(0x82e00000)  -> UBUS_SLV+0x0c
++	 *   ag_drv_ubus_slv_apb_mask_set(0xffe00000)  -> UBUS_SLV+0x10
++	 *   ag_drv_ubus_mstr_hyst_ctrl_set(0/1, 2)    -> UBUS_MSTR+0x08
++	 *   ag_drv_ubus_mstr_en_set(0/1, 1)           -> UBUS_MSTR[0/1]+0x00
++	 * Without the slave windows, CPU stores to 0x82c1xxxx are dropped by the
++	 * UBUS route layer — exactly the U1b "wrote but read back stale" symptom. */
++	if (priv->ubus_slv) {
++		writel(0x82d00000UL, priv->ubus_slv + 0x04);
++		writel(0xffe00000UL, priv->ubus_slv + 0x08);
++		writel(0x82e00000UL, priv->ubus_slv + 0x0c);
++		writel(0xffe00000UL, priv->ubus_slv + 0x10);
++		mb();
++		dev_info(dev, "XR2: UBUS slave windows set (VPB=%08x/%08x APB=%08x/%08x)\n",
++			 readl(priv->ubus_slv + 0x04), readl(priv->ubus_slv + 0x08),
++			 readl(priv->ubus_slv + 0x0c), readl(priv->ubus_slv + 0x10));
++	}
++	if (priv->ubus_mstr) {
++		writel(2, priv->ubus_mstr + 0x08);	/* hyst ctrl mstr0 */
++		writel(2, priv->ubus_mstr + 0x1008);	/* hyst ctrl mstr1 (0x82d97000) */
++		writel(1, priv->ubus_mstr + 0x00);	/* enable mstr0 */
++		mb();
++		dev_info(dev, "XR2: UBUS master enabled (mstr0 en=%08x)\n",
++			 readl(priv->ubus_mstr + 0x00));
++	}
 +
 +	while (e < end) {
 +		u32 x = e->addr_op_size, op = (x >> 24) & 0xf;
@@ -4761,11 +4865,27 @@ new file mode 100644
 +	 * write the 0x82c1xxxx INST window) and BEFORE releasing reset, matching
 +	 * the vendor order: mem_init -> data_path tuples -> microcode -> pred -> wake.
 +	 * Soft-fail keeps eth0 present if firmware is missing at builtin probe. */
-+	if (xr2_load_runner_ucode(dev, mmio))
++	/* v2.1.8e: pass the RNR_REGS window so the loader can clear
++	 * rnr_enable (RNR_REGS[core]+0x00) before writing INST/CNTXT/PRED.
++	 * RNR_REGS_ADDR_CORE0 is 0x82d00000 on BCM6856 (rdd_data_structures.h)
++	 * and it is the first 0x1000 sub-block of the rnr-global resource. */
++	if (xr2_load_runner_ucode(dev, mmio, priv->global))
 +		dev_warn(dev, "XR2: microcode load failed; datapath may stay in CFE state\n");
 +
 +	/* Release reset, then wake Runner CPU thread. */
 +	writel(0xffffffffUL, rst + (qm_rst & ~PAGE_MASK)); mb();
++	/* v2.1.8e: restore rnr_enable, mirroring ag_drv_rnr_regs_rnr_enable_set
++	 * which _data_path_init calls near its very end -- after
++	 * load_microcode.  The loader cleared it so INST/CNTXT became
++	 * writable; leaving it clear would park every core and the CPU-TX
++	 * thread would never poll the ring (the v2.1.8e SWEEP message). */
++	if (priv->global) {
++		u32 en = readl(priv->global);
++		writel(en | 1u, priv->global);
++		mb(); udelay(10);
++		dev_info(dev, "XR2: rnr_enable restored %08x -> %08x\n",
++			 en, readl(priv->global));
++	}
 +	/* v2.1.7: CPU_WAKEUP lives in the rnr-global resource, not core0. */
 +	if (priv->global)
 +		writel(1, priv->global + 0x04); /* CPU_WAKEUP (core0 thread mask) */
@@ -4799,15 +4919,28 @@ new file mode 100644
 +		goto err;
 +	}
 +
-+#define MAPnamed(idx, member) do { \
-+	res = platform_get_resource(pdev, IORESOURCE_MEM, (idx)); \
-+	if (!res) { ret = -ENODEV; goto err; } \
++	/* v2.1.8b: map by reg-names, never by numeric index.  The numeric
++	 * order in the DTS is rnr-core0, rnr-global, ubus-mstr, ubus-slv,
++	 * sbpm, unimac -- an index-based MAPnamed(2, sbpm) therefore bound
++	 * sbpm to the ubus-mstr window and ubus_mstr to the 4 KiB sbpm
++	 * window, so "writel(2, ubus_mstr + 0x1008)" ran 8 bytes past the
++	 * end of that window and raised a level-3 translation fault in
++	 * probe (v2.1.8 crash, pc=probe+0x850, str w1,[x0] with
++	 * x8=0x1008, x0=ffffffc081b76008).  Names are the contract. */
++#define MAPnamed(name, member) do { \
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, (name)); \
++	if (!res) { \
++		dev_err(dev, "XRDP: missing resource '%s'\n", (name)); \
++		ret = -ENODEV; goto err; \
++	} \
 +	priv->member = devm_ioremap_resource(dev, res); \
 +	if (IS_ERR(priv->member)) { ret = PTR_ERR(priv->member); goto err; } \
 +} while (0)
-+	MAPnamed(1, global);
-+	MAPnamed(2, sbpm);
-+	MAPnamed(3, unimac);
++	MAPnamed("rnr-global", global);
++	MAPnamed("ubus-mstr", ubus_mstr);
++	MAPnamed("ubus-slv", ubus_slv);
++	MAPnamed("sbpm", sbpm);
++	MAPnamed("unimac", unimac);
 +	if (xr2_rebuild) {
 +		ret = xr2_restore_datapath(pdev, priv);
 +		if (ret) { dev_err(dev, "XR2 rebuild failed %d", ret); goto err; }

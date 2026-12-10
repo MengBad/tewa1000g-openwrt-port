@@ -2,7 +2,7 @@ diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts b/arch/a
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,430 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * Tianyi TEWA-1000G (Broadcom BCM6856 / TY968560D9CT) Device Tree
@@ -345,15 +345,19 @@ new file mode 100644
 +		 * declared resource.  Kept strictly below 0x82d00000 so it
 +		 * does not overlap the rnr-global/sbpm/unimac resources.
 +		 */
-+		/* v2.1.7: rnr-global widened from 0x1000 to 0x8000 so all 8 Runner
-+		 * core register blocks (RNR_REGS_ADDRS = 0x82d00000 + 0x1000*core)
-+		 * are covered; the CPU_WAKEUP write to 0x82d07004 previously aborted
-+		 * because only core0's page was mapped. */
++		/* v2.1.8: added rnr-ubus windows (0x82d96000 master regs,
++		 * 0x82d98000 slave regs).  rdpa.ko's _data_path_init configures
++		 * UBUS slave windows (VPB base 0x82d00000 / APB base 0x82e00000)
++		 * and enables the UBUS master BEFORE loading microcode; without
++		 * that, CPU stores into 0x82c1xxxx are dropped by the UBUS route. */
 +		reg = <0x0 0x82c00000 0x0 0x100000>,
 +		      <0x0 0x82d00000 0x0 0x8000>,
++		      <0x0 0x82d96000 0x0 0x2000>,
++		      <0x0 0x82d98000 0x0 0x1000>,
 +		      <0x0 0x82d99000 0x0 0x1000>,
 +		      <0x0 0x82da0000 0x0 0x1000>;
-+		reg-names = "rnr-core0", "rnr-global", "sbpm", "unimac";
++		reg-names = "rnr-core0", "rnr-global", "ubus-mstr", "ubus-slv",
++			    "sbpm", "unimac";
 +		status = "okay";
 +	};
 +
