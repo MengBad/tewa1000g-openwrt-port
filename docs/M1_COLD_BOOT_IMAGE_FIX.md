@@ -100,11 +100,34 @@ Kernel panic - not syncing: synchronous external abort: Fatal exception
   读 `priv->global + RNR_PC_STS(0x5c)` 等 Runner 寄存器 → 该物理地址在冷启 squashfs
   路径下未映射/clock 未使能 → external abort
 - RAM 引导（initramfs）不触发：运行环境差异（DTB memory 节点/clock 初始化路径不同）
-- 当前源码树 `DRV_VERSION="v2.2.3"`（含被证伪的 DQM 代码，红线禁刷）；
-  v1.0.8 源码在 git commit `76baecf`
-- 修复方向（未执行，需用户确认是否重编内核）：
-  从 `76baecf` 恢复 v1.0.8 驱动源码，把 `->open()` 里的诊断 dump 用 `xrdp_debug` gate
-  （默认 off），增量编译 `make -j4`，重新提取 vmlinux.lz 打包
+- 解压 release 的 `vmlinux.lz`（BRCM 头 @12，LZMA payload @20，11,696,136 B）确认：
+  **release 内核确实含 `v1.0.8` 驱动和 `xrdp_rnr_global_dump` 函数**。所以 panic
+  不是 v2.x 污染，而是 v1.0.8 驱动 `->open()` 无条件 dump 的固有健壮性 bug。
+- 当前 CT210 源码树 `DRV_VERSION="v2.2.3"`（含被证伪 DQM，红线禁刷）；
+  干净的 v1.0.8 驱动源码在 git commit `76baecf` 的 `0006` patch（118,936 B）。
+
+### 已完成的修复工作（源码级，未打包成镜像）
+
+1. 从 `76baecf` 的 `0006` patch 提取干净 v1.0.8 驱动源码：2,773 行，
+   `DRV_VERSION="v1.0.8"`，0 处 v2.x 标记，`bcm6856_xrdp_eth_v108.c`
+2. 用 `xrdp_debug`（默认 off）gate 掉三处危险诊断 dump：
+   - `->open()` 的 `xrdp_rnr_global_dump/xrdp_core2_scan/...` + `RNR_PC_STS` 读（L1876 区）
+   - `->xmit()` 的 post-tx `xrdp_rnr_global_dump` + `RNR_PC_STS` 读（L1992 区）
+   - `->xmit()` 的 first-TX `core0/global` dump（L2004 区）
+   修复后源码 2,788 行，本地副本 `D:\UserData\666\vmwork\bcm6856_xrdp_eth_v108.c`
+   （未入库，遵守"临时产物不入库"）
+
+### 未完成：内核重编 + 镜像打包（阻塞于构建系统 host 工具链）
+
+- 试图在 CT210 手工 `make -j4 vmlinux` 增量编译，但触发 `syncconfig` 交互式卡死
+  （`choice[1-7?]:` 内核压缩模式选择），杀进程后 `autoconf.h` 被删
+- 恢复 `autoconf.h`（`yes "" | make syncconfig`）后，手工 make 又因 objtool 缺
+  `gelf.h`/`-lz` 链接失败——根因是手工 shell 缺少 OpenWrt 顶层的 host 工具环境变量
+- **正确路径**：把驱动改动固化为 `0006` patch 的更新，用 OpenWrt 顶层
+  `make -j4 target/linux/compile V=s` 走完整流程（自动设置 host 工具链），
+  再提取新 vmlinux.lz → 重打包镜像 → 重刷 mtd1 → 冷启验证
+- CT210 内核树已恢复到干净的 v2.2.3 状态（`.bak-v223` 备份），vmlinux 完好，无半编译残留
+
 - **注意**：M1 数据面本身仍未打通（13MB 门禁未过）；本 panic 是独立问题，
   即使修掉也只解决"系统能稳定起来"，不等于 M1 闭环
 
