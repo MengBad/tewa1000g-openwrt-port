@@ -133,26 +133,51 @@ Kernel panic - not syncing: synchronous external abort: Fatal exception
 5. RAM 引导刷入 mtd1（`ubiformat` RC=0，488 块 100%，设备端 SHA256 一致），
    CFE `Boot image=0` 真断电冷启
 
-**冷启结果：新内核被 CFE 正确解压并跳转**
-```
-ubi_find_file: got vmlinux.lz  size 3613916
-Decompression LZMA Image OK!
-Entry at 0x80000 / Starting program at 0x80000
-ubi_find_file: got 96856.dtb  size 7174
-Appending CFE version/NVRAM to dtb
-```
-但之后**没有任何 `Linux version` 串口输出**，syslog/端口全无，watchdog 反复回 CFE。
-即：新内核在 `start_kernel` 产生首个 console 输出前就挂起/重启。因只改了驱动
-（open/xmit 路径，早期启动不执行），且 Image 头部与 release 逐字节一致，
-**最可能是 LZMA 头字段不匹配**：release payload 头 `6d000040 00 78 8b 20`（第 5-8 字节为
-未压缩大小/校验字段），而工具重压缩产生 `6d000040 ff ff ff ff`（大小未知）。
-`lzma e -eos -d22 -lc1 -lp2 -pb2` 也产生 `ffffffff`，与 release 不同 7 字节。
-CFE 虽报 "Decompression OK"，但传入内核的元数据/长度可能不正确。
+### LZMA 头问题已解决（真机验证）
 
-**剩余修复方向（未验证）**：精确补齐 LZMA-alone 头的未压缩大小字段
-（release `00 78 8b 20 ...`，需确认字节序与字段含义），或直接沿用 release 的 vmlinux.lz
-头模板仅替换压缩数据并修正长度；也可回到 v4 内核（已知能挂 rootfs）只做运行时
-module 参数绕过，避免重编内核。
+第一次重编镜像（`06f99538...`）CFE 解压后无 `Linux version` 输出。根因 =
+LZMA-alone 头的未压缩大小字段：release 是 `usize=11696136`（字节 `00 78 8b 20 00 00 00 00`
+小端），工具重压缩产生 `ffffffff`（大小未知）。解码 release 头确认：
+`props=0x6d (lc=1/lp=2/pb=2)`、`dict=0x400000`、`usize=0xb27808`。
+**修复**：压缩后手动把 `comp[5:13] = struct.pack("<Q", len(img))`，
+再拼 release 的 20 字节 BRCM 头。新 vmlinux.lz roundtrip 验证通过，
+真机 CFE `Decompression LZMA Image OK!` + `Linux version 6.12.120` 正常输出。
+
+### 最终阻塞：冷启 XRDP core0 MMIO 窗口不可用（已止损）
+
+补齐 LZMA 头后（镜像 `a14a694a...`，3 gates 版），冷启日志：
+```
+Linux version 6.12.120
+ubi0: attached mtd1 / ubiblock0_0: created / VFS: Mounted root (squashfs)
+XRDP eth0 registered (v1.0.8 ...)
+XRDP eth0 opened (v1.0.8, xrdp_debug=0)     <- open() 全部通过（gates 生效）
+Kernel panic - not syncing: synchronous external abort in interrupt
+pc : bcm6856_xrdp_xmit+0x50/0xed8           <- mld_ifc_work 发 IPv6 组播触发
+```
+反汇编 `xmit+0x50` = `ldr x0,[x19,#16]` (priv->core0) `+0x180` `ldrb w0,[x0]`：
+即 `readb(priv->core0 + RNR_EGRESS_CNT)`，这是**发包必需**的 egress counter 读，
+不是诊断 dump，gate 掉会破坏数据面。
+
+**panic 演进链（同一根因，逐点暴露）**：
+1. `xrdp_rnr_global_dump` (open) → gate 掉 ✅
+2. `bcm6856_xrdp_open+0x2b0` = `readb(core0+0x180)` → gate 掉 ✅
+3. `bcm6856_xrdp_xmit+0x50` = 同一 `readb(core0+0x180)` → **发包必需，不能 gate**
+
+**根因判定**：冷启 squashfs 路径下，`priv->core0`（`0x82c00000` XRDP MMIO 窗口）
+不可读；RAM initramfs 路径下可读。两个 DTB 的 reserved-memory 完全相同
+（都含 `xrdp-cfe-pool@0x01000000` no-map），差异只在驱动 probe 时 core0 的
+ioremap / clock / pm_runtime 时机。这是驱动 probe 健壮性问题，不是镜像打包问题。
+逐点 gate 已证明无效（打地鼠，且最后一处是数据面必需）→ 按止损准则停止，
+不再在冷启 panic 方向自动化。
+
+**剩余修复方向（需用户决策，均未验证）**：
+- 方向 A：查 `bcm6856_xrdp_probe()` 里 `priv->core0 = devm_ioremap_resource(...)` 的返回值
+  与 clock/pm_runtime 使能，修正冷启下的映射时机（真正的根因修复）
+- 方向 B：冷启禁用 IPv6/mld（临时规避 xmit，但 open 仍读 core0，需同时处理）
+- 方向 C：回退到 v4 内核（已知能挂 rootfs），接受 open() panic，不追求稳定冷启
+
+**注意**：M1 数据面本身仍未打通（13MB 门禁未过）；本 MMIO 窗口问题是独立问题，
+即使修掉也只解决"系统能稳定起来"，不等于 M1 闭环。
 
 - **注意**：M1 数据面本身仍未打通（13MB 门禁未过）；本 panic/内核启动失败是独立问题，
   即使修掉也只解决"系统能稳定起来"，不等于 M1 闭环
@@ -161,10 +186,29 @@ module 参数绕过，避免重编内核。
 
 ## 5. 设备状态
 
-已按红线回切 `Boot image = 1`，原厂 4.1.51 恢复，22/80/443 全开。
-mtd1 里的 v4 镜像完好保留（可再次切槽尝试）。零变砖。
+已按红线回切 `Boot image = 1`，原厂 4.1.51 恢复（`uname -r` = 4.1.51，
+提示符 TEWA-OpenWrt），22/80/443 全开。mtd1 里是最后一个实验镜像
+（`a14a694a...`，3 gates 版，能挂 rootfs 但 xmit panic），可再次切槽。零变砖。
 
 ## 6. 提交内容
 
 - `scripts/tewa-cfe-pack.py`：修复 UBI 卷表空记录 CRC（实质代码改动）
-- 本文件：记录两个镜像级 bug 的定位和修复（证据）
+- `mainline_6.12_patches/0006-bcm6856-xrdp-eth-coldboot-v108.patch`：
+  v1.0.8 驱动 + 3 处 cold-boot hardening 诊断 gate（实质代码改动）
+- 本文件：镜像级 bug 定位、冷启突破、MMIO 窗口阻塞的证据链
+
+## 7. 本轮关键产物（CT210 `/root/work/openwrt-25.12/_stage/`）
+
+| 产物 | SHA256/大小 | 说明 |
+|---|---|---|
+| `vmlinux-cb3.lz` | 3,612,802 B | v1.0.8 + 3 gates 内核，LZMA 头 usize 已修正 |
+| `cfe-ubi-cb3.bin` | `a14a694a...` | 最终镜像：新内核 + bootargs 修复 + 卷表修复 |
+| `kernel_compile3.log` | — | OpenWrt `make -j4 target/linux/compile` RC=0，1089s |
+| CT210 `906-...patch` | 3 gates | 已从实验态恢复为备份（`.bak-v223` 在 _stage） |
+
+## 8. 止损说明
+
+按团队准则「同方向多轮无差别即停止转人工」+ 目标铁律 6 硬熔断，
+在冷启 panic 连续 3 个暴露点（dump → open core0 → xmit core0）确认为同一
+MMIO 窗口根因、且最后一点不可 gate（数据面必需）后，停止自动化。
+设备已回原厂安全态。剩余方向需用户明确选择后再继续。

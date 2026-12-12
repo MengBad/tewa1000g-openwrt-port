@@ -199,7 +199,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,2787 @@
+@@ -0,0 +1,2793 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
@@ -2098,9 +2098,15 @@ new file mode 100644
 +	}
 +	bcm6856_xrdp_rx_scan(ndev);
 +	priv->rx_dumped = false;
-+	priv->tx_last_egress = readb(priv->core0 + RNR_EGRESS_CNT);
-+	priv->tx_cfe_gtpkt = priv->mib ?
-+		readl(priv->mib + UNIMAC_MIB_GTPKT) : 0;
++	/* Cold-boot hardening: core0+0x180 / MIB are XRDP register reads used
++	 * only for debug snapshots.  On the squashfs cold-boot path these
++	 * windows are not mapped yet (synchronous external abort at
++	 * open+0x2b0, confirmed by disassembly), so gate them too. */
++	if (unlikely(xrdp_debug)) {
++		priv->tx_last_egress = readb(priv->core0 + RNR_EGRESS_CNT);
++		priv->tx_cfe_gtpkt = priv->mib ?
++			readl(priv->mib + UNIMAC_MIB_GTPKT) : 0;
++	}
 +	hrtimer_start(&priv->rx_hrtimer, ns_to_ktime(1000000LL), HRTIMER_MODE_REL);
 +	netdev_info(ndev, "XRDP eth0 opened (%s, BE descriptors, SBPM TX, xrdp_debug=%d)\n",
 +		    DRV_VERSION, xrdp_debug);
