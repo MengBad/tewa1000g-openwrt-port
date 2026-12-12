@@ -117,18 +117,44 @@ Kernel panic - not syncing: synchronous external abort: Fatal exception
    修复后源码 2,788 行，本地副本 `D:\UserData\666\vmwork\bcm6856_xrdp_eth_v108.c`
    （未入库，遵守"临时产物不入库"）
 
-### 未完成：内核重编 + 镜像打包（阻塞于构建系统 host 工具链）
+### 内核重编 + 镜像打包已完成（真机冷启仍失败，根因未定）
 
-- 试图在 CT210 手工 `make -j4 vmlinux` 增量编译，但触发 `syncconfig` 交互式卡死
-  （`choice[1-7?]:` 内核压缩模式选择），杀进程后 `autoconf.h` 被删
-- 恢复 `autoconf.h`（`yes "" | make syncconfig`）后，手工 make 又因 objtool 缺
-  `gelf.h`/`-lz` 链接失败——根因是手工 shell 缺少 OpenWrt 顶层的 host 工具环境变量
-- **正确路径**：把驱动改动固化为 `0006` patch 的更新，用 OpenWrt 顶层
-  `make -j4 target/linux/compile V=s` 走完整流程（自动设置 host 工具链），
-  再提取新 vmlinux.lz → 重打包镜像 → 重刷 mtd1 → 冷启验证
-- CT210 内核树已恢复到干净的 v2.2.3 状态（`.bak-v223` 备份），vmlinux 完好，无半编译残留
+遵循正确路径完成：
+1. 把修复源码固化为 `906` patch（v1.0.8 + cold-boot hardening，`@@ -0,0 +1,2787 @@`），
+   替换 CT210 `target/linux/bcm4908/patches-6.12/906-...patch`（原 v2.2.3 备份到 `_stage/`）
+2. OpenWrt 顶层 `make -j4 target/linux/compile V=s` **完整重编成功（RC=0，1089s）**。
+   验证：`DRV_VERSION="v1.0.8"`、2 处 Cold-boot hardening、0 处 v2.x 标记；
+   新 `vmlinux` 65,201,040 B、`Image` 11,696,136 B（与 release Image 同尺寸，
+   SHA256 `194bdba7...` vs release `17e90b1f...`，首差异 @65893 = 驱动代码区，符合预期）
+3. 复现 release 的 `vmlinux.lz` 格式：BRCM 头 20 B（`@12 BRCM`）+ 标准 LZMA-alone，
+   props `6d000040`（lc=1/lp=2/pb=2，dict 4MB），新 `vmlinux-coldboot.lz` 3,613,916 B
+4. 重打包 cold-boot 镜像 SHA256 `06f99538...`：新内核 + 修复 DTB + 修复卷表；
+   离线校验 123 条空记录 CRC 全 OK、5 个卷齐全
+5. RAM 引导刷入 mtd1（`ubiformat` RC=0，488 块 100%，设备端 SHA256 一致），
+   CFE `Boot image=0` 真断电冷启
 
-- **注意**：M1 数据面本身仍未打通（13MB 门禁未过）；本 panic 是独立问题，
+**冷启结果：新内核被 CFE 正确解压并跳转**
+```
+ubi_find_file: got vmlinux.lz  size 3613916
+Decompression LZMA Image OK!
+Entry at 0x80000 / Starting program at 0x80000
+ubi_find_file: got 96856.dtb  size 7174
+Appending CFE version/NVRAM to dtb
+```
+但之后**没有任何 `Linux version` 串口输出**，syslog/端口全无，watchdog 反复回 CFE。
+即：新内核在 `start_kernel` 产生首个 console 输出前就挂起/重启。因只改了驱动
+（open/xmit 路径，早期启动不执行），且 Image 头部与 release 逐字节一致，
+**最可能是 LZMA 头字段不匹配**：release payload 头 `6d000040 00 78 8b 20`（第 5-8 字节为
+未压缩大小/校验字段），而工具重压缩产生 `6d000040 ff ff ff ff`（大小未知）。
+`lzma e -eos -d22 -lc1 -lp2 -pb2` 也产生 `ffffffff`，与 release 不同 7 字节。
+CFE 虽报 "Decompression OK"，但传入内核的元数据/长度可能不正确。
+
+**剩余修复方向（未验证）**：精确补齐 LZMA-alone 头的未压缩大小字段
+（release `00 78 8b 20 ...`，需确认字节序与字段含义），或直接沿用 release 的 vmlinux.lz
+头模板仅替换压缩数据并修正长度；也可回到 v4 内核（已知能挂 rootfs）只做运行时
+module 参数绕过，避免重编内核。
+
+- **注意**：M1 数据面本身仍未打通（13MB 门禁未过）；本 panic/内核启动失败是独立问题，
   即使修掉也只解决"系统能稳定起来"，不等于 M1 闭环
 
 ---
