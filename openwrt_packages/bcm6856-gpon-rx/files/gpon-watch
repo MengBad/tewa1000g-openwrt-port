@@ -160,6 +160,7 @@ render() {
 	ST=$(cat "$D/status"       2>/dev/null) || ST=""
 	RS=$(cat "$D/rx_sync"      2>/dev/null) || RS=""
 	PM=$(cat "$D/ploamd"       2>/dev/null) || PM=""
+	PR=$(cat "$D/ploam_rx_raw" 2>/dev/null) || PR=""
 	BW=$(cat "$D/bwmap"        2>/dev/null) || BW=""
 	OP=$(cat "$D/optical"      2>/dev/null) || OP=""
 	SP=$(cat "$D/serdes_pmi"   2>/dev/null) || SP=""
@@ -230,6 +231,20 @@ render() {
 			| sed 's/^  /   /'
 	else
 		echo "   (ploamd unreadable)"
+	fi
+	# ploam_rx_raw: independent of ploamd; shown only when the node exists.
+	if [ -n "$PR" ]; then
+		if printf '%s\n' "$PR" | grep -q 'empty (fifo_count=0)'; then
+			echo '   ploam_rx_raw: empty (fifo_count=0)'
+		else
+			RAWSUM=$(grab '/hex\[0\.\.12\]/p' "$PR" | head -n 4 \
+				| sed 's/^    hex/   ploam_rx_raw hex/')
+			if [ -n "$RAWSUM" ]; then
+				printf '%s\n' "$RAWSUM"
+			else
+				echo '   ploam_rx_raw: (no frame lines)'
+			fi
+		fi
 	fi
 	echo
 

@@ -2,7 +2,7 @@ diff --git a/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts b/arch/a
 new file mode 100644
 --- /dev/null
 +++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm6856-tewa-1000g.dts
-@@ -0,0 +1,455 @@
+@@ -0,0 +1,568 @@
 +// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 +/*
 + * Tianyi TEWA-1000G (Broadcom BCM6856 / TY968560D9CT) Device Tree
@@ -19,6 +19,8 @@ new file mode 100644
 +#include <dt-bindings/interrupt-controller/arm-gic.h>
 +#include <dt-bindings/phy/phy.h>
 +#include <dt-bindings/soc/bcm-pmb.h>
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
 +#include "bcm6856.dtsi"
 +
 +/ {
@@ -27,6 +29,9 @@ new file mode 100644
 +
 +	aliases {
 +		serial0 = &uart0;
++		led-boot = &led_power;
++		led-running = &led_power;
++		led-failsafe = &led_los;
 +	};
 +
 +	chosen {
@@ -386,6 +391,114 @@ new file mode 100644
 +		status = "okay";
 +	};
 +
++	/*
++	 * TEWA-1000G board LEDs (TY968560D9CT / boardparms g_ty968560_ctd9):
++	 * all active-low. GPIO 0-31 -> gpio0, GPIO 32-63 -> gpio1.
++	 */
++	leds {
++		compatible = "gpio-leds";
++
++		led_power: led@16 {
++			label = "tewa:green:power";
++			gpios = <&gpio0 16 GPIO_ACTIVE_LOW>;
++			linux,default-trigger = "default-on";
++			default-state = "on";
++		};
++		led_los: led@13 {
++			label = "tewa:red:los";
++			gpios = <&gpio0 13 GPIO_ACTIVE_LOW>;
++		};
++		led_pon: led@17 {
++			label = "tewa:green:pon";
++			gpios = <&gpio0 17 GPIO_ACTIVE_LOW>;
++		};
++		led_internet: led@15 {
++			label = "tewa:green:internet";
++			gpios = <&gpio0 15 GPIO_ACTIVE_LOW>;
++		};
++		led_voip: led@2 {
++			label = "tewa:green:voip";
++			gpios = <&gpio0 2 GPIO_ACTIVE_LOW>;
++		};
++		led_usb: led@14 {
++			label = "tewa:green:usb";
++			gpios = <&gpio0 14 GPIO_ACTIVE_LOW>;
++		};
++		led_lan1: led@48 {
++			label = "tewa:green:lan1";
++			gpios = <&gpio1 16 GPIO_ACTIVE_LOW>; /* GPIO 48 = bank1 bit16 */
++		};
++		led_lan2: led@51 {
++			label = "tewa:green:lan2";
++			gpios = <&gpio1 19 GPIO_ACTIVE_LOW>; /* GPIO 51 = bank1 bit19 */
++		};
++		led_lan3: led@53 {
++			label = "tewa:green:lan3";
++			gpios = <&gpio1 21 GPIO_ACTIVE_LOW>; /* GPIO 53 = bank1 bit21 */
++		};
++		led_lan4: led@54 {
++			label = "tewa:green:lan4";
++			gpios = <&gpio1 22 GPIO_ACTIVE_LOW>; /* GPIO 54 = bank1 bit22 */
++		};
++	};
++
++	/*
++	 * Reset key: GPIO 82 = bank2 bit18 (0xff800528 bit18), active-low.
++	 * EXT_INTR_1 / BP_GPIO_82_AL in boardparms; Linux gpio-keys -> KEY_RESTART
++	 * -> OpenWrt procd failsafe. CFE has no GPIO button sampling (see audit).
++	 */
++	keys {
++		/* gpio-mmio (brcm,bcm6345-gpio) exposes no IRQ chip -> use polled. */
++		compatible = "gpio-keys-polled";
++		poll-interval = <60>;
++
++		reset {
++			label = "Reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&gpio2 18 GPIO_ACTIVE_LOW>;
++			debounce-interval = <60>;
++		};
++	};
++};
++
++
++	/*
++	 * BCM6856 GPIO controller (vendor 6856_map_part.h GpioControl):
++	 *   GPIODir[8] @ 0xff800500..0xff80051f  (1 = output)
++	 *   GPIOio[8]  @ 0xff800520..0xff80053f
++	 *   GPIO_NUM_TO_ARRAY_IDX(n) = (n >> 5) & 0xf  => 32 pins per word.
++	 * Linux brcm,bcm6345-gpio is gpio-mmio.c: it maps ONE word per node and
++	 *   requires bgpio_bits = reg_size*8 <= BITS_PER_LONG (64 on arm64),
++	 *   so the P3 draft's 0x28-byte reg would make probe() fail -EINVAL.
++	 * Three 32-bit bank nodes are therefore required to cover GPIO 0..95.
++	 */
++&{/bus@ff800000} {
++	gpio0: gpio-controller@500 {
++		compatible = "brcm,bcm6345-gpio";
++		reg-names = "dirout", "dat";
++		reg = <0x500 0x4>, <0x520 0x4>; /* GPIODir[0], GPIOio[0] = GPIO 0-31 */
++		#gpio-cells = <2>;
++		gpio-controller;
++		ngpios = <32>;
++	};
++
++	gpio1: gpio-controller@504 {
++		compatible = "brcm,bcm6345-gpio";
++		reg-names = "dirout", "dat";
++		reg = <0x504 0x4>, <0x524 0x4>; /* GPIODir[1], GPIOio[1] = GPIO 32-63 */
++		#gpio-cells = <2>;
++		gpio-controller;
++		ngpios = <32>;
++	};
++
++	gpio2: gpio-controller@508 {
++		compatible = "brcm,bcm6345-gpio";
++		reg-names = "dirout", "dat";
++		reg = <0x508 0x4>, <0x528 0x4>; /* GPIODir[2], GPIOio[2] = GPIO 64-95 */
++		#gpio-cells = <2>;
++		gpio-controller;
++		ngpios = <32>;
++	};
 +};
 +
 +/* Stock CFE 1.0.38-163.156 has no EL3 PSCI/ATF handler; use spin-table @ 0xfff8 */

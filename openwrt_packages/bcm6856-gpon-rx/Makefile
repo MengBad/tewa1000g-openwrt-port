@@ -29,7 +29,7 @@ define KernelPackage/bcm6856-gpon-rx
 endef
 
 define KernelPackage/bcm6856-gpon-rx/description
- Broadcom BCM6856 (TEWA-1000G) GPON Phase-1.6 RX-ONLY driver (v0.3.0).
+ Broadcom BCM6856 (TEWA-1000G) GPON RX-ONLY driver (v0.4.2-phase1.9-cb6).
 
  The driver asserts a FIVE-layer hardware laser kill-switch as its very
  first hardware write and verifies it by read-back; if verification fails
@@ -54,9 +54,11 @@ define KernelPackage/bcm6856-gpon-rx/description
  powers down the TX lane and never touches the vendor's unconfirmed
  writePONSerdesReg transport, and it re-asserts the fuses on exit.
 
- Exposes read-only debugfs nodes under /sys/kernel/debug/bcm6856_gpon_rx/:
- status, regs, rx_sync, ploamd, bwmap, optical (SFF-8472 A2h DOM read over
- raw I2C, graceful N/A), and a write-'1'-only tx_killswitch.
+  Exposes read-only debugfs nodes under /sys/kernel/debug/bcm6856_gpon_rx/:
+  status, regs, rx_sync, ploamd, bwmap, optical (SFF-8472 A2h DOM read over
+  raw I2C, graceful N/A), a bounded read-only ploam_rx_raw dump of the RX
+  PLOAM window (no TX registers, no writes), and a write-'1'-only
+  tx_killswitch.
 
  Ships /usr/bin/gpon-watch, a read-only one-shot / live (-w) console view of
  the kill-switch verdict, optical DOM, GTC sync state, PLOAM and BWMAP.

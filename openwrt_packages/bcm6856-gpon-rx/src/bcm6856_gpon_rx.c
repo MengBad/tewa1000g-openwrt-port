@@ -157,7 +157,7 @@
 #include <linux/i2c.h>
 
 #define DRV_NAME "bcm6856-gpon-rx"
-#define DRV_VER  "v0.4.1-phase1.8-cb5"
+#define DRV_VER  "v0.4.2-phase1.9-cb6"
 
 /* ---- physical windows ---- */
 #define GPON_MAC_PHYS   0x82db0000UL
@@ -214,6 +214,8 @@
 
 #define GPON_PLOAM_ONUID 0x1020
 #define GPON_PLOAM_PARAMS 0x1028
+#define GPON_PLOAM_DATA0 0x1024   /* RX_PLOAM block word @+0x04 (raw dump) */
+#define GPON_PLOAM_DATA1 0x102c   /* RX_PLOAM block word @+0x0c (raw dump) */
 
 #define GPON_PM_BASE     0x1a00
 #define GPON_PM_COUNT    21
@@ -279,6 +281,10 @@
 #define PLOAM_PARAMS_CRC_OVERRD 0x00000001u
 #define PLOAM_PARAMS_IDLE_FILTER 0x00000002u
 #define PLOAM_PARAMS_FAPL       0x00000004u
+
+/* RX PLOAM FIFO status + bounded raw-dump limit (all read-only). */
+#define GRXISR_RXFIFO           0x00000001u   /* GRXISR bit0: RX FIFO event */
+#define PLOAM_RX_RAW_MAX_FRAMES 4
 
 /* ---- module params ---- */
 static int enable_rx = 1;
@@ -1145,6 +1151,99 @@ static int ploamd_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+/* ploam_rx_raw: bounded, read-only dump of the GPON RX PLOAM window.
+ *
+ * HARD SAFETY CONTRACT (the five-fuse laser kill-switch is untouched):
+ *   - ONLY readl() on the RX PLOAM block (0x82db1020/24/28/2c), GRXISR
+ *     (0x82db1010) and the RX PM counters (0x82db1a00..).  ZERO writel().
+ *   - ZERO access to the GPON TX window (0x82db0000..0x82db00ff), including
+ *     MISCAC2.PLOAMU (the PLOAM-upload / TX path).
+ *   - Fixed bound of PLOAM_RX_RAW_MAX_FRAMES iterations.  No wait, no sleep,
+ *     no unbounded loop: reading this node can never block or spin.
+ *
+ * BYTE-LAYOUT CAVEAT (evidence level): the recovered gponstack.ko register
+ * map names only ONU_ID @0x1020 and PARAMS @0x1028 inside this block; there
+ * is NO in-tree per-byte FIFO pop port.  We therefore expose the four u32
+ * words of the whole RX_PLOAM window verbatim as a 16-byte little-endian
+ * stream and mark ONU_ID/MSG_ID/content/CRC per the G.984.3 13-byte layout.
+ * Exact word order must be confirmed on a live OLT; this is a pure read-only
+ * observation aid and cannot change the laser state either way.
+ */
+static int ploam_rx_raw_show(struct seq_file *m, void *v)
+{
+	u32 isr, plonu, plbcst, plerr, fifo_count;
+	int i;
+
+	isr    = readl(gpon + GPON_GRXISR);
+	plonu  = readl(gpon + GPON_PM_BASE + 16 * 4);
+	plbcst = readl(gpon + GPON_PM_BASE + 17 * 4);
+	plerr  = readl(gpon + GPON_PM_BASE + 1 * 4);
+	fifo_count = plonu + plbcst;  /* RX PM: PLOAMd seen (read-only proxy) */
+
+	seq_printf(m,
+		"ploam_rx_raw: read-only GPON RX PLOAM window (no TX, no writes)\n"
+		"  GRXISR       (0x1010) = 0x%08x  RXFIFO(b0)=%d\n"
+		"  PM PLONUCNT  (0x1a40) = %u\n"
+		"  PM PLBCSTCNT (0x1a44) = %u\n"
+		"  PM PLOAMERR  (0x1a04) = %u\n"
+		"  fifo_count = %u  (PLONUCNT+PLBCSTCNT, cumulative RX PM count)\n",
+		isr, !!(isr & GRXISR_RXFIFO), plonu, plbcst, plerr, fifo_count);
+
+	if (fifo_count == 0) {
+		seq_puts(m, "empty (fifo_count=0)\n");
+		return 0;
+	}
+
+	/* At most 4 snapshots; stop early if the window did not change.
+	 * No inter-frame delay on purpose -- never block the reader. */
+	{
+		u32 prev[4] = { 0, 0, 0, 0 };
+		int have_prev = 0;
+
+		for (i = 0; i < PLOAM_RX_RAW_MAX_FRAMES; i++) {
+			u32 words[4];
+			u8 b[16];
+			int j, same = have_prev;
+
+			words[0] = readl(gpon + GPON_PLOAM_ONUID);   /* 0x1020 */
+			words[1] = readl(gpon + GPON_PLOAM_DATA0);   /* 0x1024 */
+			words[2] = readl(gpon + GPON_PLOAM_PARAMS);  /* 0x1028 */
+			words[3] = readl(gpon + GPON_PLOAM_DATA1);   /* 0x102c */
+			for (j = 0; j < 4; j++) {
+				if (words[j] != prev[j])
+					same = 0;
+				b[j * 4 + 0] = (u8)(words[j] & 0xff);
+				b[j * 4 + 1] = (u8)((words[j] >> 8) & 0xff);
+				b[j * 4 + 2] = (u8)((words[j] >> 16) & 0xff);
+				b[j * 4 + 3] = (u8)((words[j] >> 24) & 0xff);
+			}
+			if (same) {
+				seq_puts(m,
+					"  (RX window unchanged; stop, bounded read)\n");
+				break;
+			}
+
+			seq_printf(m, "  frame[%d] 13-byte G.984.3 window:\n", i);
+			seq_printf(m, "    hex[0..12] =");
+			for (j = 0; j < 13; j++)
+				seq_printf(m, " %02x", b[j]);
+			seq_puts(m, "\n");
+			seq_printf(m,
+				"    ONU_ID(byte0)=0x%02x  MSG_ID(byte1)=0x%02x"
+				"  content(byte2..11)=%02x..%02x  CRC(byte12)=0x%02x\n",
+				b[0] & PLOAM_ONU_ID_MASK, b[1], b[2], b[11], b[12]);
+
+			for (j = 0; j < 4; j++)
+				prev[j] = words[j];
+			have_prev = 1;
+		}
+	}
+	seq_puts(m,
+		"  note: raw RX_PLOAM window; FIFO pop/word order to confirm"
+		" on a live OLT (read-only observation only)\n");
+	return 0;
+}
+
 /* bwmap: BWMAP_RECORD status */
 static int bwmap_show(struct seq_file *m, void *v)
 {
@@ -1183,6 +1282,7 @@ DEFINE_RO(status);
 DEFINE_RO(regs);
 DEFINE_RO(rx_sync);
 DEFINE_RO(ploamd);
+DEFINE_RO(ploam_rx_raw);
 DEFINE_RO(bwmap);
 DEFINE_RO(optical);
 DEFINE_RO(serdes_pmi);
@@ -1208,6 +1308,7 @@ static void dbgfs_init(void)
 	debugfs_create_file("tx_killswitch", 0644, gpon_dbg_root, NULL, &txks_fops);
 	debugfs_create_file("rx_sync", 0444, gpon_dbg_root, NULL, &rx_sync_fops);
 	debugfs_create_file("ploamd", 0444, gpon_dbg_root, NULL, &ploamd_fops);
+	debugfs_create_file("ploam_rx_raw", 0444, gpon_dbg_root, NULL, &ploam_rx_raw_fops);
 	debugfs_create_file("bwmap", 0444, gpon_dbg_root, NULL, &bwmap_fops);
 	debugfs_create_file("optical", 0444, gpon_dbg_root, NULL, &optical_fops);
 	debugfs_create_file("serdes_pmi", 0444, gpon_dbg_root, NULL, &serdes_pmi_fops);
