@@ -183,8 +183,15 @@ def build_image(kernel, rootfs, dtb, cferam, image_ident, image_version,
         chunk = rootfs[i * LEB:(i + 1) * LEB]
         pebs.append(peb_with(ec_header(), vid_header(0, i, 1), chunk))
 
-    # rootfs_data, dynamic + autoresize, one reserved PEB
-    pebs.append(peb_with(ec_header(), vid_header(3, 0, 1), b""))
+    # rootfs_data, dynamic + autoresize.
+    # v2 fix: DO NOT write a mapped LEB with a VID header and 0xFF data here.
+    # A mapped-but-all-0xFF LEB makes UBIFS treat the volume as formatted and
+    # fail with "bad node type (255 but expected 6)" on first mount, so
+    # /overlay never comes up and /etc/config/network is never generated.
+    # Leave rootfs_data as a purely unmapped volume: only free PEBs (EC header
+    # + 0xFF, no VID header). UBIFS then auto-formats it on first boot.
+    # The volume is declared in the layout table (vol_id 3) with size 1, but
+    # no PEB is mapped to it here.
 
     # pad with free PEBs for rootfs_data growth
     while len(pebs) < total_pebs - 2:
