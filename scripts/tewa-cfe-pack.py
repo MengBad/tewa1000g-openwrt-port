@@ -218,6 +218,18 @@ def build_image(kernel, rootfs, dtb, cferam, image_ident, image_version,
                        copy_flag=1, compat=5),
             vtbl))
 
+    # Contract guard: rootfs_data (vol 3) must stay UNMAPPED.  A single mapped
+    # LEB filled with 0xFF makes UBIFS see a formatted-but-invalid node and
+    # fail with "bad node type (255 but expected 6)" on first mount, so
+    # /overlay never comes up.  Only the vtbl entry (autoresize) is allowed.
+    for _p in pebs:
+        if _p[VID_OFF:VID_OFF + 4] == b"UBI!":
+            _vol = struct.unpack_from(">I", _p, VID_OFF + 8)[0]
+            if _vol == 3:
+                raise SystemExit(
+                    "rootfs_data (vol 3) must have NO mapped data PEB "
+                    "(UBIFS auto-format requires unmapped LEB 0)")
+
     img = b"".join(pebs)
 
     with open(out_path, "wb") as f:
