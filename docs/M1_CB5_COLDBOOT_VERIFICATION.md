@@ -29,7 +29,9 @@
 - 主机名 root@(none)，/etc/config/network 未生成，无网络
 
 修复动作（零重刷）：
-- 串口执行 ubiupdatevol -t /dev/ubi0_3（WIPE_RC=0）
+- 串口执行 ubiupdatevol -t /dev/ubi0_3（前序会话在未挂载态执行，WIPE_RC=0）
+- 本轮收尾复核时卷已挂载为 ubifs，再次 ubiupdatevol -t 报 -16 Resource busy
+  （预期：已挂载卷不可打开字符设备擦除），即 overlay 已自愈、无需再擦
 - mijia_plug.py cycle 真断电冷启，不发 ty/p
 
 修复后（本轮实采）：
@@ -60,13 +62,16 @@ UBIFS 误判为已格式化 → bad node type。修复为完全未映射空卷�
 - dmesg：eth0 opened v1.0.9-cb5、br-lan port 1(eth0) entered forwarding state
 - 但：XRDP v0.14 PROBE: no UNIMAC port moved GTPKT on either frame (p0 stuck at 00000000)
 
-Windows 侧：
-- 192.168.1.2 网卡存在但链路非 Up（活动网卡为 vEthernet Default Switch 172.24.48.1）
-- ping -n 3 192.168.1.1：3/3 超时，arp -a 无条目
+Windows 侧（本轮 COM3 + 本机网络实证）：
+- 192.168.1.2 绑在 Realtek PCIe GbE 物理网卡（MAC 10:7C:61:62:2B:2D，即 RX 帧 src）
+- routecheck：不绑定/显式绑定 192.168.1.2 连接 192.168.1.1:22 均选源 192.168.1.2（走物理口）
+- 但 ping -n 3 192.168.1.1：3/3 超时（transmit failed）、HTTP 超时、SSH22=False
+- 光猫侧 eth0 RX=0/TX=21，GTPKT probe p0 stuck at 00000000
 
 结论：冷启 eth0 链路层（MAC/bridge/IP）配置正确且 UP，但数据面收包未通
 （GTPKT probe p0 stuck + Windows 侧无 ARP 响应）。这是 cb5 v1.0.9-cb5 驱动的数据面问题，
-非 overlay 修复引入；按用户指示本轮不盲改驱动/不重编译。PC 侧物理网卡链路也是待排查项。
+非 overlay 修复引入；按用户指示本轮不盲改驱动/不重编译。PC→光猫物理路径已核为
+192.168.1.2 物理口，非虚拟网卡错绑。
 
 ## 五、红线遵守
 
