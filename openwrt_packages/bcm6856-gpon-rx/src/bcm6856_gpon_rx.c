@@ -157,7 +157,7 @@
 #include <linux/i2c.h>
 
 #define DRV_NAME "bcm6856-gpon-rx"
-#define DRV_VER  "v0.4.0-phase1.7-rxonly"
+#define DRV_VER  "v0.4.1-phase1.8-cb5"
 
 /* ---- physical windows ---- */
 #define GPON_MAC_PHYS   0x82db0000UL
@@ -1233,11 +1233,173 @@ static void check_firmware(void)
 /*  driver glue                                                             */
 /* ======================================================================== */
 
+/* ---------------------------------------------------------------------- */
+/*  v0.4.1-cb5: WAN/GPON cold-boot PMC power-on                            */
+/*                                                                          */
+/*  On a pure NAND cold boot CFE never runs data_path_init(), so the WAN    */
+/*  BPCM power domain (PMB dev 0x1013) is never asked to come up and the     */
+/*  first read of 0x82db0000 aborts synchronously.  do_sea() turns that into */
+/*  a panic on this board (panic_on_oops=1) and never consults the exception */
+/*  table, so the only safe order is: power the domain, confirm, then read.  */
+/*                                                                          */
+/*  The primitives are transcribed from the stock 4.1.51 kernel:            */
+/*    ReadBPCMRegister  @ffffffc0003dadc8  poll BUSY clear, TIMEOUT -> err  */
+/*    WriteBPCMRegister @ffffffc0003daf98  same completion rule             */
+/*    power_on_zone     @ffffffc0003db0a8  word 32+z*8, set bits 8/10/11/12 */
+/*    PowerOnDevice     @ffffffc0003db370  caps&0xff zones                  */
+/*  and the WAN device number 0x1013 comes from pmc_xrdp_init             */
+/*  @ffffffc0003dce48 (PowerOnDevice(0x1013) right after the XRDP cluster). */
+/* ---------------------------------------------------------------------- */
+#define CB5_PMB_PHYS		0xffb20100UL
+#define CB5_PMB_CFG		0x00
+#define CB5_PMB_KH		0x10
+#define CB5_PMB_KH_WR		0x04
+#define CB5_PMB_KH_RD		0x0c
+#define CB5_PMB_START		0x80000000UL
+#define CB5_PMB_TIMEOUT		0x40000000UL
+#define CB5_PMB_BUSY		0x10000000UL
+#define CB5_PMB_WRITE		0x01000000UL
+#define CB5_BPCM_CAPS		1
+#define CB5_BPCM_ZONE0		32
+#define CB5_BPCM_ZONE_STRIDE	8
+#define CB5_BPCM_WAN		0x1013
+#define CB5_ZONE_DPG_CTL_EN	0x00000100u
+#define CB5_ZONE_PWR_DN_REQ	0x00000200u
+#define CB5_ZONE_PWR_UP_REQ	0x00000400u
+#define CB5_ZONE_MEM_PWR_EN	0x00000800u
+#define CB5_ZONE_RST_ASSERT	0x00001000u
+#define CB5_ZONE_PWR_ON_STATE	0x00200000u
+#define CB5_ZONE_PWR_GOOD	0x00400000u
+
+static void __iomem *cb5_pmb;
+static u32 cb5_nr;
+
+static int cb5_read(u32 dev, u32 word, u32 *out)
+{
+	u32 ctrl, st;
+	int i;
+
+	ctrl = CB5_PMB_START | (1u << 20) | ((dev & 0xff) * cb5_nr + word);
+	dsb(sy);
+	__raw_writel(ctrl, cb5_pmb + CB5_PMB_KH);
+	dsb(sy);
+	for (i = 0; i < 10000; i++) {
+		st = __raw_readl(cb5_pmb + CB5_PMB_KH);
+		if (!(st & CB5_PMB_BUSY))
+			break;
+		udelay(1);
+	}
+	if (st & CB5_PMB_TIMEOUT)
+		return -EIO;
+	if (out)
+		*out = __raw_readl(cb5_pmb + CB5_PMB_KH + CB5_PMB_KH_RD);
+	return 0;
+}
+
+static int cb5_write(u32 dev, u32 word, u32 val)
+{
+	u32 ctrl, st;
+	int i;
+
+	__raw_writel(val, cb5_pmb + CB5_PMB_KH + CB5_PMB_KH_WR);
+	dsb(sy);
+	ctrl = CB5_PMB_START | (1u << 20) | CB5_PMB_WRITE |
+	       ((dev & 0xff) * cb5_nr + word);
+	__raw_writel(ctrl, cb5_pmb + CB5_PMB_KH);
+	dsb(sy);
+	for (i = 0; i < 10000; i++) {
+		st = __raw_readl(cb5_pmb + CB5_PMB_KH);
+		if (!(st & CB5_PMB_BUSY))
+			break;
+		udelay(1);
+	}
+	if (st & CB5_PMB_TIMEOUT)
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Power the WAN/GPON block.  Returns 0 when the block reports powered, or a
+ * negative errno so probe() can refuse the device instead of aborting.
+ */
+static int cb5_wan_power_on(void)
+{
+	u32 cfg, caps = 0, zc = 0, z, zones;
+	int rc;
+
+	cb5_pmb = ioremap(CB5_PMB_PHYS, 0x40);
+	if (!cb5_pmb) {
+		pr_warn("%s: cb5: PMB window unavailable\n", DRV_NAME);
+		return -ENODEV;
+	}
+	cfg = readl(cb5_pmb + CB5_PMB_CFG);
+	cb5_nr = (cfg >> 20) & 0x3ff;
+	pr_info("%s: cb5: PMB cfg=%08x num_regs=%u\n", DRV_NAME, cfg, cb5_nr);
+	if (!cb5_nr) {
+		rc = -ENODEV;
+		goto out;
+	}
+
+	rc = cb5_read(CB5_BPCM_WAN, CB5_BPCM_CAPS, &caps);
+	if (rc) {
+		pr_warn("%s: cb5: WAN caps read rc=%d\n", DRV_NAME, rc);
+		goto out;
+	}
+	zones = caps & 0xff;
+	if (zones > 8)
+		zones = 8;
+	pr_info("%s: cb5: WAN dev=%04x caps=%08x zones=%u\n", DRV_NAME,
+		CB5_BPCM_WAN, caps, zones);
+
+	for (z = 0; z < zones; z++) {
+		u32 word = CB5_BPCM_ZONE0 + z * CB5_BPCM_ZONE_STRIDE;
+		u32 v = 0;
+
+		if (cb5_read(CB5_BPCM_WAN, word, &v))
+			continue;
+		if (v & CB5_ZONE_PWR_UP_REQ)
+			continue;
+		v |= CB5_ZONE_DPG_CTL_EN | CB5_ZONE_PWR_UP_REQ |
+		     CB5_ZONE_MEM_PWR_EN | CB5_ZONE_RST_ASSERT;
+		v &= ~CB5_ZONE_PWR_DN_REQ;
+		cb5_write(CB5_BPCM_WAN, word, v);
+	}
+
+	/* Let the domain settle, then read zone 0 back as the verdict. */
+	msleep(20);
+	rc = cb5_read(CB5_BPCM_WAN, CB5_BPCM_ZONE0, &zc);
+	if (rc) {
+		pr_warn("%s: cb5: WAN zone0 read rc=%d\n", DRV_NAME, rc);
+		goto out;
+	}
+	pr_info("%s: cb5: WAN zone0=%08x on=%u good=%u rst=%u st=%u\n",
+		DRV_NAME, zc, !!(zc & CB5_ZONE_PWR_ON_STATE),
+		!!(zc & CB5_ZONE_PWR_GOOD), !!(zc & CB5_ZONE_RST_ASSERT),
+		(zc >> 14) & 0x1f);
+	rc = 0;
+out:
+	iounmap(cb5_pmb);
+	cb5_pmb = NULL;
+	return rc;
+}
+
 static int gpon_rx_probe(struct platform_device *pdev)
 {
 	int ret;
 
 	pr_info("%s: probe begin (%s)\n", DRV_NAME, DRV_VER);
+
+	/*
+	 * v0.4.1-cb5: power the WAN block BEFORE any 0x82db0000 access.
+	 * A cold boot leaves the BPCM domain down, and the first read
+	 * would abort synchronously -- do_sea() panics the box.
+	 */
+	ret = cb5_wan_power_on();
+	if (ret) {
+		pr_err("%s: WAN power domain unusable (rc=%d); refusing probe instead of panicking\n",
+		       DRV_NAME, ret);
+		return -ENODEV;
+	}
 
 	gpon = devm_ioremap(&pdev->dev, GPON_MAC_PHYS, GPON_MAC_SIZE);
 	wan  = devm_ioremap(&pdev->dev, WAN_TOP_PHYS, WAN_TOP_SIZE);
