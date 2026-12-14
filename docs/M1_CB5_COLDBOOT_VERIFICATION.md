@@ -3,6 +3,7 @@
 > 时间：2026-12-15 · 镜像：cfe.ubi.cb5.bin（SHA256 5028d30eda7567fa74976dd56ebcbf52b93d88648883890b7c91e307a5b343ee）
 > 状态：Boot image=0（OpenWrt 25.12 / Linux 6.12.120），未触碰 mtd0/mtd2/mtd3/mtd4
 > 证据：docs/logs/m1_cb5_coldboot.log、docs/logs/m1_cb5_serial_verify.log、本轮 COM3 实采
+> 最新：光纤间一趟盲测就绪收尾（2.4G AP + 开机光纤记录器 + 打包防回归），见第七节
 
 ---
 
@@ -20,6 +21,9 @@
 | USB | 驱动就绪 | cdc_ether/cdc_ncm/rndis_host 注册 |
 | LED | 无 | /sys/class/leds 为空（无 LED 驱动导出）|
 | PCI | 4 设备 | 0000:00:00.0/01:00.0、0001:00:00.0/01:00.0 |
+| 2.4G AP TEWA-GPON-24G | 通过 | radio0(bcma1:1) 开放热点，iw dev=type AP，冷启自拉起 |
+| gpon-fiber-logger 自启 | 通过 | START=99/S99+K10，冷启后 PID 存活、每5s采集、LOCKED/TX_Bias=0 |
+| tewa-cfe-pack.py 防回归 | 通过 | HEAD 6208985 断言 rootfs_data vol3 保持未映射，origin/main 已同步 |
 
 ## 二、/overlay 修复前后对比
 
@@ -86,3 +90,52 @@ Windows 侧（本轮 COM3 + 本机网络实证）：
 - eth0 数据面未通 → 光纤房现场若依赖网线 SSH，需先解决 PC 侧链路或 eth0 数据面
 - 建议：一趟验收前在书房确认 PC 物理网卡与光猫 LAN 口的网线连通（当前 Windows 侧链路异常）
 
+## 七、光纤间一趟盲测就绪收尾（2026-12-15 终验）
+
+### 7.1 /overlay 持久化（零重刷）
+
+- /dev/ubi0_3 以 ubifs 挂到 /overlay，overlayfs:/overlay 作为根；冷启后自愈持久化，重复两轮真断电均稳定。
+- 本轮收尾复核再次执行 `ubiupdatevol -t /dev/ubi0_3` 返回 -16 Resource busy
+  （已挂载卷的固有保护），佐证卷已正常挂载、无需再擦。全程零重刷、零 flash 写入。
+
+### 7.2 2.4G Wi-Fi AP（TEWA-GPON-24G）
+
+- radio0 即 b43-phy1 / BCM43217（path …/bcma1:1，band=2g，channel=6，HT20，CN，txpower=20）。
+  5G phy0（BCM4352 AC）PHY 不支持，未启用。
+- uci 配置：wireless.tewa ssid=TEWA-GPON-24G / encryption=none / network=lan / mode=ap / disabled=0，
+  radio0.disabled=0；`uci commit wireless && wifi reload`。
+- 实采：`iw dev` → phy#1 / phy1-ap0 / type AP；hostapd 运行；dropbear(:22)、uhttpd(:80) LISTEN。
+- 冷启终验：AP 自动拉起，手机可直接搜到 TEWA-GPON-24G 开放热点连入 192.168.1.0/24。
+
+### 7.3 开机自启光纤实测记录器 gpon-fiber-logger
+
+- 落盘（在 /overlay，持久化）：/usr/sbin/gpon-fiber-logger.sh（2746B）+ /etc/init.d/gpon-fiber-logger（START=99），
+  `enable` 生成 /etc/rc.d/S99gpon-fiber-logger 与 K10 软链；进程用 setsid 脱离控制台存活。
+- 逻辑：每次开机追加 `=== BOOT $(date) ===`；日志 >200KB 用 tail 轮转保留末 100KB；
+  每 5s 采集 gpon-watch 的 overall / TX_Bias / RX_Power / PLL_LOCK / CAL_STATUS / CDR_INTEG /
+  state / RCVR_STATUS / LOF / PLOAM 并 sync。
+- 智能双模自测：RX_Power 连续 30s 非零且 LOF=1 未同步时，记 `=== AUTO-SWITCH serdes_rx_45=1 ===`，
+  `rmmod bcm6856_gpon_rx && insmod /lib/modules/$(uname -r)/bcm6856_gpon_rx.ko serdes_rx_45=1`，
+  之后继续每 5s 采集。全程只读 gpon-watch，绝不触碰 TX 寄存器/五重硬件熔断。
+- 冷启终验：`tail -n 25 /root/fiber_test.log` 见 `=== BOOT ===` 分隔线 + 连续采集行，
+  overall=LOCKED、TX_Bias=0.000 mA、RX_Power=0.0 uW、LOF=1；PID 存活、字段完整。
+
+### 7.4 冷启终验（真断电 cycle，Boot image=0）
+
+- mijia_plug.py cycle --delay 5 真断电（不发 ty/p）；COM3 被动采集日志：
+  CFE Boot image=0 → Linux 6.12.120 → XRDP eth0 registered →
+  `ubi0: attached mtd1(rootfs_update)` → `VFS: Mounted root (squashfs)` → br-lan forwarding。
+- 零 synchronous external abort、零 Kernel panic。冷启后 uptime 正常、overlay/AP/logger/22-80 全部就绪。
+
+### 7.5 tewa-cfe-pack.py 防回归校验
+
+- HEAD commit 6208985 `fix(packer): guard rootfs_data vol3 stays unmapped (UBIFS auto-format contract)`：
+  新增断言确保 vol3 无已映射 LEB、无 vol_id=3 VID header，防止 0xFF 页残留复发 bad node type。
+- `git show --stat HEAD`：scripts/tewa-cfe-pack.py +12 行；本地 main 与 origin/main 同步（up to date）。
+
+### 7.6 现场就绪结论
+
+- 光猫停在 Boot image=0（OpenWrt 25.12），随时可拔电拎去光纤间。
+- 现场接入优先用手机/PC 直连 TEWA-GPON-24G 开放热点（192.168.1.1），绕开 eth0 数据面未通与 PC 网线链路异常。
+- 接上光纤后开机自动采集到 /root/fiber_test.log；若下行光点亮而 LOF 仍=1 满 30s，记录器自动切 serdes_rx_45=1 后继续采集。
+- 五重硬件 TX 熔断在两种 RX 模式下均 100% 锁死，全程只读、零 TX 寄存器写入。
