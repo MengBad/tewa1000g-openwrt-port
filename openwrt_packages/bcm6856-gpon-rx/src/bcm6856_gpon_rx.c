@@ -157,7 +157,7 @@
 #include <linux/i2c.h>
 
 #define DRV_NAME "bcm6856-gpon-rx"
-#define DRV_VER  "v0.4.2-phase1.9-cb6"
+#define DRV_VER  "v0.4.3-phase1.10-cb6"
 
 /* ---- physical windows ---- */
 #define GPON_MAC_PHYS   0x82db0000UL
@@ -546,18 +546,18 @@ static int pmi_serdes_write16_checked(u16 dev, u16 reg16, u16 val, u32 mask)
 		return -EPERM;
 	}
 	mutex_lock(&pmi_mutex);
-	/* vendor: DATA=(val<<16)|(~aux & 0xffff); aux is the w3 immediate. */
+	/* vendor writePONSerdesReg semantics: same fixed-latency mailbox as
+	 * readPONSerdesReg -- BCM6856 never asserts PMI_STAT_ACK, so wait
+	 * >=20 us and gate only on PMI_STAT_ERR, then clear EN. */
 	writel(((u32)dev << 16) | reg16, wan + PMI_LP1_ADDR);
 	writel(((u32)val << 16) | ((~mask) & 0xffff), wan + PMI_LP2_DATA);
 	writel(PMI_CTRL_WRITE | PMI_CTRL_EN, wan + PMI_LP0_CTRL);
-	for (i = 0; i < PMI_TIMEOUT_US; i++) {
-		stat = readl(wan + PMI_LP3_STAT);
-		if (stat & PMI_STAT_ACK)
-			break;
-		udelay(1);
-	}
-	ret = (stat & PMI_STAT_ACK) ? 0 : -ETIMEDOUT;
+	udelay(20);
+	stat = readl(wan + PMI_LP3_STAT);
+	ret = (stat & PMI_STAT_ERR) ? -EIO : 0;
 	writel(0, wan + PMI_LP0_CTRL);
+	udelay(2);
+	(void)i;
 	mutex_unlock(&pmi_mutex);
 	return ret;
 }
