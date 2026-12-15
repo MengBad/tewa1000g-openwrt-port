@@ -1,192 +1,19 @@
-From: TEWA-1000G mainline port <port@localhost>
-Subject: [PATCH 0006/6] net: ethernet: broadcom: add BCM6856 XRDP driver v1.0.8
-
-Add a diagnostic Ethernet driver for the BCM6856 XRDP (Runner) CPU-RX /
-CPU-TX channels on the TEWA-1000G, plus its Kconfig entry and Makefile hook.
-
-v0.4.1 (Milestone 2F): map the CFE RX region once with devm_memremap()
-instead of phys_to_virt() on a no-map range (boot24.log Oops).
-
-v0.4.2 (Milestone 2G): resolve descriptors against BOTH the CFE RX pool and
-the CFE FPM packet pool (0x0e000000, 32 MiB, measured from the vendor
-kernel's own reserved-memory mapping), print the real on-wire source and
-destination MACs, and dump complete raw w0..w3 for the first three
-descriptors that cannot be resolved.
-
-v0.5 (Milestone 2H) and v0.5.1 (2I): follow CFE's own 16-byte PD ring at
-RNR core2+0x780 instead of the GEN45 descriptor, with w1 = token | length
-(token in [31:16], preserved from the slot so after= is comparable to
-before=), w2 = 0x14001000, w3 = 0x20000000, and the frame at core2+0x000
-in plain byte order.
-
-v0.5.2 (Milestone 2J): ring the actual Runner doorbell.  boot28.log showed
-the PD going in byte-for-byte identical to CFE's own leftover
-(00000000/4180002e/14001000/20000000 -> 00000000/4180003c/14001000/
-20000000) while UNIMAC GTPKT stayed flat at 0x0000cce2, so the descriptor
-was never the problem.  The vendor XRDP sources on disk settle it:
-
-  xrdp/rdd_data_structures.h:164-168
-    static inline void rnr_regs_cfg_cpu_wakeup_set(uint8_t rnr_id,
-                                                   uint8_t thread_num)
-    { writel(thread_num, RNR_REGS_ADDR_CORE0 + 0x4); }
-  xrdp/rdd_data_structures.h:25  #define RNR_REGS_ADDR_CORE0 0x82d00000
-  xrdp/bcmbca_xrdp_api.c:19      #define ..._CPU_TX_THREAD_NUMBER 1
-  xrdp/bcmbca_xrdp_api.c:353     rnr_regs_cfg_cpu_wakeup_set(0, 1);
-
-So a transmit is announced by a single store of 1 to 0x82d00004.  It is a
-self-clearing command register, which is exactly why CFE's own sends leave
-it reading back 0 and why 2H/2I concluded it was unused.  The core0+0x800
-index that v0.5/2H/2I toggled is RDD_SRAM_PD_FIFO_PTR(0) -- the CPU-RX
-descriptor FIFO -- so poking it could only ever disturb the RX path that
-already works; it is now behind the tx_fifo_toggle module parameter.
-
-rdd_cpu_tx_sbpm() also documents where the three BBH TX tables live:
-rdp_runner_core_addr[core] + {0x50 PD ring, 0xdc BB destination, 0x180
-egress counter}.  That base is filled at runtime from RNR_MEM block
-registers, and the on-disk dumps disagree (rdpa.ko .data says 0x82d90000
-while a U-Boot probe read a valid Runner core header at 0x82d80000), so
-v0.5.2 dumps all three tables read-only at both candidates at probe and
-open time rather than assuming one.  Nothing new is written except the
-doorbell itself.
-
-v0.11 (Milestone 2R): no more 0x26fa panic; measure every UNIMAC port.
-
-boot39 (v0.10) was the breakthrough: the eight-slot OWN sweep reported
-
-    XRDP v0.10 SWEEP HIT! pass=byte0 slot=2 gtpkt_delta=0 w0=00000000 owned_cleared=1
-
-with slot=2 matching GTPKT 0xd802 = 55298, 55298 % 8 == 2 exactly.  The Runner
-really did consume the descriptor at byte0 (w0 bit31) of the slot it was
-waiting on -- the 8-slot ring, the OWN bit and the rd_idx arithmetic are
-finally proven correct.  Two problems remained, both fixed in v0.11:
-
-  1) 0x26fa NULL/ERR_PTR panic.  devm_memremap(0x10000, 0x8000, MEMREMAP_WC)
-     returned ERR_PTR(-ENOMEM) on this boot, but v0.10 stored that cookie in
-     cfe_tx and tested only `if (!cfe_tx)`; PROBE B (format B, the CFE low
-     window at 0x10600 + slot*0x840) then executed
-
-         memcpy_toio(ERR_PTR + 0x1006, data, 0x413)   -> write to VA 0x26fa
-
-     which is the __memcpy_toio Oops in boot39.  v0.11 adds tx_low_ok: cfe_tx
-     must be non-NULL AND !IS_ERR before `low=1` is ever allowed, the frame
-     offset must lie inside the 0x10000..0x17fff window, and every failure
-     falls back to the DMA-coherent buffer.  No descriptor path can write to
-     an ERR_PTR again.
-
-  2) Why owned_cleared=1 but GTPKT delta=0.  One boot now answers it.  After
-     the deterministic 60-byte ARP-broadcast probe frame (broadcast dst,
-     stable src MAC, EtherType 0x0806) is published from the coherent buffer,
-     v0.11 waits 2 ms and (a) reads back the published slot's w0..w3 and OWN
-     byte -- does PROBE A also show owned_cleared=1 like the SWEEP HIT did? --
-     and (b) scans all six UNIMAC ports (0x82da0000 + p*0x1000, MIB at
-     +0x8000) for GTPKT/GTPOK/GTFCS/GTBCA/GTOVR deltas plus each UNIMAC_CMD,
-     so a frame routed to another port or logged as a MIB error is visible
-     instead of invisible.  CFE's cpu_tx_send(0x1046bb4) w0/w1/w2/w3 fields
-     remain byte-for-byte as v0.10 (w2=0x14001000, w3=0x20000000, w0=phys>>18
-     & 0x3fffff, w1=(phys&0x3ffff)<<14|len); no field was found missing, so
-     none was changed.
-
-v0.12.0 (Milestone 3): single-port MIB only -- kill the 0x82dac0a8 external abort.
-
-boot40 (v0.11) root-caused: xrdp_mib_scan_ports() swept six UNIMAC ports
-(0x82da0000 + p*0x1000); at p=4 it read 0x82da8000+4*0x1000+0xa8 =
-0x82dac0a8, outside the valid bus window -> synchronous external abort
-(ESR 96000210, MACHINE_CHECK) in bcm6856_xrdp_xmit+0x4c0.
-
-v0.12.0 removes ALL p>=1 MIB/CMD accesses: UNIMAC_MIB_PORT_COUNT 6 -> 1, so only
-the verified-safe port 0 is touched (MIB 0x82da8000 + {GTPKT@a8, GTPOK@b8,
-GTFCS@94, GTBCA@8c, GTOVR@a4}, CMD 0x82da0008) and both ioremap windows
-shrink to 0x1000.  The v0.10 0x26fa memcpy_toio NULL/ERR_PTR panic stays
-fixed (tx_low_ok guard).  Kept: 8-slot byte0 SWEEP with owned_cleared,
-PROBE A post slot readback + owned_cleared, legal 60-byte ARP-broadcast test
-frame.  Version bumped to v0.12.0.
-
-v1.0.8 (DEFINITIVE 514-packet freeze fix: SBPM BN LEAK in xmit).
-
-ROOT CAUSE (source-confirmed, not guessed): xmit() allocated SBPM buffers
-(sbpm_alloc_list -> bn0/bn1) for EVERY packet, but the CFE-TX path (tx_fmt=2,
-the normal path) publishes a coherent-buffer physical address via
-xrdp_tx_publish_cfe() and NEVER uses or frees bn0/bn1.  The probe path also
-leaked them.  Only tx_gen45_ring consumes bn0/bn1.  So ~514 packets leaked
-the entire SBPM free pool (HWSNAP: SBPM frply=00000000 always, arply stuck),
-starving both TX and the shared RX buffer feed -> retok frozen at 514.
-
-U-Boot v3 send (bcm6856-uboot-v3.patch:514-524) calls xrdp_tx_publish_cfe()
-directly with NO SBPM allocation.  v1.0.8 matches it:
-  - sbpm_alloc_list() moved from xmit top into the tx_gen45_ring branch only;
-  - CFE-TX / probe / le paths allocate no SBPM BN -> no leak.
-Based on v1.0.8 (SSH-stable); v1.0.7's rest_w0 change was reverted (it broke
-SSH handshakes on the CFE 1024-slot ring).
-
----
- drivers/net/ethernet/broadcom/Kconfig            |  58 +
- drivers/net/ethernet/broadcom/Makefile           |   2 +
- drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c | 2772 +
+Subject: net: broadcom: add BCM6856 standalone XRDP Ethernet v3.0.0-cb7
 
 diff --git a/drivers/net/ethernet/broadcom/Kconfig b/drivers/net/ethernet/broadcom/Kconfig
 --- a/drivers/net/ethernet/broadcom/Kconfig
 +++ b/drivers/net/ethernet/broadcom/Kconfig
-@@ -268,3 +268,60 @@
+@@ -268,3 +268,10 @@
  	  driver which is present in Broadcom STB SoCs such as 72165.
  
  endif # NET_VENDOR_BROADCOM
 +
 +config BCM6856_XRDP_ETH
-+	tristate "Broadcom BCM6856 XRDP Ethernet support (v1.0.8)"
++	tristate "Broadcom BCM6856 XRDP Ethernet support"
 +	depends on OF && HAS_IOMEM
 +	help
-+	  Driver for the BCM6856 XRDP/Runner Gigabit data path as used on
-+	  the TEWA-1000G.  The mainline kernel has no XRDP support, so this
-+	  reuses the CPU-RX ring and the SBPM/BBH CPU-TX channel that CFE
-+	  brings up before the handover:
-+
-+	  - RX: polls the 1024-entry CFE descriptor ring in DRAM (the
-+	    descriptors are big-endian), recognises empty slots from the
-+	    "rested" fingerprint rather than a fixed magic value, and hands
-+	    each buffer back to the Runner after copying the frame.
-+	  - TX: allocates SBPM buffers through the SBPM register protocol,
-+	    builds a GEN45 BBH TX PD, programs the BB destination table and
-+	    rings the Runner doorbell.
-+
-+	  It never resets XRDP and never writes an unverified register.
-+
-+	  v0.4.1 fixed a real Oops (boot24.log): the CFE RX region is
-+	  reserved no-map, so it has no linear-map alias and phys_to_virt()
-+	  on it faults inside __memcpy.  The region is now mapped once with
-+	  devm_memremap(..., MEMREMAP_WC) and indexed with a bounds check.
-+
-+	  v0.4.2 additionally resolves descriptors that point into the CFE
-+	  FPM packet pool (0x0e000000, 32 MiB, taken from the vendor
-+	  kernel's own reserved-memory mapping), prints the real on-wire
-+	  source/destination MACs, and dumps complete raw w0..w3 for the
-+	  first three descriptors it cannot resolve.
-+
-+	  v0.5.2 rings the real Runner doorbell.  The vendor XRDP sources
-+	  define rnr_regs_cfg_cpu_wakeup_set() as a bare
-+	  writel(thread_num, 0x82d00000 + 0x4) with thread_num 1, so a
-+	  transmit is announced by one store of 1 to 0x82d00004.  It is a
-+	  self-clearing command register, which is why CFE's own sends leave
-+	  it reading back 0.  The core0+0x800 index that earlier revisions
-+	  toggled is RDD_SRAM_PD_FIFO_PTR(), the CPU-RX descriptor FIFO, and
-+	  is now only touched when tx_fifo_toggle=1.  The three BBH TX
-+	  tables (PD ring, BB destination, egress counter at +0x50/+0xdc/
-+	  +0x180) are dumped read-only at both candidate Runner-core bases
-+	  so the correct base can be read from the first boot log.
-+
-+	  v0.5.3 stops guessing and measures.  Run #29 showed the command
-+	  register at 0x82d00004 accepting the write and never clearing, which
-+	  is the signature of "no Runner thread is listening" rather than a
-+	  wrong address or value -- the vendor source defines exactly one
-+	  RNR_REGS base for BCM6856 and stores the thread number verbatim.
-+	  The driver now polls that register for self-clear after every send
-+	  and reports consumed=0 or 1, dumps RNR_REGS 0x82d00000..0x82d0003c
-+	  (including PC_STS at +0x5c) at open and once after the first real
-+	  transmit so a moving program counter can be told apart from a parked
-+	  core, and dumps 0x82c40700..0x82c40840 so the ring cursor the Runner
-+	  polls can be located instead of assumed.  Every one of those reads is
-+	  read-only; the RX path and the CFE PD publish are unchanged.
-+
-+	  Say Y here to build it into the kernel.
++	  Standalone BCM6856 copper Ethernet CPU datapath for TEWA-1000G.
++	  Uses Runner Core0 and chained SBPM without a bootloader RX ring.
 diff --git a/drivers/net/ethernet/broadcom/Makefile b/drivers/net/ethernet/broadcom/Makefile
 --- a/drivers/net/ethernet/broadcom/Makefile
 +++ b/drivers/net/ethernet/broadcom/Makefile
@@ -199,3057 +26,888 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,3050 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/*
-+ * bcm6856_xrdp_eth.c - open-source BCM6856 XRDP Ethernet driver v1.0.8
-+ *
-+ * TEWA-1000G (BCM6856) carries its 5-port Gigabit data path in the XRDP
-+ * (Runner) subsystem, NOT in a BCM4908-style unimac/sf2 or a bgmac.  The
-+ * mainline kernel has no XRDP driver at all.  This driver registers a
-+ * standard net_device "eth0" and talks to the CPU-RX / CPU-TX channels
-+ * that CFE already brought up before the handover.
-+ *
-+ * ---------------------------------------------------------------------
-+ * v0.4 changes (Milestone 2E)
-+ * ---------------------------------------------------------------------
-+ * 1) BYTE ORDER FIX (root cause of rx_packets == 0).
-+ *    Every XRDP descriptor/PD in this SoC is stored BIG-ENDIAN in memory.
-+ *    Proof, straight from the vendor sources on disk:
-+ *      - xrdp/bcmbca_xrdp_api.c:91  rx_desc.word2 = swap4bytes(readl(...))
-+ *      - xrdp/access_macros.h:14    #define swap4bytes cpu_to_be32
-+ *      - xrdp/access_macros.h:35    #define MWRITE_16(a,r) writew(swap2bytes(r), a)
-+ *    so readl() of a descriptor word returns the byte-swapped (LE view) of
-+ *    the real big-endian word.  v0.3 compared that raw LE value against
-+ *    0x80000014 and therefore never recognised a valid descriptor.
-+ *    Decoding the boot23 dump with be32():
-+ *      w0 c0a41a01 -> 0x011aa4c0   data buffer physical address
-+ *      w1 b8080100 -> 0x000108b8   length/flags word
-+ *      w2 14000080 -> 0x80000014   ownership/valid
-+ *      w3 00000080 -> 0x80000000
-+ *    and the four dumped slots step by exactly 0x0840 in the buffer
-+ *    address, which is the per-buffer stride of the 1024-entry pool.
-+ *
-+ * 2) RX VALIDITY IS SELF-CALIBRATED.
-+ *    All 1024 slots carried an identical w1/w2/w3 triple, i.e. the whole
-+ *    ring was in the "rested" state that rdpa_cpu_ring_rest_desc() writes
-+ *    when a fresh buffer is handed back to the Runner.  A rested slot is
-+ *    NOT a packet.  v0.4 therefore samples the ring at ->open(), finds the
-+ *    dominant (w1,w2,w3) triple, and treats exactly-matching slots as
-+ *    empty.  A slot whose triple differs, whose buffer address is inside
-+ *    System RAM and whose decoded length is 1..1600 is a real frame.
-+ *    Consuming a frame writes the rested triple back, so the same buffer
-+ *    is returned to the Runner (the same thing the vendor does when its
-+ *    buffer allocation fails).
-+ *
-+ * 3) TX IS WIRED UP (GEN45 + SBPM branch).
-+ *    BCM6856 builds the XRDP layer with -DXRDP_SBPM -DGEN45
-+ *    (drivers/net/bcmbca/xrdp/Makefile: CONFIG_BCMBCA_XRDP_PON), so the
-+ *    authoritative transmit path is rdd_cpu_tx_sbpm() in
-+ *    xrdp/bcmbca_xrdp_api.c:315-357, not the DSL/FPM variant:
-+ *      - allocate SBPM buffers through the SBPM register protocol at
-+ *        0x82d99000 (BN_ALLOC 0x04 / RPLY 0x08, BN_CONNECT 0x1c / RPLY
-+ *        0x20), copying payload into PSRAM 0x82600000 + bn*128;
-+ *      - build the 32-byte BBH TX PD at RNR_MEM core0 + 0x50 with the
-+ *        GEN45 field layout (SOF p+0:7, LAST p+4:7, BN_NUM p+4[20:14],
-+ *        PACKET_LENGTH p+6[13:0], TARGET_MEM_1 p+8:6, BN1_FIRST
-+ *        p+8[17:0], TARGET_MEM_0 p+12:6, ABS p+12:5, SOP p+12[12:2],
-+ *        BN0_FIRST p+12[17:0]) -- all big-endian;
-+ *      - program the BB destination table (core0 + 0xdc) with
-+ *        BB_ID_TX_LAN + (port << 6) = 32;
-+ *      - write PACKET_LENGTH last (that is the hardware trigger) and
-+ *        ring the Runner doorbell at 0x82d00004 with thread 1.
-+ *    Egress progress is observed through the byte counter at core0+0x180.
-+ *
-+ * Safe MMIO policy:
-+ *   - only small, measured sub-blocks are mapped (4 KiB each): RNR core0
-+ *     0x82c00000, RNR global 0x82d00000, SBPM 0x82d99000, UNIMAC
-+ *     0x82da0000, plus the SBPM PSRAM window 0x82600000 (256 KiB).
-+ *   - XRDP is never reset: CFE already brought up the Runner and Port0 at
-+ *     1000M/full-duplex, and GLOBAL_CTRL (0x0102bb01) is left untouched.
-+ *   - the DRAM RX ring at 0x0127e4c0 and the 1024 RX buffers it points at
-+ *     live inside System RAM, so the DTS marks them no-map and this driver
-+ *     reaches them through memremap()/MEMREMAP_WC, never ioremap().
-+ *
-+ * ---------------------------------------------------------------------
-+ * v0.4.1 changes (Milestone 2F)
-+ * ---------------------------------------------------------------------
-+ * NO phys_to_virt() ON THE no-map REGION -- this was a real Oops.
-+ *
-+ *   boot24.log:
-+ *     Unable to handle kernel paging request at virtual address
-+ *         ffffff80011f8280
-+ *     x19: 00000000011f8280   (descriptor buffer, inside the reserved pool)
-+ *     x2 : 0000000000000106   (262-byte Ethernet frame -- a REAL packet)
-+ *     x1 : ffffff80011f8280   (phys_to_virt(0x011f8280))
-+ *     pte=0000000000000000
-+ *
-+ *   The RX region is reserved `no-map`, so arm64 deliberately creates no
-+ *   linear-map page table for it.  phys_to_virt() therefore returns an
-+ *   address that faults on first touch: a level-3 translation fault inside
-+ *   __memcpy.  v0.4 only took the phys_to_virt() path when pfn_valid()
-+ *   said the page was ordinary RAM -- and it is ordinary RAM, just
-+ *   reserved, so the check was true and the wrong branch was taken.
-+ *
-+ *   v0.4.1 maps the ENTIRE region once in probe():
-+ *       devm_memremap(dev, 0x011aa000, 0x216000, MEMREMAP_WC)
-+ *   and derives the ring table from it:
-+ *       rx_ring = rx_pool + (0x0127e4c0 - 0x011aa000)
-+ *   Every buffer access is then plain pointer arithmetic on rx_pool, with
-+ *   an explicit bounds check against the reserved window.  A descriptor
-+ *   pointing outside the window is dropped and counted, never dereferenced.
-+ *
-+ *   The data offset now comes from w2 bits [12:6] (`lan.data_offset` in
-+ *   CPU_RX_DESCRIPTOR), matching bcmbca_xrdp_api.c:memcpy(data_ptr,
-+ *   (u8 *)rx_desc.word0, packet_size + data_offset): the buffer holds
-+ *   data_offset bytes of XRDP header followed by the Ethernet frame, so
-+ *   the frame starts at word0 + data_offset.
-+ *
-+ * ---------------------------------------------------------------------
-+ * v0.4.2 changes (Milestone 2G)
-+ * ---------------------------------------------------------------------
-+ * A) "dst == src" WAS A PRINTING BUG, NOT A BROKEN FRAME.
-+ *    v0.4.1 printed the frame's destination MAC from `dst`, which was
-+ *    `skb->data` -- i.e. the *copy destination*, filled by the memcpy one
-+ *    line earlier.  Printing dst and src after the copy therefore showed
-+ *    the same six bytes twice by construction; the packet itself was fine.
-+ *    v0.4.2 prints `frame_dst = src` and `frame_src = src + ETH_ALEN`, both
-+ *    read straight out of the RX buffer, so the two MACs are now the real
-+ *    on-wire pair and the log line is meaningful.
-+ *
-+ * B) A DESCRIPTOR AT 0x3f2303c0 IS OUTSIDE EVERY DRAM WINDOW.
-+ *    boot25.log, 8.668 s -- the first frame that arrived *after* the CFE
-+ *    leftovers, i.e. the host's own ARP/ICMP:
-+ *        XRDP RX: buffer 3f2303c0 (+off 0 +len 74) outside reserved pool
-+ *    BCM6856 DRAM is 0x00000000..0x1fffffff, so 0x3f2303c0 cannot be a
-+ *    plain physical address.  Two facts constrain the interpretation:
-+ *      - the CPU's own rested descriptors carry w1 bit16 (CPU_RX_DESCRIPTOR
-+ *        .abs) set and w0 = a bare DRAM address (0x011aa4c0 ..), while this
-+ *        descriptor arrived with a high bit pattern instead;
-+ *      - 0x3f2303c0 & 0x0fffffff == 0x0f2303c0, which lands inside the
-+ *        CFE FPM / RNR pool (DTS reserved@d800000, 0x0d800000..0x0fffffff,
-+ *        the 32 MiB FPM + 8 MiB RNR_TBLS that CFE reports as FPM_POOL and
-+ *        RNR_TBLS).  Dropping the top nibble is exactly what a 4-bit
-+ *        source/port tag in bits[31:28] would require.
-+ *    Rather than guess, v0.4.2:
-+ *      - maps the FPM pool (already `no-map` in the DTS) as a second
-+ *        resolvable region;
-+ *      - tries four candidate addresses per descriptor (raw, &0x1fffffff,
-+ *        &0x0fffffff, &0x3fffffff) against both regions and consumes the
-+ *        frame from whichever one is in range, logging region + candidate;
-+ *      - when no candidate resolves, dumps the COMPLETE raw w0..w3 plus the
-+ *        abs/plen/off/valid decode and the FPM bn/pool/idx split, for the
-+ *        first three such descriptors only, then counts silently.
-+ *    Every path is bounds-checked against a region that is already mapped,
-+ *    so a bogus descriptor can never be dereferenced.
-+ *
-+ * Register evidence (vendor tree / docs on disk):
-+ *   XRDP_PHYS_BASE      0x82000000   6856_map_part.h:101
-+ *   RNR_MEM core0       0x82c00000   rdd_data_structures.h (GEN45)
-+ *   RNR_GLOBAL          0x82d00000   GLOBAL_CTRL(+0)=0x0102bb01
-+ *   SBPM                0x82d99000   SBPM_ADDRS (CONFIG_BCM6856)
-+ *   PSRAM               0x82600000   PSRAM_MEM_ADDRS (CONFIG_BCM6856)
-+ *   UNIMAC              0x82da0000   MIB at +0x8000 = 0x82da8000
-+ *   RX ring table       0x0127e4c0   final_tx.c:39, 1024 * 16B
-+ *
-+ * ---------------------------------------------------------------------
-+ * v1.0.2 changes (abs=1 full-MTU RX buffer recycle fix)
-+ * v1.0.4 changes (PD-FIFO + SBPM CPU-RX receive path: root-cause fix for the
-+ *  515-packet freeze -- Runner delivers new PDs into 0x82c00800, not the CFE ring)
-+ * v1.0.3 changes (periodic 5-group HW register snapshot for the ~19s GRPKT freeze;
-+ *  gated by xrdp_debug, once/sec via kmsg, no /dev/mem needed)
-+ *   - v1.0.1 resolved full-MTU frames from the xrdp-cfe-pool but handed
-+ *     back rx_slot_buf[sl] (open-time sample) instead of the physical
-+ *     buffer actually delivered (paddr=0x0117xxxx, stride 0x840).  The
-+ *     real cfe-pool buffers were never returned to the CPU_RX feed pool,
-+ *     so sustained 1514B RX exhausted it in ~19s and the link froze with
-+ *     no Oops and rx_bad_phys=0.  v1.0.2 restores w0 with the ACTUAL
-+ *     paddr (rdpa_cpu_ring_rest_desc(desc, info->data) semantics), always
-+ *     restores w0 even without a rest fingerprint, and counts rx_recycled.
-+ *
-+ * v1.0.1 changes (full-MTU RX fix)
-+ * ---------------------------------------------------------------------
-+ * stageC_step1_flash_mtd1_serial.log:429-432 showed 1514-byte frames being
-+ * retired as rx_bad_phys while ping/SSH small frames were fine:
-+ *     XRDP v0.18.1 RX bad slot 403 RETIRED: be32 w0=01176bc0 abs=1
-+ *                   plen=1514 off=0 valid=1 | fpm_idx(c2)=-1
-+ * w0=0x01176bc0.. with a constant 0x840 stride sits in the DTS-reserved
-+ * xrdp-cfe-pool@0x01000000 (16 MiB, no-map), BELOW the rx-pool base
-+ * 0x011aa000.  v1.0.0 mapped only rx-pool and fpm-pool, so xrdp_rx_resolve()
-+ * could not resolve these recycled full-MTU buffers and dropped them --
-+ * which is exactly why scp/wget of the 13 MiB cfe.ubi.bin killed the link.
-+ * v1.0.1 maps the CFE low pool as a THIRD resolvable region and tries it
-+ * after rx-pool (so the overlapping 0x011aa000..0x013c0000 span still
-+ * resolves to rx-pool first).  Every candidate remains bounds-checked
-+ * against a region this driver has already mapped; no phys_to_virt() on
-+ * the no-map range.
-+ */
-+
+@@ -0,0 +1,633 @@
++// SPDX-License-Identifier: GPL-2.0
 +#include <linux/module.h>
-+#include <linux/kernel.h>
-+#include <linux/init.h>
-+#include <linux/platform_device.h>
-+#include <linux/netdevice.h>
 +#include <linux/etherdevice.h>
-+#include <linux/skbuff.h>
-+#include <linux/io.h>
-+#include <linux/mm.h>
-+#include <linux/of.h>
-+#include <linux/of_address.h>
-+#include <linux/delay.h>
-+#include <linux/interrupt.h>
-+#include <linux/timer.h>
-+#include <linux/jiffies.h>
-+#include <linux/byteorder/generic.h>
 +#include <linux/hrtimer.h>
++#include <linux/iopoll.h>
++#include <linux/rtnetlink.h>
++#include <linux/delay.h>
++#include <linux/vmalloc.h>
++#include <linux/workqueue.h>
++#include <linux/platform_device.h>
++#include <linux/of_net.h>
++#include <linux/bitfield.h>
++#include "bcm6856_xrdp_r12_hw.h"
 +
-+/* v1.0.0: high-frequency diagnostic logs are OFF by default.
-+ * Enable with: modprobe bcm6856_xrdp_eth xrdp_debug=1  (or echo 1 > /sys/module/.../parameters/xrdp_debug)
-+ */
-+static bool xrdp_debug;
-+module_param(xrdp_debug, bool, 0644);
-+MODULE_PARM_DESC(xrdp_debug, "Enable verbose per-packet/ring debug logs (default off)");
-+
-+/* Gated info log: only emits when xrdp_debug is set. netdev_warn is NOT gated. */
-+#define xinfo(dev, fmt, ...)                    \
-+    do {                                        \
-+        if (unlikely(xrdp_debug))               \
-+            netdev_info(dev, fmt, ##__VA_ARGS__);\
-+    } while (0)
-+
-+#define DRV_NAME "bcm6856-xrdp-eth"
-+#define DRV_VERSION "v1.0.9-cb5"
-+
-+/* Physical sub-block bases (see header comment). */
-+#define RNR_MEM_CORE0_PHYS	0x82c00000UL
-+#define RNR_GLOBAL_PHYS		0x82d00000UL
-+#define SBPM_PHYS		0x82d99000UL
-+#define UNIMAC_PHYS		0x82da0000UL
-+#define PSRAM_PHYS		0x82600000UL
-+#define PSRAM_SIZE		0x40000UL	/* 2048 buffers * 128 B */
-+
-+/*
-+ * CFE FPM packet pool -- measured, not guessed.
-+ *
-+ * The vendor kernel prints its own reserved-memory mappings (v12_coldboot1.log):
-+ *     creating mapping for reserved memory phys 0x0e000000 size 0x02000000 for fpm_pool
-+ *     creating mapping for reserved memory phys 0x0d800000 size 0x00800000 for rnr_tbls
-+ * and CFE prints "XRDP INIT FPM Address 000000001e000000".  Note that
-+ * 0x1e000000 & 0x0fffffff == 0x0e000000: the Runner sees the pool through a
-+ * 0x10000000-based alias, the CPU through plain DRAM.  rnr_tbls (8 MiB at
-+ * 0x0d800000) holds tables, not packets, so only the 32 MiB fpm_pool is a
-+ * resolvable packet region.
-+ *
-+ * The DTS reserves the whole 0x0d800000..0x0fffffff hole as one no-map
-+ * range, which covers both.
-+ */
-+#define FPM_POOL_PHYS		0x0e000000UL
-+#define FPM_POOL_SIZE		0x02000000UL
-+
-+/* v1.0.1: CFE low DRAM pool, reserved no-map in the DTS.  Full-MTU
-+ * recycled RX buffers (w0=0x0117xxxx, stride 0x840) live here. */
-+#define CFE_POOL_PHYS		0x01000000UL
-+#define CFE_POOL_SIZE		0x01000000UL	/* 16 MiB */
-+#define FPM_BUF_SIZE		2048U
-+
-+#define SUBBLK_SIZE		0x1000
-+
-+/* Offsets within RNR_MEM_CORE0 (GEN45 branch of rdd_data_structures.h) */
-+#define RNR_BBH_TX_PD		0x050	/* RDD_BBH_TX_RING_TABLE_PTR */
-+#define RNR_BB_DEST_TBL		0x0dc	/* RDD_BBH_TX_BB_DESTINATION_TABLE_PTR */
-+#define RNR_EGRESS_CNT		0x180	/* RDD_DS_TM_BBH_TX_EGRESS_COUNTER_TABLE_PTR */
-+#define RNR_CFE_RX_RING		0x800	/* RDD_SRAM_PD_FIFO_PTR / ring header */
-+
-+/* Offsets within RNR_GLOBAL */
-+#define GLOBAL_CTRL		0x00
-+#define GLOBAL_CPU_WAKEUP	0x04	/* rnr_regs_cfg_cpu_wakeup_set() */
-+#define GLOBAL_DDR_CFG		0x40
-+/*
-+ * RNR_REGS program counter status.  bcmbca_xrdp_rnr_recover.c:38 in the
-+ * U-Boot port reads the same offset; a PC that moves between two samples
-+ * proves the Runner core is executing, which is exactly what the dead
-+ * 0x82d00004 command register leaves open.
-+ */
-+#define RNR_PC_STS		0x05c
-+
-+/* SBPM register block (xrdp/rdp_drv_sbpm.c) */
-+#define SBPM_BN_ALLOC		0x04
-+#define SBPM_BN_ALLOC_RPLY	0x08
-+#define SBPM_BN_CONNECT		0x1c
-+#define SBPM_BN_CONNECT_RPLY	0x20
-+#define SBPM_BN_FREE		0x38
-+#define SBPM_BN_FREE_RPLY	0x3c
-+#define SBPM_BUF_SIZE		128
-+#define SBPM_HEADROOM		18
-+#define SBPM_MAX_BN		0x7ff	/* SBPM_MAX_BUFFER_NUMBER (BCM6856) */
-+#define SBPM_INVALID_BN		16383
-+#define SBPM_ALLOC_SA		30
-+#define SBPM_POLL_MAX		1000
-+
-+/* GEN45 BB id for the LAN egress port: BB_ID_TX_LAN + (port << 6) */
-+#define BB_ID_TX_LAN		32
-+#define CPU_TX_THREAD_NUM	1
-+
-+/* CFE DRAM RX-ring (final_tx.c:39-40) */
-+#define RX_RING_PHYS		0x0127e4c0UL
-+#define RX_RING_ENTRIES		1024UL
-+#define RX_RING_ENTRY_SZ	16UL
-+#define RX_RING_SZ		(RX_RING_ENTRIES * RX_RING_ENTRY_SZ)
-+#define RX_PKT_MIN		0x00010000UL
-+#define RX_PKT_MAX		0x20000000UL
-+#define RX_LEN_MAX		1600U
-+
-+/*
-+ * CFE RX buffer pool.  1024 buffers, 0x840 (2112 B) apart, first one at
-+ * 0x011aa4c0 -- exactly the stride boot23's four raw descriptors showed.
-+ * The DTS reserves 0x011aa000..0x013c0000 (0x216000) no-map, which covers
-+ * the pool AND the ring table at 0x0127e4c0.
-+ */
-+#define RX_POOL_PHYS		0x011aa000UL
-+#define RX_POOL_SIZE		0x216000UL
-+#define RX_POOL_RING_OFF	(RX_RING_PHYS - RX_POOL_PHYS)
-+
-+#define TX_MAX_LEN		1600U
-+#define TX_MIN_LEN		60U
-+
-+/*
-+ * CFE CPU-TX ring -- measured, never guessed.
-+ *
-+ * CFE prints on every boot:
-+ *     cpu_tx_ring_init: TX ring initialized. PD ring at 0000000082c40780
-+ *
-+ * and a before/after dump around one real send
-+ * (docs/TX帧在core2SRAM_决定性发现.md) shows the whole submission path:
-+ *
-+ *   0x82c40000  frame bytes of the packet being sent   RNR core2 + 0x000
-+ *   0x82c40780  16-byte PD ring                        RNR core2 + 0x780
-+ *   0x82c00800  PD FIFO producer index                 RNR core0 + 0x800
-+ *               toggles 0x01000010 <-> 0x01000030 per send
-+ *   0x82d00004  RNR_CFG_CPU_WAKEUP  stays 0 across CFE's own sends
-+ *
-+ * The 16-byte PD CFE leaves behind is NOT the GEN45 32-byte PD described by
-+ * rdd_data_structures.h.  Observed, big-endian, for an ARP reply:
-+ *   w0 = 0x00000000
-+ *   w1 = 0x2a008041   bits[31:22] = 168 -> 42-byte frame, bits[17:0] = 0x8041
-+ *   w2 = 0x00100014   bits[13:0] = 0x14 (20) = data offset
-+ *   w3 = 0x00000020   BB_ID_TX_LAN (32) / ABS-ish flag
-+ * v0.4.2 published the GEN45 shape at core0+0x50, which CFE never touches --
-+ * that is exactly why egress_before == egress_now == 0 in boot26.
-+ *
-+ * v0.5 therefore mirrors the CFE path: frame into core2+0x000, 16-byte PD into
-+ * core2+0x780, then flip the core0+0x800 FIFO index.  The GEN45 path is kept
-+ * behind the tx_gen45_ring module parameter so a single Image can test both
-+ * without a rebuild.
-+ *
-+ * v0.5.1 (Milestone 2I) fixes the field encoding.  boot27.log read the same
-+ * slot twice inside one function and the two views differed by exactly one
-+ * 16-bit half-word swap:
-+ *
-+ *   CFE left  w1=4180002e w2=14001000 w3=20000000
-+ *   v0.5 wrote w1=0f000000 w2=00100014 w3=00000020
-+ *
-+ * Cross-check against the archived U-Boot `md.l` dump (little-endian view of
-+ * the very same bytes): 0x2a008041 bswapped is 0x4180002a, and 0x2a == 42 ==
-+ * the ARP reply length; 0x4b008041 bswapped is 0x4180004b, and 0x4b == 75 ==
-+ * the TFTP frame length.  So the real layout, in the big-endian view this
-+ * driver already reads with, is:
-+ *
-+ *   w0 = 0x00000000
-+ *   w1 = token | length     token = 0x4180 for slot 0, length in [15:0]
-+ *   w2 = 0x14001000
-+ *   w3 = 0x20000000         ABS bit is byte 12 bit 5 (0x20), seen as bit 29 here
-+ *
-+ * The frame itself still starts at core2+0x000 with plain byte order -- the
-+ * archived dump has the destination MAC at +0x00 and the ARP opcode 0x0002 at
-+ * +0x14, so w2's 0x14 is a descriptor-internal data offset and NOT a frame
-+ * buffer offset.  The per-slot token is preserved from whatever CFE left in
-+ * the slot rather than hard-coded, so `after` always mirrors `before`.
-+ *
-+ * ---------------------------------------------------------------------
-+ * v0.5.3 (Milestone 2K)
-+ * ---------------------------------------------------------------------
-+ * Run #29 settled the doorbell question and raised a sharper one.
-+ *
-+ * What is now PROVEN, all from vendor source on disk:
-+ *
-+ *  1. The doorbell address and value were already right in v0.5.2.
-+ *     rnr_regs_cfg_cpu_wakeup_set() is a bare
-+ *     writel(thread_num, RNR_REGS_ADDR_CORE0 + 0x4) with thread 1, and the
-+ *     BCM6856 branch defines exactly one such base:
-+ *         rdd_data_structures.h:24-29  RNR_REGS_ADDR_CORE0 = 0x82d00000
-+ *     There is no per-core RNR_REGS variant to try, and no bit encoding to
-+ *     fix: the stored value is the thread number itself.
-+ *
-+ *  2. rdp_runner_core_addr[0] really is 0x82c00000.  xrdp/data_path_6856.c
-+ *     carries exactly one ACCESS_LOG_OP_SET_CORE_ADDR tuple,
-+ *     `{ 0x5c00000, 0x0 }`, and access_logging.h encodes that word as
-+ *     addr:24 / op:4 / size:4 with addr_used = addr + 0x82000000:
-+ *         op   = (0x05c00000 >> 24) & 0xf   = 5  (SET_CORE_ADDR)
-+ *         addr = (0x05c00000 & 0xffffff) + 0x82000000 = 0x82c00000
-+ *         idx  = 0
-+ *     So the rdpa layout puts the BBH TX PD at 0x82c00050, the BB
-+ *     destination table at 0x82c000dc and the egress counter at
-+ *     0x82c00180 -- and boot29 read all three as zero.  That layout is not
-+ *     the one CFE runs.
-+ *
-+ *  3. CFE's live ring is the 16-byte one at 0x82c40780 (RNR core2 data +
-+ *     0x780) whose length field tracks the last frame CFE actually sent.
-+ *     CFE and the rdpa kernel driver therefore configure different XRDP
-+ *     images, which is why ringing the GEN45 doorbell wakes nothing.
-+ *
-+ *  4. 0x82c00800 is RDD_SRAM_PD_FIFO_PTR(0), the CPU-RX descriptor FIFO
-+ *     (rdd_data_structures.h GEN45 branch), consumed by
-+ *     cpu_ring_read_packet()/GetPdFromRamFifo() in 4-word steps.  It is not
-+ *     a transmit doorbell, so v0.5/2H/2I were toggling an RX index.
-+ *
-+ * What Run #29 could NOT distinguish is which of two states the box is in:
-+ *
-+ *   (a) the Runner core is parked, so no thread will ever read the command
-+ *       register, or
-+ *   (b) the Runner runs (RX descriptors keep arriving) but its CPU-TX thread
-+ *       polls a ring cursor we do not write.
-+ *
-+ * Both are answerable read-only, so v0.5.3 changes no behaviour and adds:
-+ *
-+ *   - a self-clear probe: poll RNR_CFG_CPU_WAKEUP for 2 ms after the store
-+ *     and log `consumed=`.  A vendor CFE send leaves it at 0, so
-+ *     consumed=0 with the correct address and value means "nobody is
-+ *     listening", not "wrong register".
-+ *   - xrdp_rnr_global_dump(): 0x82d00000..0x82d0003c plus PC_STS at +0x5c,
-+ *     printed at open() and once after the first real transmit.  PC_STS
-+ *     moving between the two samples proves (b); a static PC proves (a).
-+ *     The same three offsets are read by the U-Boot port's
-+ *     bcmbca_xrdp_rnr_recover.c:36-38.
-+ *   - xrdp_core2_scan(): 0x82c40700..0x82c40840, i.e. the 192 bytes before
-+ *     the PD ring and the 192 after it.  A cursor the Runner polls has to
-+ *     live in that page, and dumping it settles the question without
-+ *     guessing a new offset.
-+ *
-+ * The RX path is untouched: every change here is either a read or a log.
-+ */
-+#define RNR_MEM_CORE2_PHYS	0x82c40000UL
-+#define RNR_CFE_TX_FRAME	0x000	/* frame buffer, CFE writes here */
-+#define RNR_CFE_TX_PD		0x780	/* -> 0x82c40780 */
-+#define RNR_CFE_TX_PD_SZ	16
-+#define RNR_CFE_PD_FIFO		0x800	/* core0 + 0x800 -> 0x82c00800 */
-+#define CFE_PD_W1_FLAGS		0x41800000u	/* per-slot token; low half = length */
-+#define CFE_PD_W2		0x14001000u
-+#define CFE_PD_W3		0x20000000u
-+#define CFE_PD_LEN_MAX		0x3fffu	/* PACKET_LENGTH is 14 bits */
-+#define CFE_PD_SLOTS		8	/* 8 x 16 bytes at core2+0x780 */
-+
-+/*
-+ * v0.6.0 -- THE MISSING PIECE: the PD CARRIES THE FRAME BUFFER ADDRESS.
-+ *
-+ * cpu_tx_send() at VA 0x01046bb4 in CFE's own AArch64 image is the ground
-+ * truth; it was recovered by disassembling the live CFE RAM image
-+ * (cferam.bin, load base 0x01000000).  The descriptor it builds in the
-+ * 16-byte entry at 0x82c40780 + 16*n is, in the exact instruction order:
-+ *
-+ *   b[12] |= 0x20                                  ABS
-+ *   be16[b+6]  = (keep ~0x3fff) | (len & 0x3fff)   PACKET_LENGTH
-+ *   be16[b+0]  = (keep ~0x7fc0) | ((0x30+port)<<6) BB / port selector
-+ *   b[8]  |= 0x10                                  TARGET_MEM_1
-+ *   b[8]  |= 0x04                                  TARGET_MEM_0
-+ *   be32[b+4]  = (keep ~0xffffc000) | (buf_phys << 14)
-+ *   be32[b+0]  = (keep ~0x003fffff) | (buf_phys >> 18)
-+ *   b[10] &= ~0x20 ; b[10] |= 0x10
-+ *   b[0]  |= 0x80    (LAST WRITE)                  OWN / publish
-+ *
-+ * Note the two address writes are read-modify-write of the SAME big-endian
-+ * words that already hold the length and the BB selector, so the fields
-+ * overlap by design: host u32 at b+4 ends up as (buf_phys[17:0] << 14) |
-+ * (len & 0x3fff) and the host u32 at b+0 keeps the BB bits above bit 21.
-+ * Replaying the identical mask/or sequence reproduces the bytes exactly;
-+ * re-deriving the packing by hand is how v0.5.3 got it wrong.
-+ *
-+ * v0.5.3 never encoded the buffer address at all: it wrote w0 = 0, so every
-+ * descriptor it published pointed at physical address 0.  The Runner had no
-+ * frame to DMA, which is precisely why UNIMAC GTPKT stayed at 0 while the
-+ * descriptor words themselves looked plausible.
-+ *
-+ * CFE also runs an EIGHT entry ring (cpu_tx_ring_init allocates 8 x 2048 B
-+ * with alloc(2048, 64) and advances 0..7 with wraparound), and it NEVER
-+ * touches an MMIO doorbell: the whole of cpu_tx_send() contains no
-+ * peripheral store.  Publishing is the OWN bit alone.  The 0x82d00004
-+ * wakeup v0.5.x wrote is a CPU-TX *thread* kick the vendor helper performs
-+ * for the SBPM path; here it is an optional extra, not the mechanism.
-+ */
-+/*
-+ * v0.8: the CPU-TX descriptor is four BIG-ENDIAN 32-bit words, and the frame
-+ * buffer physical address is split losslessly across two of them:
-+ *
-+ *	w1 = ((phys & 0x3ffff) << 14) | len
-+ *	w0 = (phys >> 18) & 0x3fffff
-+ *
-+ * CFE's own eight live slots at 0x82c40780 prove it: they read
-+ * 00000000 4180002e / 00000000 4390002e / ... and 0x10600 + n * 0x840
-+ * reproduces every w1 exactly (0x10600 << 14 | 0x2e == 0x4180002e), with
-+ * w0 == 0 because CFE's buffers sit below 0x40000.  v0.7 read-modify-wrote
-+ * b[0], so the BB selector (0x30 << 6 == 0xc00) was OR-ed into the address
-+ * high word and the Runner never accepted the descriptor.  v0.8 rebuilds
-+ * b[0] from scratch instead.
-+ */
-+/*
-+ * v0.9.0 -- the four descriptor words are LOGICAL values.  They are stored
-+ * into the 16-byte byte image with cpu_to_be32(), because CFE builds the
-+ * image in big-endian order and the Runner reads it that way.  readl() of a
-+ * finished CFE slot therefore reads back mirror-imaged:
-+ *
-+ *	memory 14 00 10 00  ->  readl() 00100014  (logical 0x14001000)
-+ *	memory 00 00 00 20  ->  readl() 20000000  (logical 0x20000000)
-+ *	memory 41 80 00 2e  ->  readl() 2e008041  (logical 0x4180002e)
-+ *
-+ * v0.8 stored the logical words with plain writel(), which is little endian,
-+ * so every word landed mirrored and the Runner rejected the descriptor.
-+ */
-+#define CFE_PD_W2_CONST		0x14001000u	/* TARGET_MEM_1|0, 0x1000 */
-+#define CFE_PD_W3_CONST		0x20000000u	/* ABS */
-+#define CFE_PD_OWN_B0		0x80000000u	/* writeb bit7 at slot+0 -> w0 bit31 */
-+#define CFE_PD_OWN_B3		0x00000080u	/* writeb bit7 at slot+3 -> w0 bit7  */
-+#define CFE_PD_OWN_BIT		0x80000000u	/* w0[31] = OWN, big-endian MSB */
-+#define CFE_TX_WINDOW_PHYS	0x00010000UL	/* CFE's own TX window (diagnostic only) */
-+#define CFE_TX_WINDOW_SIZE	0x00008000UL
-+#define CFE_TX_BUF_BASE		0x00010600UL	/* CFE slot 0 frame buffer */
-+#define CFE_TX_BUF_STRIDE	0x00000840UL	/* 2048 + 64 alignment */
-+#define CFE_PD_ADDR_HI_MASK	0x003fffffu	/* b+0[21:0]  = buf_phys >> 18 */
-+#define CFE_PD_ADDR_LO_MASK	0xffffc000u	/* b+4[31:14] = buf_phys << 14 */
-+#define CFE_PD_BB_SHIFT		6
-+#define CFE_PD_BB_BASE		0x30u
-+#define CFE_PD_OWN		0x80u		/* b[0] bit 7 = OWN, big-endian MSB */
-+#define CFE_TX_BUF_SZ		2048u
-+
-+/*
-+ * v0.7.0 -- the CPU-TX doorbell is the 0x82c00800 handshake word, not
-+ * 0x82d00004.
-+ *
-+ * Two independent descriptions of "one transmitted frame" exist on disk and
-+ * they disagree about descriptor BYTE ORDER:
-+ *
-+ *   A) U-Boot net_port/drivers/net/bcmbca/xrdp/tx_cmd4.c (the "txsend4"
-+ *      command), derived from a before/after dump of the LIVE CFE ring and
-+ *      expressed in readl() (little-endian) words:
-+ *          +0  = 0x00000000
-+ *          +4  = (len << 22) | 0x8041     length in bits 22..31 (10 bits)
-+ *          +8  = 0x00100014
-+ *          +12 = 0x00000020               BB_ID_TX_LAN
-+ *      and the eight live slots in boot30.log really do read
-+ *          00000000 2e008041 00100014 00000020   (0x2e008041 >> 22 = 184)
-+ *
-+ *   B) CFE's own cpu_tx_send() at VA 0x01046bb4, which stages the 16 bytes
-+ *      with explicit big-endian field helpers and encodes the frame's
-+ *      PHYSICAL address (b+4[31:14] = phys << 14, b+0[21:0] = phys >> 18).
-+ *
-+ * v0.6 shipped (B) and never transmitted.  v0.7 ships BOTH and decides by
-+ * measurement: it publishes one frame per format and keeps whichever one
-+ * makes UNIMAC GTPKT (0x82da8000 + 0xa8) move.  The verdict is the counter,
-+ * not a belief about endianness.
-+ *
-+ * What both descriptions agree on is the publish step: the word at 0x82c00800
-+ * flips 0x01000010 <-> 0x01000030 once per frame, and 0x82d00004
-+ * (RNR_CFG_CPU_WAKEUP) stays 0 across CFE's own sends, so it is not the
-+ * CPU-TX doorbell.  v0.5.x read that flip as an "RX PD FIFO" and demoted it
-+ * to an opt-in; it was the doorbell all along.
-+ */
-+#define CFE_HS_A		0x01000010u	/* handshake idle value */
-+#define CFE_HS_B		0x01000030u	/* handshake flipped value */
-+#define CFE_PD4_W2		0x00100014u	/* fmt A word 2, constant */
-+#define CFE_PD4_BB		0x00000020u	/* fmt A word 3, BB_ID_TX_LAN */
-+#define CFE_PD4_BN		0x8041u		/* fmt A buffer number */
-+#define CFE_PD4_LEN_MAX		0x3ffu		/* len << 22 uses 10 bits */
-+
-+/*
-+ * v0.5.2 (Milestone 2J): the missing doorbell, taken straight from the vendor
-+ * XRDP sources on disk -- not guessed.
-+ *
-+ *   xrdp/rdd_data_structures.h:164-168 (CONFIG_BCM6856 branch)
-+ *       static inline void rnr_regs_cfg_cpu_wakeup_set(uint8_t rnr_id,
-+ *                                                      uint8_t thread_num)
-+ *       {
-+ *               writel(thread_num, RNR_REGS_ADDR_CORE0+0x4);
-+ *       }
-+ *   xrdp/rdd_data_structures.h:25  #define RNR_REGS_ADDR_CORE0 0x82d00000
-+ *   xrdp/bcmbca_xrdp_api.c:19      #define IMAGE_0_CFE_CORE_CPU_TX_THREAD_NUMBER 1
-+ *   xrdp/bcmbca_xrdp_api.c:353     rnr_regs_cfg_cpu_wakeup_set(0, 1);
-+ *
-+ * so the CFE transmit doorbell is a single 32-bit write of 1 to 0x82d00004.
-+ * It is a self-clearing command register: CFE's own sends leave it reading 0
-+ * afterwards, which is exactly why Milestones 2H/2I mis-read it as "unused".
-+ *
-+ * The 0x82c00800 index at core0+0x800 that v0.5/2H/2I toggled is
-+ * RDD_SRAM_PD_FIFO_PTR(0) -- the CPU-RX descriptor FIFO, not a TX doorbell.
-+ * Writing it is now opt-in (tx_fifo_toggle) because poking the RX FIFO can
-+ * only ever hurt the RX path that already works byte-exactly.
-+ *
-+ * The BBH TX PD ring table / BB destination table / egress counter live at
-+ * rdp_runner_core_addr[core] + {0x50, 0xdc, 0x180}.  rdp_runner_core_addr is
-+ * filled at runtime (runner_drv/rdp_drv_rnr.c:90, from
-+ * RU_BLK(RNR_MEM).addr[i] + RU_REG_OFFSET(RNR_MEM, HIGH)), and the rdpa.ko
-+ * .data dump in docs/最终诊断.md shows {0x82D90000, 0x82D92000} while the
-+ * U-Boot probe read a valid Runner core header at 0x82D80000.  Both are
-+ * therefore dumped read-only at probe time instead of being assumed.
-+ */
-+#define RNR_TBL_CAND_A_PHYS	0x82d80000UL
-+#define RNR_TBL_CAND_B_PHYS	0x82d90000UL
-+#define RNR_BBH_TX_PD_OFF	0x050
-+#define RNR_BB_DEST_OFF		0x0dc
-+#define RNR_EGRESS_OFF		0x180
-+#define CPU_WAKEUP_THREAD	1u
-+
-+/* UNIMAC MIB counters: UNIMAC_MIB_BASE(0x82da8000) + index * MIB_STEP(1) */
-+/* v0.12: full UNIMAC port MIB sweep + command register.  BCM6856 has six
-+ * UNIMAC ports at 0x82da0000 + p*0x1000, with the MIB window at +0x8000. */
-+#define UNIMAC_MIB_GTFCS	0x094	/* Transmit FCS Error */
-+#define UNIMAC_MIB_GTBCA	0x08c	/* Transmit Broadcast Packets */
-+#define UNIMAC_MIB_GTOVR	0x0a4	/* Transmit Oversize Packets */
-+#define UNIMAC_MIB_GTUND	0x4e4	/* Transmit Underrun (GTJBRalias) */
-+#define UNIMAC_MIB_PORT_STRIDE	0x1000u
-+#define UNIMAC_MIB_PORT_COUNT	1
-+#define UMC_CMD_REG		0x008
-+#define  UMC_CMD_TX_EN		BIT(0)
-+#define  UMC_CMD_RX_EN		BIT(1)
-+#define UNIMAC_MIB_GTPKT	0x0a8	/* Transmit Packet Counter */
-+#define UNIMAC_MIB_GTBYT	0x0e8	/* Transmit Byte Counter */
-+#define UNIMAC_MIB_GTPOK	0x0b8	/* Transmit Good Packet Counter */
-+#define UNIMAC_MIB_GTUC		0x0f0	/* Transmit Unicast Packet Counter */
-+
-+static bool tx_gen45_ring;
-+static int tx_slot;
-+static bool tx_fifo_toggle;
-+module_param(tx_fifo_toggle, bool, 0644);
-+MODULE_PARM_DESC(tx_fifo_toggle,
-+		 "Also toggle the core0+0x800 CPU-RX PD FIFO index after a send (CFE-mirroring, default off)");
-+module_param(tx_slot, int, 0644);
-+MODULE_PARM_DESC(tx_slot, "Starting CFE TX PD ring slot, 0..7 (default 0)");
-+module_param(tx_gen45_ring, bool, 0644);
-+MODULE_PARM_DESC(tx_gen45_ring,
-+		 "Publish the GEN45 32-byte PD at core0+0x50 instead of the CFE 16-byte PD ring at core2+0x780");
-+
-+static int tx_fmt;
-+/* v0.13: CFE cpu_tx_send() rev16() control bits in the pd+0 low halfword.
-+ * 0 = off (v0.12 behaviour); nonzero OR-ed into w0 before the OWN poke.
-+ * PROBE cycles candidates and locks whichever moves GTPKT. */
-+static unsigned int tx_w0_ctrl = 0x000c;/* v0.14: LE16 image of pd+0..1 */
-+module_param(tx_w0_ctrl, uint, 0644);
-+MODULE_PARM_DESC(tx_w0_ctrl, "v0.14 pd+0..1 LE16 image (0x000c=port0, 0x400c=port1, ...)");
-+
-+module_param(tx_fmt, int, 0644);
-+MODULE_PARM_DESC(tx_fmt,
-+		 "CPU-TX descriptor format: 0 = autoprobe by GTPKT (default), 1 = tx_cmd4 little-endian, 2 = CFE big-endian staging");
-+
-+struct bcm6856_xrdp_priv {
-+	struct net_device *ndev;
-+	struct device *dev;
-+	void __iomem *core0;
-+	bool core0_alive;	/* v1.0.9-cb5: PMC powered the XRDP block */
-+	void __iomem *global;
-+	void __iomem *sbpm;
-+	void __iomem *unimac;
-+	void __iomem *psram;
-+	void __iomem *mib;	/* UNIMAC MIB counters @0x82da8000 */
-+	void __iomem *rx_pool;	/* devm_memremap of the whole CFE RX region */
-+	void __iomem *rx_ring;	/* rx_pool + RX_POOL_RING_OFF */
-+	unsigned int rx_bad_phys;	/* descriptors outside every region */
-+	void __iomem *fpm_pool;		/* devm_memremap of the CFE FPM pool */
-+	void __iomem *cfe_pool;		/* v1.0.1: CFE low DRAM pool @0x01000000 */
-+	bool cfe_pool_hit_reported;	/* v1.0.1: one-shot full-MTU fix log */
-+	unsigned int rx_raw_cnt;	/* full raw dumps emitted (max 3) */
-+	bool tx_fail_dumped;
-+	unsigned int rx_idx;
-+	unsigned int rx_live;
-+	/* Rested-descriptor fingerprint, raw little-endian words as readl()
-+	 * returns them.  w0 is the buffer address and always differs, so only
-+	 * w1..w3 are stored. */
-+	bool rx_have_rest;
-+	u32 rx_rest_w1;
-+	u32 rx_rest_w2;
-+	u32 rx_rest_w3;
-+	u32 rx_slot_buf[RX_RING_ENTRIES];	/* v0.18.1: w0 buffer addr sampled at open */
-+	bool rx_dumped;
-+	unsigned int tx_ingress;	/* descriptors published, per port 0 */
-+	unsigned int tx_last_egress;
-+	bool tx_dumped;
-+	void __iomem *core2;		/* RNR core2: CFE TX frame + PD ring */
-+	u32 tx_dump_b[4];		/* words of the last published PD */
-+	void *tx_buf;			/* DMA-coherent CPU-TX frame buffer */
-+	dma_addr_t tx_buf_phys;		/* its physical address, encoded in the PD */
-+	unsigned int tx_slot_idx;	/* CFE 8-slot ring cursor, 0..7 */
-+	int tx_fmt;			/* 0 = autoprobe, 1 = A (LE), 2 = B (BE) */
-+	bool tx_probe_done;		/* the one-shot two-format probe ran */
-+	s32 tx_sweep_slot;		/* slot the Runner was waiting on, -1 unknown */
-+	u32 tx_own_byte;		/* 0 or 3: which w0 byte carries OWN */
-+	u32 tx_phys_override;	/* non-zero = publish from the CFE low window */
-+	void __iomem *cfe_tx;	/* CFE low TX window 0x10000..0x17fff (NULL if failed) */
-+	bool tx_low_ok;		/* true only when cfe_tx is a real mapping */
-+	int tx_xmit_dbg;/* v0.16: log first 10 regular xmit packets */
-+	int rx_dbg_cnt;		/* v0.16: log first 10 RX frames */
-+	unsigned int rx_retired_bad;	/* v0.17: dead slots retired */
-+	unsigned int rx_retired_ok;	/* v0.17: delivered slots retired */
-+	unsigned int rx_recycled;	/* v1.0.2: real buffers handed back */
-+	unsigned int rx_hol_slot;	/* v0.17: first slot that was wedged */
-+	bool rx_hol_reported;		/* v0.17: one-shot HOL report */
-+	unsigned int rx_probe_cnt;	/* v0.18: probe dumps emitted */
-+	u32 rx_probe_grpkt;		/* v0.18: last GRPKT seen by probe */
-+	bool tx_own_stuck;	/* v0.16: OWN never cleared warning */
-+	int tx_w0_cand;/* v0.13 candidate index for w0 control sweep */
-+	u32 tx_probe_a_w0;	/* PROBE A post-send w0 of the published slot */
-+	void __iomem *unimac_all;	/* 0x82da0000..0x82da5fff, all 6 ports */
-+	u32 tx_hs_state;		/* last 0x82c00800 value we wrote */
-+	void __iomem *rnr_a;		/* 0x82d80000 read-only candidate */
-+	void __iomem *rnr_b;		/* 0x82d90000 read-only candidate */
-+	u32 tx_wakeup_last;		/* last value written to 0x82d00004 */
-+	bool tx_cfe_dumped;		/* one-shot verbose CFE TX report */
-+	bool tx_post_dumped;		/* one-shot post-TX RNR snapshot */
-+	u32 rnr_pc_first;		/* PC_STS at open, for movement check */
-+	u32 tx_cfe_fifo;		/* last FIFO index we wrote */
-+	u32 tx_cfe_gtpkt;		/* GTPKT baseline taken at open() */
-+	struct timer_list rx_timer;
-+	struct hrtimer rx_hrtimer;
-+	struct napi_struct napi;
++#define STRIDE 128
++#define HEADROOM 18
++#define DRV_VERSION "v3.0.0-cb7"
++#define MAX_FRAME 1522
++#define UMAC_CMD_SPEED GENMASK(3, 2)
++#define UMAC_CMD_HD BIT(10)
++#define MAX_CHAIN DIV_ROUND_UP(MAX_FRAME + STRIDE - 1, STRIDE)
++#define NBN 2048
++#define NSLOT 64
++#define NDATA 4096
++#define NINST 8192
++#define NCTX 384
++static bool loopback;
++module_param(loopback, bool, 0644);
++static const u32 physeq[] = {0x10115f,0x30115f,0x30111e,0x301100,0x101100,0x101000};
++enum { G, DATA, INST, SB, PS, DSP, TX, RX, DMA, MAC, PHY, MIB, MAPS };
++static const struct { u32 addr, size; } maps[] = {
++ [G]={0x82d00000,0x100}, [DATA]={0x82c00000,0x4000}, [INST]={0x82c10000,0x8600},
++ [SB]={0x82d99000,0x9c}, [PS]={0x82600000,NBN*STRIDE}, [DSP]={0x82d80000,0x4000},
++ [TX]={0x82d90000,0x1000}, [RX]={0x82d94000,0x1000}, [DMA]={0x82d99800,0x1000},
++ [MAC]={0x82da0000,0x400}, [PHY]={0x82db2208,4}, [MIB]={0x82da8000,0x400},
++};
++struct r12 {
++ struct net_device *nd;
++ struct napi_struct napi;
++ struct hrtimer timer;
++ struct delayed_work link_work;
++ u32 phy_state[4];
++ spinlock_t lock;
++ void __iomem *m[MAPS];
++ u32 *image_old;
++ struct { void __iomem *reg; u32 value; } undo[ARRAY_SIZE(txcfg)+ARRAY_SIZE(rcfg)+8];
++ unsigned int nr, phy_steps, slot;
++ bool core_saved, hw_ready, running, pending, failed, active_loop;
++ unsigned long tx_deadline;
++ u32 tx_mib, ack, invalid, matches, fault, hwtx0;
++ u32 bac0, gr0, gb0, rfcs0, flr0;
++ u16 tx_chain[MAX_CHAIN];
++ unsigned int tx_count;
++ unsigned int tx_len;
++ u8 tx_data[MAX_FRAME];
++ u8 rx_data[MAX_FRAME];
++ struct rtnl_link_stats64 stats;
 +};
 +
-+/* ---- big-endian helpers: XRDP structures are BE in memory ---- */
-+static inline u32 xrdp_rd_be32(void __iomem *p)
++static int setreg(struct r12 *p, void __iomem *r, u32 value)
 +{
-+	return be32_to_cpu(readl(p));
++ if(p->nr>=ARRAY_SIZE(p->undo)) return -ENOSPC;
++ p->undo[p->nr].reg = r;
++ p->undo[p->nr++].value = readl(r);
++ writel(value,r);
++ return readl(r)==value ? 0 : -EIO;
 +}
 +
-+static inline void xrdp_wr_be32(void __iomem *p, u32 v)
++static void __iomem *cfg_reg(struct r12 *p, u32 a)
 +{
-+	writel(cpu_to_be32(v), p);
++ unsigned int i;
++ for (i=DSP; i<=DMA; i++)
++  if (a>=maps[i].addr && a-maps[i].addr < maps[i].size)
++   return p->m[i]+a-maps[i].addr;
++ return NULL;
 +}
 +
-+/* ---- read-only diagnostic dump ---- */
-+static void xrdp_dump_state(struct net_device *ndev)
++static int region(void __iomem *r, unsigned int n, u32 *old,
++                  const u32 *new, unsigned int count, u32 fill, bool restore)
 +{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+
-+	xinfo(ndev, "XRDP GLOBAL_CTRL=0x%08x CPU_WAKEUP=0x%08x DDR_CFG=0x%08x\n",
-+		    readl(priv->global + GLOBAL_CTRL),
-+		    readl(priv->global + GLOBAL_CPU_WAKEUP),
-+		    readl(priv->global + GLOBAL_DDR_CFG));
-+	xinfo(ndev, "XRDP CORE0 pd@0x50=%08x bb_dest@0xdc=%08x egress@0x180=%02x\n",
-+		    readl(priv->core0 + RNR_BBH_TX_PD),
-+		    readl(priv->core0 + RNR_BB_DEST_TBL),
-+		    readb(priv->core0 + RNR_EGRESS_CNT));
-+	xinfo(ndev, "XRDP ring hdr @0x800 (raw LE): %08x %08x %08x %08x\n",
-+		    readl(priv->core0 + RNR_CFE_RX_RING + 0),
-+		    readl(priv->core0 + RNR_CFE_RX_RING + 4),
-+		    readl(priv->core0 + RNR_CFE_RX_RING + 8),
-+		    readl(priv->core0 + RNR_CFE_RX_RING + 12));
-+	xinfo(ndev, "XRDP ring hdr @0x800 (be32): %08x %08x %08x %08x\n",
-+		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 0),
-+		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 4),
-+		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 8),
-+		    xrdp_rd_be32(priv->core0 + RNR_CFE_RX_RING + 12));
-+	xinfo(ndev, "XRDP SBPM alloc=0x%08x rply=0x%08x free_rply=0x%08x\n",
-+		    readl(priv->sbpm + SBPM_BN_ALLOC),
-+		    readl(priv->sbpm + SBPM_BN_ALLOC_RPLY),
-+		    readl(priv->sbpm + SBPM_BN_FREE_RPLY));
-+	xinfo(ndev, "XRDP SBPM[0]=0x%08x PSRAM[0]=0x%08x UNIMAC[0]=0x%08x\n",
-+		    readl(priv->sbpm + 0),
-+		    readl(priv->psram + 0),
-+		    readl(priv->unimac + 0));
-+	if (priv->mib)
-+		xinfo(ndev, "XRDP MIB GRPKT=0x%08x GRBYT=0x%08x GRFLR=0x%08x\n",
-+			    readl(priv->mib + 0x28),
-+			    readl(priv->mib + 0x2c),
-+			    readl(priv->mib + 0x4c));
++ unsigned int i, bad=0;
++ for(i=0;i<n;i++) {
++  u32 v = restore ? old[i] : i<count && (new[i] || !fill) ? new[i] : fill;
++  writel(v,r+4*i);
++ }
++ for(i=0;i<n;i++) {
++  u32 v = restore ? old[i] : i<count && (new[i] || !fill) ? new[i] : fill;
++  bad += readl(r+4*i)!=v;
++ }
++ return bad;
 +}
 +
-+/*
-+ * Sample the CFE RX ring and derive its "rested" fingerprint.
-+ *
-+ * rdpa_cpu_ring_rest_desc() (vendor enet_impl7/enet_ring.c:142,273) hands a
-+ * fresh buffer back to the Runner by rewriting the descriptor.  On this board
-+ * that leaves a constant (w1,w2,w3) triple with only the buffer address in
-+ * w0 varying by 0x840 per slot -- exactly what boot23 showed for all 1024
-+ * entries.  Such a slot is empty, not a packet, so take the triple seen most
-+ * often as the empty marker and compare against it at poll time.
-+ */
-+static void bcm6856_xrdp_rx_scan(struct net_device *ndev)
++static unsigned int restore(struct r12 *p)
 +{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+	unsigned int i, live = 0, dumped = 0, matches = 0;
-+	unsigned int first = RX_RING_ENTRIES;
-+	u32 cand1, cand2, cand3;
-+
-+	/* Candidate fingerprint = the triple of slot 0. */
-+	cand1 = readl(priv->rx_ring + 4);
-+	cand2 = readl(priv->rx_ring + 8);
-+	cand3 = readl(priv->rx_ring + 12);
-+
-+	for (i = 0; i < RX_RING_ENTRIES; i++) {
-+		void __iomem *ent = priv->rx_ring + i * RX_RING_ENTRY_SZ;
-+		u32 r1 = readl(ent + 4);
-+		u32 r2 = readl(ent + 8);
-+		u32 r3 = readl(ent + 12);
-+		u32 w0 = xrdp_rd_be32(ent + 0);
-+		u32 w1 = be32_to_cpu(r1);
-+		u32 w2 = be32_to_cpu(r2);
-+		u32 w3 = be32_to_cpu(r3);
-+		u32 plen = (w1 >> 2) & 0x3fff;
-+
-+		priv->rx_slot_buf[i] = w0;	/* v0.18.1: remember this slot's buffer */
-+
-+		if (r1 == cand1 && r2 == cand2 && r3 == cand3)
-+			matches++;
-+
-+		if (dumped < 6) {
-+			xinfo(ndev,
-+				    "XRDP rx[%u] raw=%08x %08x %08x %08x | be32 buf=%08x w1=%08x w2=%08x w3=%08x plen=%u\n",
-+				    i, readl(ent + 0), r1, r2, r3,
-+				    w0, w1, w2, w3, plen);
-+			dumped++;
-+		}
-+		(void)w0;
-+		(void)w3;
-+	}
-+
-+	/*
-+	 * Only trust the fingerprint when it dominates the ring; a ring full of
-+	 * live traffic must not be mistaken for an empty one.
-+	 */
-+	if (matches * 2 > RX_RING_ENTRIES) {
-+		priv->rx_have_rest = true;
-+		priv->rx_rest_w1 = cand1;
-+		priv->rx_rest_w2 = cand2;
-+		priv->rx_rest_w3 = cand3;
-+	} else {
-+		priv->rx_have_rest = false;
-+	}
-+
-+	/* Count slots that do not look rested. */
-+	for (i = 0; i < RX_RING_ENTRIES; i++) {
-+		void __iomem *ent = priv->rx_ring + i * RX_RING_ENTRY_SZ;
-+		u32 r1 = readl(ent + 4);
-+		u32 r2 = readl(ent + 8);
-+		u32 r3 = readl(ent + 12);
-+		u32 w0 = xrdp_rd_be32(ent + 0);
-+		u32 plen = (be32_to_cpu(r1) >> 2) & 0x3fff;
-+
-+		if (priv->rx_have_rest &&
-+		    r1 == priv->rx_rest_w1 && r2 == priv->rx_rest_w2 &&
-+		    r3 == priv->rx_rest_w3)
-+			continue;
-+		if (w0 < RX_PKT_MIN || w0 >= RX_PKT_MAX)
-+			continue;
-+		if (!plen || plen > RX_LEN_MAX)
-+			continue;
-+		if (live == 0)
-+			first = i;
-+		live++;
-+	}
-+
-+	priv->rx_live = live;
-+	priv->rx_idx = (first < RX_RING_ENTRIES) ? first : 0;
-+
-+	xinfo(ndev,
-+		    "XRDP CFE RX-ring: %u/%lu non-rested slots, rest-fingerprint=%s (%08x %08x %08x, %u/%lu match), scan starts at %u\n",
-+		    live, (unsigned long)RX_RING_ENTRIES,
-+		    priv->rx_have_rest ? "yes" : "no",
-+		    cand1, cand2, cand3, matches, (unsigned long)RX_RING_ENTRIES,
-+		    priv->rx_idx);
++ unsigned int bad=0,i;
++ if (p->core_saved) {
++  writel(0x01015e00,p->m[G]);
++  bad += readl(p->m[G])!=0x01015e00;
++  udelay(100);
++ }
++ while(p->nr) {
++  void __iomem *r=p->undo[--p->nr].reg;
++  writel(p->undo[p->nr].value,r);
++  bad += readl(r)!=p->undo[p->nr].value;
++ }
++ if(p->core_saved) {
++  bad += region(p->m[INST],NINST,p->image_old+NDATA,NULL,0,0,true);
++  bad += region(p->m[DATA],NDATA,p->image_old,NULL,0,0,true);
++  bad += region(p->m[INST]+0x8000,NCTX,p->image_old+NDATA+NINST,NULL,0,0,true);
++  p->core_saved=false;
++ }
++ if(p->phy_steps) {
++  for(i=p->phy_steps-1;i>0;i--) {
++   writel(physeq[i-1],p->m[PHY]);
++   bad += readl(p->m[PHY])!=physeq[i-1];
++   usleep_range(1000,1500);
++  }
++  writel(0x10105f,p->m[PHY]);
++  bad += readl(p->m[PHY])!=0x10105f;
++  p->phy_steps=0;
++ }
++ kvfree(p->image_old);
++ p->image_old=NULL;
++ for(i=0;i<MAPS;i++) if(p->m[i]) {
++  iounmap(p->m[i]); p->m[i]=NULL;
++ }
++ return bad;
 +}
 +
-+/*
-+ * Resolve a descriptor's w0 to a CPU pointer.
-+ *
-+ * w0 is normally a bare DRAM address (w1.abs == 1).  A frame that the
-+ * Runner sources from its own FPM pool instead carries extra tag bits in
-+ * the top nibble, so try the plausible masks in order and accept the first
-+ * one that lands completely inside a region this driver has mapped.  The
-+ * caller gets both the region name and which candidate matched, which is
-+ * what makes the next boot log self-explanatory.
-+ */
-+static const u8 *xrdp_rx_resolve(struct bcm6856_xrdp_priv *priv, u32 paddr,
-+				 u32 need, const char **region, int *how)
++static int sbpm_prepare(struct r12 *p)
 +{
-+	static const u32 masks[4] = { 0xffffffffu, 0x1fffffffu,
-+				      0x0fffffffu, 0x3fffffffu };
-+	struct {
-+		const char *name;
-+		const u8 *base;
-+		u32 phys;
-+		u32 size;
-+	} reg[3];
-+	int c, r;
-+
-+	reg[0].name = "rx-pool";
-+	reg[0].base = (const u8 *)priv->rx_pool;
-+	reg[0].phys = (u32)RX_POOL_PHYS;
-+	reg[0].size = (u32)RX_POOL_SIZE;
-+	reg[1].name = "fpm";
-+	reg[1].base = (const u8 *)priv->fpm_pool;
-+	reg[1].phys = (u32)FPM_POOL_PHYS;
-+	reg[1].size = (u32)FPM_POOL_SIZE;
-+	/* v1.0.1: full-MTU recycled buffers.  Listed AFTER rx-pool so that the
-+	 * overlapping 0x011aa000..0x013c0000 span keeps resolving to rx-pool. */
-+	reg[2].name = "cfe-pool";
-+	reg[2].base = (const u8 *)priv->cfe_pool;
-+	reg[2].phys = (u32)CFE_POOL_PHYS;
-+	reg[2].size = (u32)CFE_POOL_SIZE;
-+
-+	for (c = 0; c < 4; c++) {
-+		u32 cand = paddr & masks[c];
-+
-+		for (r = 0; r < 3; r++) {
-+			u32 off;
-+
-+			if (!reg[r].base || cand < reg[r].phys)
-+				continue;
-+			off = cand - reg[r].phys;
-+			if (off + need > reg[r].size)
-+				continue;
-+			if (r == 2 && !priv->cfe_pool_hit_reported) {
-+				priv->cfe_pool_hit_reported = true;
-+				netdev_warn(priv->ndev,
-+					    "XRDP v1.0.2: full-MTU RX paddr=%08x recycled via cfe-pool (abs=1 fix)\n",
-+					    paddr);
-+			}
-+			*region = reg[r].name;
-+			*how = c;
-+			return reg[r].base + off;
-+		}
-+	}
-+
-+	*region = NULL;
-+	*how = -1;
-+	return NULL;
++ void __iomem *s=p->m[SB];
++ u32 start=readl(s), ready=start, allocated;
++ if(start==0x817fc000) {
++  /* R6: bit31 is hardware READY, not a second command. */
++  writel(0x01ffc000,s);
++  if(readl_poll_timeout(s,ready,ready==0x81ffc000,10,10000)) return -ETIMEDOUT;
++ } else if(start!=0x81ffc000) return -EBUSY;
++ allocated=readl(s+0x98);
++ if(allocated>=NBN) return -ENOSPC;
++ p->bac0=allocated;
++ netdev_info(p->nd,"SBPM INIT_FREE=%08x->%08x GL_BAC=%u free=%u\n",
++             start,ready,allocated,NBN-allocated);
++ return 0;
 +}
 +
-+/* ---- SBPM buffer allocation (xrdp/rdp_drv_sbpm.c) ---- */
-+static void sbpm_copy_to_bn(struct bcm6856_xrdp_priv *priv, u16 bn,
-+			    u32 headroom, const u8 *data, u32 size)
++static int setup_hw(struct r12 *p)
 +{
-+	void __iomem *dst = priv->psram + (u32)bn * SBPM_BUF_SIZE + headroom;
-+	u32 n = min_t(u32, size, SBPM_BUF_SIZE - headroom);
-+
-+	memcpy_toio(dst, data, n);
++ void __iomem *d,*r;
++ unsigned int i;
++ int rc;
++ for(i=0;i<MAPS;i++) {
++  p->m[i]=ioremap(maps[i].addr,maps[i].size);
++  if(!p->m[i]) return -ENOMEM;
++ }
++ d=p->m[DSP];
++ if (readl(p->m[G])!=0x01015e00 || readl(p->m[G]+0x44) || readl(p->m[G]+0x4c) ||
++     readl(p->m[PHY])!=0x10105f || readl(p->m[MAC]+8)!=0x010000d8 ||
++     readl(p->m[MAC]+0x14)!=0x5ee ||
++     !readl(p->m[SB]+0x4c) || readl(d)!=0x350000 || readl(d+4) ||
++     readl(d+0x604) || readl(d+0x620) || readl(d+0x2700) || readl(d+0x270c) ||
++     readl(d+0x4d4) || readl(d+0x4dc) || readl(p->m[RX]+0x3c)) return -EBUSY;
++ p->image_old=kvmalloc_array(NDATA+NINST+NCTX,sizeof(u32),GFP_KERNEL);
++ if(!p->image_old) return -ENOMEM;
++ for(i=0;i<NDATA;i++) p->image_old[i]=readl(p->m[DATA]+4*i);
++ for(i=0;i<NINST;i++) p->image_old[NDATA+i]=readl(p->m[INST]+4*i);
++ for(i=0;i<NCTX;i++) p->image_old[NDATA+NINST+i]=readl(p->m[INST]+0x8000+4*i);
++ for(i=0;i<NDATA;i++) if(readl(p->m[DATA]+4*i)!=p->image_old[i]) return -EBUSY;
++ rc=sbpm_prepare(p);
++ if(rc) return rc;
++ p->core_saved=true;
++ if(region(p->m[DATA],NDATA,NULL,data0,ARRAY_SIZE(data0),0,false) ||
++    region(p->m[INST],NINST,NULL,image,ARRAY_SIZE(image),0xfc,false) ||
++    region(p->m[INST]+0x8000,NCTX,NULL,ctx,ARRAY_SIZE(ctx),0,false)) return -EIO;
++ for(i=0;i<ARRAY_SIZE(physeq);i++) {
++  p->phy_steps=i+1;
++  writel(physeq[i],p->m[PHY]);
++  if(readl(p->m[PHY])!=physeq[i]) return -EIO;
++  if(i!=4) usleep_range(1000,1500);
++ }
++ msleep(3000);
++ if(readl(p->m[PHY])!=0x101000) return -EIO;
++ for(i=0;i<ARRAY_SIZE(txcfg);i++) {
++  r=cfg_reg(p,txcfg[i].a);
++  if(!r || readl(r)==0xdeadbeef || setreg(p,r,txcfg[i].v)) return -EIO;
++ }
++ for(i=0;i<1023;i++) {
++  r=d+0x3000+4*i;
++  writel(4*(i+1),r);
++  if(readl(r)!=4*(i+1)) return -EIO;
++ }
++ for(i=0;i<ARRAY_SIZE(rcfg);i++) {
++  r=cfg_reg(p,rcfg[i].a);
++  if(!r || readl(r)==0xdeadbeef || readl(r)==~0U ||
++     setreg(p,r,(rcfg[i].a==0x82d94028 || rcfg[i].a==0x82d9402c ?
++                (MAX_FRAME+ETH_FCS_LEN)*0x10001u : rcfg[i].v)|
++                (rcfg[i].a==0x82d80000 ? readl(r)&0xffff0000 : 0))) return -EIO;
++ }
++ if(setreg(p,p->m[G]+0x44,0x826) || setreg(p,p->m[G]+0x4c,4)) return -EIO;
++ p->hwtx0=readl(p->m[MIB]+0xa8);
++ writel(0x01015e01,p->m[G]);
++ return readl(p->m[G])==0x01015e01 ? 0 : -EIO;
 +}
 +
-+static int sbpm_alloc_single(struct bcm6856_xrdp_priv *priv, const u8 *data,
-+			     u32 headroom, u32 size, u16 *out_bn)
++static bool failed(struct r12 *p, unsigned int reason)
 +{
-+	int i;
-+
-+	writel((u32)SBPM_ALLOC_SA << 14, priv->sbpm + SBPM_BN_ALLOC);
-+
-+	for (i = 0; i < SBPM_POLL_MAX; i++) {
-+		u32 rply = readl(priv->sbpm + SBPM_BN_ALLOC_RPLY);
-+
-+		if ((rply & 0x80000000u) && (rply & 0x1u)) {
-+			u16 bn = (u16)((rply & 0x00007ffeu) >> 1);
-+
-+			if (bn > SBPM_MAX_BN)
-+				return -EIO;
-+			sbpm_copy_to_bn(priv, bn, headroom, data, size);
-+			*out_bn = bn;
-+			return 0;
-+		}
-+		cpu_relax();
-+	}
-+	return -ETIMEDOUT;
++ p->failed=true;
++ p->fault=reason;
++ netif_stop_queue(p->nd);
++ return false;
 +}
 +
-+static int sbpm_connect_single(struct bcm6856_xrdp_priv *priv, u16 bn,
-+			       u16 next_bn)
++static bool release_chain(struct r12 *p, u32 bn, bool rx);
++
++/* One outstanding descriptor. Runner owns the chain after publication. */
++static netdev_tx_t transmit(struct sk_buff *skb, struct net_device *nd)
 +{
-+	int i;
-+
-+	writel((u32)(bn & 0x3fffu) | (1u << 14) |
-+	       ((u32)next_bn << 16), priv->sbpm + SBPM_BN_CONNECT);
-+
-+	for (i = 0; i < SBPM_POLL_MAX; i++) {
-+		u32 rply = readl(priv->sbpm + SBPM_BN_CONNECT_RPLY);
-+
-+		if ((rply & 0x80000000u) && (rply & 0x1u))
-+			return 0;
-+		cpu_relax();
-+	}
-+	return -ETIMEDOUT;
++ struct r12 *p=netdev_priv(nd);
++ void __iomem *pd=p->m[DATA]+0x50, *s=p->m[SB];
++ unsigned long flags;
++ unsigned int n=max_t(unsigned int,skb->len,ETH_ZLEN);
++ unsigned int pos=0,count=0,i;
++ u32 reply,bn,head=0;
++ spin_lock_irqsave(&p->lock,flags);
++ if(p->pending || p->failed) {
++  netif_stop_queue(nd);
++  spin_unlock_irqrestore(&p->lock,flags);
++  return NETDEV_TX_BUSY;
++ }
++ if(skb->len<ETH_HLEN || n>MAX_FRAME || skb_copy_bits(skb,0,p->tx_data,skb->len)) goto drop;
++ memset(p->tx_data+skb->len,0,n-skb->len);
++ if(ioread32be(pd+4)&0x3fff) {failed(p,1);goto drop;}
++ while(pos<n) {
++  unsigned int bytes=min_t(unsigned int,STRIDE,n-pos);
++  writel(30U<<14,s+4);
++  if(readl_poll_timeout_atomic(s+8,reply,reply&BIT(31),1,1000)) {
++   failed(p,2); goto free_prefix;
++  }
++  if(!(reply&1)) goto free_prefix;
++  bn=(reply>>1)&0x3fff;
++  if(bn>=NBN) {failed(p,3);goto free_prefix;}
++  for(i=0;i<count;i++) if(p->tx_chain[i]==bn) {failed(p,3);goto free_prefix;}
++  if(count) {
++   writel(p->tx_chain[count-1]|BIT(14)|(bn<<16),s+0x1c);
++   if(readl_poll_timeout_atomic(s+0x20,reply,(reply&(BIT(31)|BIT(30)))==BIT(31),1,1000)) {
++    /* Ownership is ambiguous; do not free either possible chain. */
++    failed(p,7); goto drop;
++   }
++   if(!(reply&1)) {release_chain(p,bn,false);failed(p,7);goto free_prefix;}
++  } else head=bn;
++  p->tx_chain[count++]=bn;
++  memcpy_toio(p->m[PS]+bn*STRIDE,p->tx_data+pos,bytes);
++  pos+=bytes;
++ }
++ p->tx_count=count; p->tx_len=n; p->tx_mib=readl(p->m[MIB]+0xa8);
++ p->pending=true;
++ p->tx_deadline=jiffies+max_t(unsigned long,1,HZ/4);
++ netif_stop_queue(nd);
++ writel(0,pd);
++ iowrite32be(0x80000000|(count<<14),pd+4);
++ iowrite32be(0x40000000|p->tx_chain[count-1],pd+8);
++ iowrite32be(0x40000000|head,pd+12);
++ iowrite32be(32,p->m[DATA]+0xdc);
++ /* Only the low half is republished, preserving LAST and count[6:2]. */
++ wmb(); iowrite16be(((count&3)<<14)|n,pd+6);
++ wmb(); writel(1,p->m[G]+4);
++ spin_unlock_irqrestore(&p->lock,flags);
++ dev_consume_skb_any(skb);
++ return NETDEV_TX_OK;
++ free_prefix:
++ if(count) release_chain(p,head,false);
++ drop:
++ p->stats.tx_dropped++;
++ spin_unlock_irqrestore(&p->lock,flags);
++ dev_kfree_skb_any(skb);
++ return NETDEV_TX_OK;
 +}
 +
-+static void sbpm_free_list(struct bcm6856_xrdp_priv *priv, u16 head_bn)
++static bool release_chain(struct r12 *p, u32 bn, bool rx)
 +{
-+	int i;
-+
-+	writel((u32)(head_bn & 0x3fffu) |
-+	       ((u32)SBPM_HEADROOM << 14) | 0x80000000u,
-+	       priv->sbpm + SBPM_BN_FREE);
-+
-+	for (i = 0; i < SBPM_POLL_MAX; i++) {
-+		if (readl(priv->sbpm + SBPM_BN_FREE_RPLY) & 0x80000000u)
-+			return;
-+		cpu_relax();
-+	}
++ void __iomem *s=p->m[SB];
++ u32 v;
++ writel(bn|(18U<<14)|BIT(31),s+0x38);
++ if(readl_poll_timeout_atomic(s+0x3c,v,v&BIT(31),1,1000) || !(v&1))
++  return rx ? false : failed(p,4);
++ if(rx) p->ack++;
++ return true;
 +}
 +
-+/*
-+ * Allocate (and fill) a chain of SBPM buffers for one frame.  Mirrors
-+ * drv_sbpm_alloc_list(): the first buffer carries the 18-byte headroom, the
-+ * rest are packed; bn0 is the head, bn1 the tail, bns_num the length of the
-+ * chain.
-+ */
-+static int sbpm_alloc_list(struct bcm6856_xrdp_priv *priv, const u8 *data,
-+			   u32 len, u16 *bn0, u16 *bn1, u8 *bns_num)
++static int walk_rx_chain(struct r12 *p, u32 bn, u32 len, u32 skip, bool copy)
 +{
-+	u16 head_bn = SBPM_INVALID_BN, new_bn = SBPM_INVALID_BN;
-+	u16 curr_bn;
-+	u32 left = len;
-+	u32 off = 0;
-+	u8 n = 1;
-+	int rc;
-+
-+	rc = sbpm_alloc_single(priv, data, SBPM_HEADROOM, left, &head_bn);
-+	if (rc)
-+		goto err;
-+
-+	if (left <= SBPM_BUF_SIZE - SBPM_HEADROOM) {
-+		new_bn = head_bn;
-+		goto out;
-+	}
-+
-+	left -= SBPM_BUF_SIZE - SBPM_HEADROOM;
-+	off = SBPM_BUF_SIZE - SBPM_HEADROOM;
-+	curr_bn = head_bn;
-+
-+	while (left > 0) {
-+		rc = sbpm_alloc_single(priv, data + off, 0, left, &new_bn);
-+		if (rc)
-+			goto err;
-+
-+		rc = sbpm_connect_single(priv, curr_bn, new_bn);
-+		if (rc) {
-+			sbpm_free_list(priv, new_bn);
-+			goto err;
-+		}
-+		n++;
-+		off += SBPM_BUF_SIZE;
-+		left -= (left > SBPM_BUF_SIZE) ? SBPM_BUF_SIZE : left;
-+		curr_bn = new_bn;
-+	}
-+
-+out:
-+	*bn0 = head_bn;
-+	*bn1 = new_bn;
-+	*bns_num = n;
-+	return 0;
-+
-+err:
-+	if (head_bn != SBPM_INVALID_BN)
-+		sbpm_free_list(priv, head_bn);
-+	*bn0 = SBPM_INVALID_BN;
-+	*bn1 = SBPM_INVALID_BN;
-+	*bns_num = 0;
-+	return rc;
++ void __iomem *s=p->m[SB];
++ u16 seen[MAX_CHAIN];
++ unsigned int count=0,pos=0,i;
++ u32 reply;
++ if(skip>=STRIDE) return -EINVAL;
++ for(;;) {
++  unsigned int bytes=copy ? min_t(unsigned int,len-pos,STRIDE-skip) : 0;
++  if(bn>=NBN || count>=ARRAY_SIZE(seen)) return -EINVAL;
++  for(i=0;i<count;i++) if(seen[i]==bn) return -EINVAL;
++  if(p->active_loop && p->pending)
++   for(i=0;i<p->tx_count;i++) if(p->tx_chain[i]==bn) return -EINVAL;
++  seen[count++]=bn;
++  if(bytes) memcpy_fromio(p->rx_data+pos,p->m[PS]+bn*STRIDE+skip,bytes);
++  pos+=bytes; skip=0;
++  writel(bn,s+0x24);
++  if(readl_poll_timeout_atomic(s+0x28,reply,!(reply&BIT(30)),1,1000)) return -ETIMEDOUT;
++  if(!(reply&1)) return -EIO;
++  if(reply&BIT(15)) return !copy || pos==len ? 0 : -EMSGSIZE;
++  if(copy && pos==len) return -EMSGSIZE;
++  bn=(reply>>1)&0x3fff;
++ }
 +}
 +
-+/* ---- GEN45 BBH TX PD ---- */
-+static void xrdp_tx_publish(struct bcm6856_xrdp_priv *priv, u16 bn0, u16 bn1,
-+			    u8 bns_num, u32 len, u8 port)
++static int poll(struct napi_struct *napi, int budget)
 +{
-+	void __iomem *pd = priv->core0 + RNR_BBH_TX_PD;
-+	u32 w0 = 0;			/* SOF = 0 */
-+	u32 w1_hdr = (1u << 7) |	/* LAST = 1 */
-+		     ((u32)(bns_num & 0x7fu) << 14);
-+	u32 w2 = (1u << 6) |		/* TARGET_MEM_1 = PSRAM */
-+		 ((u32)bn1 & 0x3ffffu);
-+	u32 w3 = (1u << 6) |		/* TARGET_MEM_0 = PSRAM */
-+		 ((u32)bn0 & 0x3ffffu);
-+	u32 bb_id = BB_ID_TX_LAN + ((u32)port << 6);
-+	int i;
-+
-+	/* Clear the 32-byte PD. */
-+	for (i = 0; i < 8; i++)
-+		writel(0, pd + i * 4);
-+
-+	/* Vendor order: SOF/LAST/AGG/ABS/SOP, then BN0/BN1, then TM bits. */
-+	xrdp_wr_be32(pd + 0, w0);
-+	xrdp_wr_be32(pd + 4, w1_hdr);		/* length still 0 */
-+	xrdp_wr_be32(pd + 8, w2);
-+	xrdp_wr_be32(pd + 12, w3);
-+
-+	/* BB destination table entry: which egress BB this PD is for. */
-+	xrdp_wr_be32(priv->core0 + RNR_BB_DEST_TBL, bb_id);
-+
-+	wmb();
-+
-+	/* PACKET_LENGTH is the trigger and must be the last write. */
-+	xrdp_wr_be32(pd + 4, w1_hdr | (len & 0x3fffu));
-+
-+	priv->tx_ingress++;
-+	writel(CPU_TX_THREAD_NUM, priv->global + GLOBAL_CPU_WAKEUP);
++ struct r12 *p=container_of(napi,struct r12,napi);
++ unsigned long flags;
++ int done=0;
++ if(!budget) return 0;
++ while(done<budget) {
++  struct sk_buff *skb=NULL;
++  void __iomem *pd;
++  u32 w,bn,len,off;
++  bool match=false,reclaim=false;
++  spin_lock_irqsave(&p->lock,flags);
++  pd=p->m[DATA]+0x800+16*p->slot;
++  w=ioread32be(pd+4);
++  if(!w) goto unlock_stop;
++  bn=ioread32be(pd)>>14;
++  off=(ioread32be(pd+8)>>6)&127;
++  len=(w>>2)&16383;
++  if(bn<NBN && !(w&BIT(16)) && len>=ETH_HLEN && len<=MAX_FRAME &&
++     !walk_rx_chain(p,bn,len,HEADROOM+off,true)) {
++   match=p->active_loop && p->pending && len==p->tx_len && !memcmp(p->rx_data,p->tx_data,len);
++   skb=netdev_alloc_skb_ip_align(p->nd,len);
++   if(skb) skb_put_data(skb,p->rx_data,len);
++   reclaim=true;
++  } else {
++   p->invalid++;
++   p->stats.rx_errors++;
++   /* Never pass an out-of-range, non-SBPM or unverified chain to FREE. */
++   reclaim=bn<NBN && !(w&BIT(16)) && !walk_rx_chain(p,bn,0,0,false);
++  }
++  writel(0,pd+12); writel(0,pd+8); writel(0,pd); wmb(); writel(0,pd+4);
++  if(readl(pd+4) || (reclaim && !release_chain(p,bn,true))) {
++   p->stats.rx_errors++;
++   dev_kfree_skb_any(skb);
++   skb=NULL;
++  }
++  p->slot=(p->slot+1)%NSLOT;
++  done++;
++  if(skb) {
++   p->stats.rx_packets++; p->stats.rx_bytes+=len;
++   p->matches+=match;
++  } else p->stats.rx_dropped++;
++  spin_unlock_irqrestore(&p->lock,flags);
++  if(skb) {skb->protocol=eth_type_trans(skb,p->nd); napi_gro_receive(napi,skb);}
++  continue;
++ unlock_stop:
++  spin_unlock_irqrestore(&p->lock,flags);
++  break;
++ }
++ spin_lock_irqsave(&p->lock,flags);
++ if(!p->failed && p->pending && (!p->active_loop || p->matches>p->stats.tx_packets) &&
++    readl(p->m[MIB]+0xa8)!=p->tx_mib && !(ioread32be(p->m[DATA]+0x54)&0x3fff)) {
++  p->stats.tx_packets++; p->stats.tx_bytes+=p->tx_len;
++  p->pending=false;
++  if(p->stats.tx_packets==16 || p->stats.tx_packets==256) {
++   u32 bac=readl(p->m[SB]+0x98);
++   netdev_info(p->nd,"checkpoint TX=%llu RX=%llu GL_BAC=%u free_bn=%u\n",
++               p->stats.tx_packets,p->stats.rx_packets,bac,bac<=NBN?NBN-bac:0);
++  }
++  if(READ_ONCE(p->running)) netif_wake_queue(p->nd);
++ } else if(!p->failed && p->pending && time_after_eq(jiffies,p->tx_deadline) &&
++           !(ioread32be(p->m[DATA]+0x54)&0x3fff)) {
++  /* Descriptor consumed; hardware owns BN reclamation even if the frame
++   * never reached the MAC/loopback. Never overwrite a live descriptor. */
++  p->stats.tx_errors++;
++  p->pending=false;
++  if(READ_ONCE(p->running)) netif_wake_queue(p->nd);
++ }
++ spin_unlock_irqrestore(&p->lock,flags);
++ if(done<budget) napi_complete_done(napi,done);
++ return done;
 +}
 +
-+/*
-+ * Read-only survey of the three BBH TX tables at both candidate Runner-core
-+ * bases.  A table that the Runner firmware initialised carries structured
-+ * values; one it never touched reads back as deadbeef / ff3ff3ff filler.
-+ * Nothing here is written, so this is safe on any boot.
-+ */
-+static void xrdp_tx_probe_rings(struct net_device *ndev)
++static enum hrtimer_restart tick(struct hrtimer *t)
 +{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+
-+	if (priv->rnr_a)
-+		xinfo(ndev,
-+			    "XRDP RNR 82d80000: pd@+50=%08x/%08x bb_dest@+dc=%08x egress@+180=%08x\n",
-+			    readl(priv->rnr_a + RNR_BBH_TX_PD_OFF + 0),
-+			    readl(priv->rnr_a + RNR_BBH_TX_PD_OFF + 4),
-+			    readl(priv->rnr_a + RNR_BB_DEST_OFF),
-+			    readl(priv->rnr_a + RNR_EGRESS_OFF));
-+	if (priv->rnr_b)
-+		xinfo(ndev,
-+			    "XRDP RNR 82d90000: pd@+50=%08x/%08x bb_dest@+dc=%08x egress@+180=%08x\n",
-+			    readl(priv->rnr_b + RNR_BBH_TX_PD_OFF + 0),
-+			    readl(priv->rnr_b + RNR_BBH_TX_PD_OFF + 4),
-+			    readl(priv->rnr_b + RNR_BB_DEST_OFF),
-+			    readl(priv->rnr_b + RNR_EGRESS_OFF));
-+	if (priv->core0)
-+		xinfo(ndev,
-+			    "XRDP RNR 82c00000: pd@+50=%08x/%08x bb_dest@+dc=%08x egress@+180=%08x\n",
-+			    readl(priv->core0 + RNR_BBH_TX_PD + 0),
-+			    readl(priv->core0 + RNR_BBH_TX_PD + 4),
-+			    readl(priv->core0 + RNR_BB_DEST_TBL),
-+			    readl(priv->core0 + RNR_EGRESS_CNT));
-+	xinfo(ndev,
-+		    "XRDP wakeup@82d00004 now=%08x (self-clearing command register)\n",
-+		    readl(priv->global + GLOBAL_CPU_WAKEUP));
++ struct r12 *p=container_of(t,struct r12,timer);
++ if(!READ_ONCE(p->running)) return HRTIMER_NORESTART;
++ napi_schedule(&p->napi);
++ hrtimer_forward_now(t,ns_to_ktime(READ_ONCE(p->pending)?250000:1000000));
++ return HRTIMER_RESTART;
 +}
 +
-+/*
-+ * Read-only view of the CFE TX machinery.  Every value here is a register or
-+ * SRAM word that the vendor tree documents, so this is safe to call at probe
-+ * and open time.
-+ */
-+static void xrdp_dump_tx_state(struct net_device *ndev)
++static void get_stats(struct net_device *nd, struct rtnl_link_stats64 *out)
 +{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+
-+	if (!priv->core2) {
-+		netdev_warn(ndev, "XRDP CFE-TX ring not mapped\n");
-+		return;
-+	}
-+
-+	xinfo(ndev,
-+		    "XRDP CFE-TX ring@82c40780 (be32): %08x %08x %08x %08x fifo@82c00800=%08x\n",
-+		    xrdp_rd_be32(priv->core2 + RNR_CFE_TX_PD + 0),
-+		    xrdp_rd_be32(priv->core2 + RNR_CFE_TX_PD + 4),
-+		    xrdp_rd_be32(priv->core2 + RNR_CFE_TX_PD + 8),
-+		    xrdp_rd_be32(priv->core2 + RNR_CFE_TX_PD + 12),
-+		    readl(priv->core0 + RNR_CFE_PD_FIFO));
-+
-+	if (priv->mib)
-+		xinfo(ndev,
-+			    "XRDP MIB TX GTPKT=0x%08x GTBYT=0x%08x GTPOK=0x%08x GTUC=0x%08x\n",
-+			    readl(priv->mib + UNIMAC_MIB_GTPKT),
-+			    readl(priv->mib + UNIMAC_MIB_GTBYT),
-+			    readl(priv->mib + UNIMAC_MIB_GTPOK),
-+			    readl(priv->mib + UNIMAC_MIB_GTUC));
++ struct r12 *p=netdev_priv(nd);
++ unsigned long flags;
++ spin_lock_irqsave(&p->lock,flags);
++ *out=p->stats;
++ spin_unlock_irqrestore(&p->lock,flags);
 +}
 +
-+/*
-+ * Publish one frame the way CFE does: frame bytes at core2+0x000, a 16-byte
-+ * big-endian PD at core2+0x780, then flip the PD FIFO index at core0+0x800.
-+ *
-+ * `len` is the on-the-wire length (already padded to 60); `data_len` is how
-+ * many bytes actually came from the skb, the rest is zero padding so a stale
-+ * CFE frame is never transmitted behind our payload.
-+ */
-+/* ---- staging-buffer big-endian field helpers (plain kernel memory) ---- */
-+static inline u16 xrdp_st_be16(const u8 *p)
++static void rx_diagnostics(struct r12 *p, bool baseline)
 +{
-+	return (u16)(((u16)p[0] << 8) | (u16)p[1]);
++ static const u16 offsets[]={0x108,0x10c,0x110,0x114,0x118,0x11c,0x124,0x12c};
++ void __iomem *m=p->m[MIB], *rx=p->m[RX], *d=p->m[DSP];
++ u32 gr=readl(m+0x28), gb=readl(m+0x2c), rfcs=readl(m+0x38), flr=readl(m+0x4c);
++ u32 input=readl(rx+0x100), errs[ARRAY_SIZE(offsets)], w[4]={0};
++ unsigned int i,j,valid=0,first=NSLOT;
++ for(i=0;i<ARRAY_SIZE(offsets);i++) errs[i]=readl(rx+offsets[i]);
++ if(baseline) {
++  p->gr0=gr; p->gb0=gb; p->rfcs0=rfcs; p->flr0=flr;
++ } else for(i=0;i<NSLOT;i++) {
++  void __iomem *pd=p->m[DATA]+0x800+i*16;
++  if(!ioread32be(pd+4)) continue;
++  valid++;
++  if(first!=NSLOT) continue;
++  first=i;
++  for(j=0;j<4;j++) w[j]=ioread32be(pd+4*j);
++ }
++ netdev_info(p->nd,"%s RX GRPKT=%u GRBYT=%u RFCS=%u FLR=%u BBH_INPKT=%u DISPCONG=%u RXERR=%u/%u/%u/%u/%u/%u/%u/%u qin=%u qout=%u drop=%u FIFO_valid=%u first=%u PD=%08x/%08x/%08x/%08x\n",
++             baseline?"baseline":"stop delta",baseline?gr:gr-p->gr0,baseline?gb:gb-p->gb0,
++             baseline?rfcs:rfcs-p->rfcs0,baseline?flr:flr-p->flr0,input,errs[5],
++             errs[0],errs[1],errs[2],errs[3],errs[4],errs[5],errs[6],errs[7],
++             readl(d+0x2008),readl(d+0x2004),readl(d+0x2710),valid,first,w[0],w[1],w[2],w[3]);
 +}
 +
-+static inline void xrdp_st_put_be16(u8 *p, u16 v)
++static int mdio_read(void __iomem *m, void __iomem *sel, unsigned int id, unsigned int reg)
 +{
-+	p[0] = (u8)(v >> 8);
-+	p[1] = (u8)(v & 0xffu);
++ u32 v;
++ if(readl(sel) || !(readl(m+4)&1) || (readl(m)&(BIT(29)|BIT(28)))) return -EBUSY;
++ writel(BIT(29)|(2U<<26)|(id<<21)|(reg<<16),m);
++ if(readl_poll_timeout(m,v,!(v&BIT(29)),5,2000)) return -ETIMEDOUT;
++ return v&BIT(28)?-EIO:v&0xffff;
 +}
 +
-+static inline u32 xrdp_st_be32(const u8 *p)
++static int log_copper_links(struct r12 *p)
 +{
-+	return ((u32)p[0] << 24) | ((u32)p[1] << 16) |
-+	       ((u32)p[2] << 8) | (u32)p[3];
++ struct net_device *nd=p->nd;
++ static const int rate[]={0,10,10,100,0,100,1000,1000};
++ void __iomem *m=ioremap(0xff802060,8), *sel=ioremap(0xff85a068,4);
++ unsigned int id;
++ int mode0=0;
++ if(!m || !sel) goto out;
++ for(id=1;id<=4;id++) {
++  int latched=mdio_read(m,sel,id,1), live,aux,mode;
++  live=latched<0?latched:mdio_read(m,sel,id,1);
++  aux=live<0?live:mdio_read(m,sel,id,0x19);
++  if(live<=0 || aux<0 || live==0xffff || aux==0xffff) {
++   if(p->phy_state[id-1]!=0) netdev_info(nd,"PHYAD=%u unavailable BMSR=%d AUXSTAT=%d\n",id,live,aux);
++   p->phy_state[id-1]=0;
++   continue;
++  }
++  mode=(aux>>8)&7;
++  if(p->phy_state[id-1]!=((u32)live<<16|aux))
++   netdev_info(nd,"PHYAD=%u BMSR=%04x/%04x AUXSTAT=%04x link=%u speed=%d duplex=%s\n",
++              id,latched,live,aux,!!(live&4),(live&4)?rate[mode]:0,
++              (live&4)&&rate[mode]?(mode==2||mode==5||mode==7?"full":"half"):"unknown");
++  p->phy_state[id-1]=(u32)live<<16|aux;
++  /* Until the board map is verified, retain the R13 p0 policy only. */
++  if(id==1 && (live&4) && (aux&4) && rate[mode]) mode0=mode;
++ }
++ out:
++ if(m) iounmap(m);
++ if(sel) iounmap(sel);
++ return mode0;
 +}
 +
-+static inline void xrdp_st_put_be32(u8 *p, u32 v)
++static void copper_poll(struct work_struct *work)
 +{
-+	p[0] = (u8)(v >> 24);
-+	p[1] = (u8)(v >> 16);
-+	p[2] = (u8)(v >> 8);
-+	p[3] = (u8)v;
++ struct r12 *p=container_of(to_delayed_work(work),struct r12,link_work);
++ unsigned long flags;
++ u32 old,cmd,speed;
++ int mode;
++ if(!READ_ONCE(p->running)) return;
++ mode=log_copper_links(p);
++ if(!READ_ONCE(p->running)) return;
++ if(!mode) netif_carrier_off(p->nd);
++ else {
++  speed=mode<=2?0:mode<=5?1:2;
++  spin_lock_irqsave(&p->lock,flags);
++  old=readl(p->m[MAC]+8);
++  cmd=(old&~(UMAC_CMD_SPEED|UMAC_CMD_HD))|FIELD_PREP(UMAC_CMD_SPEED,speed);
++  if(mode==1 || mode==3 || mode==6) cmd|=UMAC_CMD_HD;
++  if(cmd!=old && !p->pending) {writel(cmd,p->m[MAC]+8);old=readl(p->m[MAC]+8);}
++  if(old==cmd) netif_carrier_on(p->nd);
++  else netif_carrier_off(p->nd);
++  spin_unlock_irqrestore(&p->lock,flags);
++ }
++ schedule_delayed_work(&p->link_work,HZ);
 +}
 +
-+static inline void xrdp_st_rmw16(u8 *p, u16 keep, u16 orv)
++static int open_net(struct net_device *nd)
 +{
-+	xrdp_st_put_be16(p, (u16)((xrdp_st_be16(p) & keep) | orv));
++ struct r12 *p=netdev_priv(nd);
++ int rc;
++ unsigned long flags;
++ u32 cmd;
++ if(!p->hw_ready) {
++  rc=setup_hw(p);
++  if(rc) {
++   netdev_err(nd,"setup failed rc=%d restore bad=%u\n",rc,restore(p));
++   return rc;
++  }
++  /* Save the original command exactly once for module_exit. */
++  rc=setreg(p,p->m[MAC]+8,0x010000d8);
++  if(!rc) rc=setreg(p,p->m[MAC]+0x14,MAX_FRAME+ETH_FCS_LEN);
++  if(rc) {restore(p);return rc;}
++  p->hw_ready=true;
++  p->slot=0;
++ }
++ if(p->pending || p->failed) return -EIO;
++ p->active_loop=READ_ONCE(loopback);
++ cmd=0x010000db|(p->active_loop?BIT(15):0);
++ writel(cmd,p->m[MAC]+8);
++ if(readl(p->m[MAC]+8)!=cmd) {p->failed=true;return -EIO;}
++ p->bac0=readl(p->m[SB]+0x98);
++ p->hwtx0=readl(p->m[MIB]+0xa8);
++ spin_lock_irqsave(&p->lock,flags);
++ p->ack=0; p->invalid=0; p->matches=0; p->fault=0;
++ memset(&p->stats,0,sizeof(p->stats));
++ spin_unlock_irqrestore(&p->lock,flags);
++ rx_diagnostics(p,true);
++ napi_enable(&p->napi);
++ WRITE_ONCE(p->running,true);
++ hrtimer_start(&p->timer,ms_to_ktime(1),HRTIMER_MODE_REL);
++ if(p->active_loop) netif_carrier_on(nd);
++ else {
++  memset(p->phy_state,0xff,sizeof(p->phy_state));
++  schedule_delayed_work(&p->link_work,HZ);
++ }
++ netif_start_queue(nd);
++ netdev_info(nd,"opened loopback=%u wire-frame limit=%u FIFO_consumer=%u\n",p->active_loop,MAX_FRAME,p->slot);
++ return 0;
 +}
 +
-+static inline void xrdp_st_rmw32(u8 *p, u32 keep, u32 orv)
++static int stop_net(struct net_device *nd)
 +{
-+	xrdp_st_put_be32(p, (xrdp_st_be32(p) & keep) | orv);
++ struct r12 *p=netdev_priv(nd);
++ unsigned int i,bad;
++ u32 hwtx,bac;
++ WRITE_ONCE(p->running,false);
++ cancel_delayed_work_sync(&p->link_work);
++ netif_tx_disable(nd);
++ hrtimer_cancel(&p->timer);
++ /* Allow the last TX and any looped RX to complete before stopping the core. */
++ for(i=0;i<300;i++) {
++  napi_schedule(&p->napi);
++  usleep_range(1000,1500);
++  if(!READ_ONCE(p->pending)) break;
++ }
++ napi_disable(&p->napi);
++ netif_carrier_off(nd);
++ writel(0x010000d8,p->m[MAC]+8);
++ bad=readl(p->m[MAC]+8)!=0x010000d8;
++ if(bad) p->failed=true;
++ hwtx=readl(p->m[MIB]+0xa8)-p->hwtx0;
++ bac=readl(p->m[SB]+0x98);
++ rx_diagnostics(p,false);
++ netdev_info(nd,"stop TX=%llu RX=%llu matches=%u SA18_ACK=%u GTPKT_delta=%u invalid=%u pending=%u fault=%u MAC_disable_bad=%u GL_BAC=%u free_bn_before=%u free_bn_after=%u FIFO_consumer=%u\n",
++              p->stats.tx_packets,p->stats.rx_packets,p->matches,p->ack,hwtx,p->invalid,p->pending,p->fault,bad,bac,p->bac0<=NBN?NBN-p->bac0:0,bac<=NBN?NBN-bac:0,p->slot);
++ return 0;
 +}
 +
-+/*
-+ * v0.12.0 -- read every UNIMAC port's GTPKT into an array and print a full
-+ * per-port TX snapshot.  The v0.10 SWEEP HIT proved the Runner consumes the
-+ * descriptor (owned_cleared=1) yet port-0 GTPKT stayed at 0xd802.  Either the
-+ * frame went to another UNIMAC port, or a MIB error counter recorded a drop;
-+ * both answers are in this one read-only scan.
-+ */
-+static void xrdp_mib_read_ports(struct bcm6856_xrdp_priv *priv, u32 out[UNIMAC_MIB_PORT_COUNT])
++static void cb7_tx_timeout(struct net_device *nd, unsigned int queue)
 +{
-+	int p;
-+
-+	for (p = 0; p < UNIMAC_MIB_PORT_COUNT; p++)
-+		out[p] = priv->mib ?
-+			readl(priv->mib + p * UNIMAC_MIB_PORT_STRIDE + UNIMAC_MIB_GTPKT) : 0;
++ struct r12 *p=netdev_priv(nd);
++ if(READ_ONCE(p->running)) napi_schedule(&p->napi);
++ netdev_warn(nd,"XRDP TX watchdog queue %u; retaining hardware-owned descriptors\n",queue);
 +}
 +
-+static void xrdp_mib_scan_ports(struct net_device *ndev, const char *when,
-+				const u32 *before)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+	int p;
-+
-+	if (!priv->mib)
-+		return;
-+	for (p = 0; p < UNIMAC_MIB_PORT_COUNT; p++) {
-+		void __iomem *b = priv->mib + p * UNIMAC_MIB_PORT_STRIDE;
-+		u32 g = readl(b + UNIMAC_MIB_GTPKT);
-+		u32 cmd = priv->unimac_all ?
-+			readl(priv->unimac_all + p * UNIMAC_MIB_PORT_STRIDE + UMC_CMD_REG) : 0;
-+
-+		xinfo(ndev,
-+			    "XRDP v0.12 MIB[%s] p%d GTPKT=%08x(d+%d) GTPOK=%08x GTFCS=%08x GTBCA=%08x GTOVR=%08x UNIMAC_CMD=%08x(TX%d/RX%d)\n",
-+			    when, p, g, (int)(g - before[p]),
-+			    readl(b + UNIMAC_MIB_GTPOK), readl(b + UNIMAC_MIB_GTFCS),
-+			    readl(b + UNIMAC_MIB_GTBCA), readl(b + UNIMAC_MIB_GTOVR),
-+			    cmd, !!(cmd & UMC_CMD_TX_EN), !!(cmd & UMC_CMD_RX_EN));
-+	}
-+}
-+/* ---- v0.7.0: handshake doorbell and two-format probe helpers ---- */
-+static void xrdp_tx_publish_cfe(struct bcm6856_xrdp_priv *priv,
-+				const u8 *data, u32 data_len, u32 len);
-+
-+static inline u32 xrdp_mib_gtpkt(struct bcm6856_xrdp_priv *priv)
-+{
-+	return priv->mib ? readl(priv->mib + UNIMAC_MIB_GTPKT) : 0;
-+}
-+
-+/* Raw, un-swapped view of the eight 16-byte slots plus the handshake word. */
-+static void xrdp_tx_dump_raw_slots(struct net_device *ndev)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+	u32 hs;
-+	int i;
-+
-+	if (!priv->core2)
-+		return;
-+
-+	hs = priv->core0 ? readl(priv->core0 + RNR_CFE_PD_FIFO) : 0;
-+	xinfo(ndev,
-+		    "XRDP v0.7 RAW ring@82c40780 (readl only, no bswap): handshake@82c00800=%08x GTPKT=%08x\n",
-+		    hs, xrdp_mib_gtpkt(priv));
-+	for (i = 0; i < CFE_PD_SLOTS; i++) {
-+		void __iomem *pd = priv->core2 + RNR_CFE_TX_PD +
-+				   i * RNR_CFE_TX_PD_SZ;
-+
-+		xinfo(ndev, "XRDP v0.7 RAW slot%d: %08x %08x %08x %08x\n",
-+			    i, readl(pd + 0), readl(pd + 4),
-+			    readl(pd + 8), readl(pd + 12));
-+	}
-+}
-+
-+/*
-+ * Flip 0x82c00800 once per frame.  This is the CPU-TX doorbell: the Runner
-+ * consumes the descriptor when the handshake word changes, and CFE's own
-+ * sends leave 0x82d00004 reading zero throughout.
-+ */
-+static inline u32 xrdp_tx_handshake_read(struct bcm6856_xrdp_priv *priv)
-+{
-+	return priv->core0 ? readl(priv->core0 + RNR_CFE_PD_FIFO) : 0;
-+}
-+static void xrdp_tx_commit_hs(struct bcm6856_xrdp_priv *priv)
-+{
-+	u32 cur, nv;
-+
-+	if (!priv->core0)
-+		return;
-+
-+	cur = readl(priv->core0 + RNR_CFE_PD_FIFO);
-+	nv = (cur == CFE_HS_A) ? CFE_HS_B : CFE_HS_A;
-+	writel(nv, priv->core0 + RNR_CFE_PD_FIFO);
-+	wmb();
-+	priv->tx_hs_state = nv;
-+
-+	if (tx_fifo_toggle) {	/* legacy RNR_CFG_CPU_WAKEUP poke, opt-in */
-+		writel(CPU_WAKEUP_THREAD, priv->global + GLOBAL_CPU_WAKEUP);
-+		wmb();
-+	}
-+}
-+
-+/*
-+ * Format A: the layout tx_cmd4 reproduces from the live ring, written as
-+ * plain little-endian words.  The frame goes where CFE keeps it, at the
-+ * bottom of the same ring page (0x82c40000).
-+ */
-+static void xrdp_tx_publish_le(struct bcm6856_xrdp_priv *priv,
-+			       const u8 *data, u32 data_len, u32 len)
-+{
-+	u32 slot = priv->tx_slot_idx & (CFE_PD_SLOTS - 1);
-+	void __iomem *pd = priv->core2 + RNR_CFE_TX_PD +
-+			   slot * RNR_CFE_TX_PD_SZ;
-+	void __iomem *fb = priv->core2 + RNR_CFE_TX_FRAME;
-+	u32 w1;
-+
-+	if (!priv->core2)
-+		return;
-+
-+	if (len > CFE_PD4_LEN_MAX) {
-+		if (!priv->tx_cfe_dumped)
-+			netdev_warn(priv->ndev,
-+				    "XRDP v0.7 fmtA: %u bytes does not fit the 10-bit length field, clamped to %u\n",
-+				    len, (u32)CFE_PD4_LEN_MAX);
-+		len = CFE_PD4_LEN_MAX;
-+	}
-+	if (data_len > len)
-+		data_len = len;
-+
-+	if (data_len)
-+		memcpy_toio(fb, data, data_len);
-+	if (len > data_len)
-+		memset_io(fb + data_len, 0, len - data_len);
-+
-+	w1 = (len << 22) | (CFE_PD4_BN & 0x3ffffu);
-+
-+	writel(0,          pd + 0);
-+	writel(w1,         pd + 4);
-+	writel(CFE_PD4_W2, pd + 8);
-+	writel(CFE_PD4_BB, pd + 12);
-+	wmb();
-+	xrdp_tx_commit_hs(priv);
-+
-+	priv->tx_slot_idx = (slot + 1) & (CFE_PD_SLOTS - 1);
-+	priv->tx_ingress++;
-+}
-+
-+/*
-+ * v0.9.0 -- the zero-guess smoke test.
-+ *
-+ * CFE leaves eight fully-formed descriptors behind at 0x82c40780.  Slot 0
-+ * already holds a byte-perfect 46-byte frame, so the hardware can be asked
-+ * one question without encoding anything at all: poke the OWN bit and see if
-+ * GTPKT@0x82da80a8 moves.  That counter reproduced every single CFE frame
-+ * (55298 for a 27.8 MB Image, 923 for a 469 KB U-Boot), so it is the judge.
-+ *
-+ *   T1  writeb(0x80, slot0 + 0)   readl(w0) -> 00000080   OWN at byte 0 bit 7
-+ *   T2  writeb(0x80, slot0 + 3)   readl(w0) -> 80000000   OWN at byte 3 bit 7
-+ *   T3  T2 plus one flip of 0x82c00800
-+ *
-+ * The exact bytes found are restored between tests, so the ring is left the
-+ * way CFE left it.  Reading the four words after each poke also settles
-+ * whether the hardware writes the descriptor back (CFE's eight slots all read
-+ * w0 == 0 while their w1 differs, which is the writeback signature).
-+ */
-+/*
-+ * v0.10.0 -- the eight-slot OWN sweep.
-+ *
-+ * Every previous attempt poked slot 0 only, and GTPKT modulo 8 was never 0
-+ * across three separate boots (55298 % 8 = 2, 55297 % 8 = 1, 923 % 8 = 3).
-+ * If the Runner parks on its own read index and waits for that one slot to
-+ * become owned, then slot 0 was never going to be looked at.
-+ *
-+ * So: do not guess.  For each of the eight slots, OR the OWN candidate into
-+ * every one of the sixteen bytes in turn, wait, and watch the counter that has
-+ * never lied (UNIMAC GTPKT).  The exact bytes are restored after every poke,
-+ * and the whole ring is restored at the end, so this is non-destructive even
-+ * when nothing is found.
-+ *
-+ *   Pass 1  slot 0..7  x  byte 0..15  -> writeb(saved|0x80), 2 ms, read GTPKT
-+ *   Pass 2  same sweep, plus one flip of 0x82c00800 after each poke
-+ *   Pass 3  no hits: dump the Runner program counters and the whole
-+ *           0x82c40700..0x82c407ff cursor page so the next step is data-driven
-+ *
-+ * A hit is reported as:  XRDP v0.10 SWEEP HIT! pass=byteB slot=S ...
-+ * and it immediately locks tx_sweep_slot = (S + 1) & 7 and tx_own_byte = B.
-+ */
-+static void xrdp_tx_sweep_8slots(struct net_device *ndev)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+	void __iomem *base = priv->core2 + RNR_CFE_TX_PD;
-+	u8 save[8][16];
-+	u32 g0, g1, s, b, i;
-+	int hits = 0;
-+
-+	if (!priv->core2 || !priv->mib)
-+		return;
-+
-+	for (s = 0; s < CFE_PD_SLOTS; s++)
-+		for (i = 0; i < 16; i++)
-+			save[s][i] = readb(base + s * RNR_CFE_TX_PD_SZ + i);
-+
-+	xinfo(ndev,
-+		    "XRDP v0.10 SWEEP: %u slots, GTPKT base=%08x handshake@82c00800=%08x\n",
-+		    CFE_PD_SLOTS, xrdp_mib_gtpkt(priv), xrdp_tx_handshake_read(priv));
-+	for (s = 0; s < CFE_PD_SLOTS; s++)
-+		xinfo(ndev,
-+			    "XRDP v0.10 SWEEP slot%u: %08x %08x %08x %08x\n", s,
-+			    readl(base + s * RNR_CFE_TX_PD_SZ + 0),
-+			    readl(base + s * RNR_CFE_TX_PD_SZ + 4),
-+			    readl(base + s * RNR_CFE_TX_PD_SZ + 8),
-+			    readl(base + s * RNR_CFE_TX_PD_SZ + 12));
-+
-+	/* ---------------- Pass 1: byte sweep, no doorbell ---------------- */
-+	for (s = 0; s < CFE_PD_SLOTS && !hits; s++) {
-+		for (b = 0; b < 16; b++) {
-+			void __iomem *p = base + s * RNR_CFE_TX_PD_SZ + b;
-+			u8 old = save[s][b];
-+
-+			g0 = xrdp_mib_gtpkt(priv);
-+			writeb((u8)(old | 0x80), p);
-+			wmb();
-+			mdelay(2);
-+			g1 = xrdp_mib_gtpkt(priv);
-+			if (g1 != g0 || !(readb(p) & 0x80)) {
-+				xinfo(ndev,
-+					    "XRDP v0.10 SWEEP HIT! pass=byte%u slot=%u gtpkt_delta=%u w0=%08x owned_cleared=%d\n",
-+					    b, s, g1 - g0,
-+					    readl(base + s * RNR_CFE_TX_PD_SZ),
-+					    !(readb(p) & 0x80));
-+				hits = 1;
-+			}
-+			writeb(old, p);
-+			wmb();
-+			if (hits) {
-+				priv->tx_sweep_slot = (s32)((s + 1) & (CFE_PD_SLOTS - 1));
-+				priv->tx_own_byte = b;
-+				break;
-+			}
-+		}
-+	}
-+	if (hits)
-+		goto report_done;
-+
-+	/* ---------------- Pass 2: same sweep + handshake flip ---------------- */
-+	for (s = 0; s < CFE_PD_SLOTS && !hits; s++) {
-+		for (b = 0; b < 16; b++) {
-+			void __iomem *p = base + s * RNR_CFE_TX_PD_SZ + b;
-+			u8 old = save[s][b];
-+
-+			g0 = xrdp_mib_gtpkt(priv);
-+			writeb((u8)(old | 0x80), p);
-+			wmb();
-+			xrdp_tx_commit_hs(priv);
-+			mdelay(2);
-+			g1 = xrdp_mib_gtpkt(priv);
-+			if (g1 != g0 || !(readb(p) & 0x80)) {
-+				xinfo(ndev,
-+					    "XRDP v0.10 SWEEP HIT! pass=byte%u+hs slot=%u gtpkt_delta=%u w0=%08x owned_cleared=%d\n",
-+					    b, s, g1 - g0,
-+					    readl(base + s * RNR_CFE_TX_PD_SZ),
-+					    !(readb(p) & 0x80));
-+				hits = 1;
-+			}
-+			writeb(old, p);
-+			wmb();
-+			if (hits) {
-+				priv->tx_sweep_slot = (s32)((s + 1) & (CFE_PD_SLOTS - 1));
-+				priv->tx_own_byte = b;
-+				break;
-+			}
-+		}
-+	}
-+	if (hits)
-+		goto report_done;
-+
-+	/* ---------------- Pass 3: no hit, publish the evidence ---------------- */
-+	netdev_warn(ndev,
-+		    "XRDP v0.10 SWEEP: no OWN position moved GTPKT on any of the %u slots; the CPU-TX thread is not polling this ring\n",
-+		    CFE_PD_SLOTS);
-+	xinfo(ndev,
-+		    "XRDP v0.10 SWEEP PC: global@82d00000+5c=%08x core0@82c00000+5c=%08x core2@82c40000+5c=%08x candA@82d80000+5c=%08x candB@82d90000+5c=%08x\n",
-+		    priv->global ? readl(priv->global + RNR_PC_STS) : 0,
-+		    readl(priv->core0 + RNR_PC_STS),
-+		    readl(priv->core2 + RNR_PC_STS),
-+		    priv->rnr_a ? readl(priv->rnr_a + RNR_PC_STS) : 0,
-+		    priv->rnr_b ? readl(priv->rnr_b + RNR_PC_STS) : 0);
-+	for (s = 0; s < 4; s++)
-+		xinfo(ndev,
-+			    "XRDP v0.10 SWEEP cursor %03x: %08x %08x %08x %08x\n",
-+			    0x700 + s * 16,
-+			    readl(priv->core2 + 0x700 + s * 16 + 0),
-+			    readl(priv->core2 + 0x700 + s * 16 + 4),
-+			    readl(priv->core2 + 0x700 + s * 16 + 8),
-+			    readl(priv->core2 + 0x700 + s * 16 + 12));
-+	xinfo(ndev,
-+		    "XRDP v0.10 SWEEP wakeup@82d00004=%08x bb_dest@82c000dc=%08x egress@82c00180=%08x\n",
-+		    priv->global ? readl(priv->global + GLOBAL_CPU_WAKEUP) : 0,
-+		    readl(priv->core0 + RNR_BB_DEST_TBL),
-+		    readb(priv->core0 + RNR_EGRESS_CNT));
-+
-+report_done:
-+	for (s = 0; s < CFE_PD_SLOTS; s++)
-+		for (i = 0; i < 16; i++)
-+			writeb(save[s][i], base + s * RNR_CFE_TX_PD_SZ + i);
-+	wmb();
-+	xinfo(ndev,
-+		    "XRDP v0.10 SWEEP: ring restored, hits=%d sweep_slot=%d own_byte=%u GTPKT=%08x\n",
-+		    hits, priv->tx_sweep_slot, priv->tx_own_byte,
-+		    xrdp_mib_gtpkt(priv));
-+}
-+
-+/*
-+ * The two-format autoprobe.  One frame per format, GTPKT read after each,
-+ * the format that moved the counter is locked for the rest of the session.
-+ */
-+/*
-+ * v0.10.0 -- one frame, four combinations, the counter decides.
-+ *
-+ *   A  coherent buffer, measured OWN byte
-+ *   B  CFE low window (0x10600 + slot*0x840), measured OWN byte
-+ *
-+ * Whatever moves UNIMAC GTPKT is locked.  If nothing moves, the driver keeps
-+ * working with the best guess and says so once, loudly.
-+ */
-+/*
-+ * v0.12.0 -- one legal 60-byte ARP broadcast frame, four measurements, and a
-+ * full-port MIB answer.  The probe no longer forwards the caller's skb; a
-+ * byte-exact ARP request (broadcast dst, our MAC, EtherType 0x0806) removes
-+ * "the test frame was garbage" from the list of explanations for delta=0.
-+ */
-+static void xrdp_tx_autoprobe(struct bcm6856_xrdp_priv *priv,
-+			      const u8 *data, u32 data_len, u32 len)
-+{
-+	struct net_device *ndev = priv->ndev;
-+	static const u8 arp_bcast[60] = {
-+		/* Ethernet: broadcast dst, our stable src, ARP */
-+		0xff,0xff,0xff,0xff,0xff,0xff,
-+		0xc4,0xa1,0x51,0x0f,0x16,0xd2,
-+		0x08,0x06,
-+		/* ARP: request / IPv4 / 6 / 4 / opcode=1 */
-+		0x00,0x01, 0x08,0x00, 0x06,0x04, 0x00,0x01,
-+		0xc4,0xa1,0x51,0x0f,0x16,0xd2, 0xc0,0xa8,0x01,0x01,
-+		0x00,0x00,0x00,0x00,0x00,0x00, 0xc0,0xa8,0x01,0x02,
-+		/* pad to ETH_ZLEN (60) */
-+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0
-+	};
-+	u32 before[UNIMAC_MIB_PORT_COUNT], after[UNIMAC_MIB_PORT_COUNT];
-+	u32 slot;
-+	void __iomem *ppd;
-+
-+	if (!priv->tx_buf || !priv->core2) {
-+		netdev_warn(ndev, "XRDP v0.14 PROBE: no TX buffer, nothing to probe\n");
-+		priv->tx_fmt = 1;
-+		return;
-+	}
-+
-+	/* Use the deterministic ARP frame, never the caller's payload. */
-+	data = arp_bcast;
-+	data_len = 60;
-+	len = 60;
-+
-+	if (priv->tx_sweep_slot >= 0)
-+		priv->tx_slot_idx = (u32)priv->tx_sweep_slot;
-+
-+	/* ---- A: coherent buffer, cycle CFE pd+0 control candidates ---- */
-+	{
-+static const unsigned int cands[6] = {
-+			/* port0..4: be16((0x30+port)<<6); port5: le16 sanity */
-+			0x000cu, 0x400cu, 0x800cu, 0xc00cu, 0x000du, 0x0c00u
-+		};
-+		int c;
-+
-+		priv->tx_phys_override = 0;
-+		priv->tx_fmt = 2;
-+		for (c = 0; c < 6; c++) {
-+			tx_w0_ctrl = cands[c];
-+			priv->tx_w0_cand = c;
-+			slot = priv->tx_slot_idx & (CFE_PD_SLOTS - 1);
-+			xrdp_mib_read_ports(priv, before);
-+			xinfo(ndev,
-+				    "XRDP v0.14 PROBE A: cand=%d ctrl=%04x slot=%u frame=%08x len=60 ARP-bcast own_byte=%u\n",
-+				    c, tx_w0_ctrl, slot, (u32)priv->tx_buf_phys,
-+				    priv->tx_own_byte);
-+			xrdp_tx_publish_cfe(priv, data, data_len, len);
-+			mdelay(2);
-+			ppd = priv->core2 + RNR_CFE_TX_PD + slot * RNR_CFE_TX_PD_SZ;
-+			priv->tx_probe_a_w0 = readl(ppd);
-+			xinfo(ndev,
-+"XRDP v0.14 PROBE A post: cand=%d ctrl=%04x w0_pre=%08x bytes=%02x%02x%02x%02x owned_cleared=%d GTPKT=%08x\n",
-+				    c, tx_w0_ctrl, readl(ppd + 0),
-+				    readb(ppd + 0), readb(ppd + 1), readb(ppd + 2), readb(ppd + 3),
-+				    !(readb(ppd + (priv->tx_own_byte & 3)) & 0x80),
-+				    xrdp_mib_gtpkt(priv));
-+			xrdp_mib_read_ports(priv, after);
-+			xrdp_mib_scan_ports(ndev, "PROBE-A", before);
-+			if (after[0] != before[0]) {
-+				xinfo(ndev,
-+					    "XRDP v0.14 PROBE: LOCKED format A (coherent, ctrl=%04x, own_byte=%u)\n",
-+					    tx_w0_ctrl, priv->tx_own_byte);
-+				goto done;
-+			}
-+		}
-+	}
-+
-+	/* ---- B: CFE's own low window -- only when the mapping is real ---- */
-+	if (priv->tx_low_ok && priv->cfe_tx && !IS_ERR(priv->cfe_tx)) {
-+		priv->tx_phys_override = 1;
-+		slot = priv->tx_slot_idx & (CFE_PD_SLOTS - 1);
-+		xrdp_mib_read_ports(priv, before);
-+		xinfo(ndev,
-+			    "XRDP v0.14 PROBE B start: slot=%u frame=%08x len=60 ARP-bcast\n",
-+			    slot, (u32)(CFE_TX_BUF_BASE + slot * CFE_TX_BUF_STRIDE));
-+		xrdp_tx_publish_cfe(priv, data, data_len, len);
-+		mdelay(2);
-+		xrdp_mib_read_ports(priv, after);
-+		xrdp_mib_scan_ports(ndev, "PROBE-B", before);
-+		if (after[0] != before[0]) {
-+			xinfo(ndev, "XRDP v0.14 PROBE: LOCKED format B (CFE low window, own_byte=%u)\n",
-+				    priv->tx_own_byte);
-+			goto done;
-+		}
-+	} else {
-+		netdev_warn(ndev,
-+			    "XRDP v0.14 PROBE B skipped: CFE low window not mapped (0x26fa panic fixed)\n");
-+	}
-+
-+	netdev_warn(ndev,
-+		    "XRDP v0.14 PROBE: no UNIMAC port moved GTPKT on either frame (p0 stuck at %08x); see per-port MIB above\n",
-+		    after[0]);
-+
-+done:
-+	xinfo(ndev,
-+		    "XRDP v0.14 PROBE result: tx_fmt=%d slot=%u own_byte=%u low=%u A_w0=%08x GTPKT=%08x\n",
-+		    priv->tx_fmt, priv->tx_slot_idx, priv->tx_own_byte,
-+		    priv->tx_phys_override, priv->tx_probe_a_w0, xrdp_mib_gtpkt(priv));
-+	xrdp_tx_dump_raw_slots(ndev);
-+}
-+
-+/*
-+ * Publish one frame exactly the way CFE's cpu_tx_send() does.
-+ *
-+ * `data`/`data_len` are the real frame bytes; `len` is the on-the-wire
-+ * length already padded to ETH_ZLEN.  The frame goes into a DMA-coherent
-+ * buffer whose PHYSICAL address is what the descriptor points at -- that is
-+ * the whole of the v0.6 fix.
-+ */
-+static void xrdp_tx_publish_cfe(struct bcm6856_xrdp_priv *priv,
-+				const u8 *data, u32 data_len, u32 len)
-+{
-+	struct net_device *ndev = priv->ndev;
-+	u32 slot = priv->tx_slot_idx & (CFE_PD_SLOTS - 1);
-+	void __iomem *pd = priv->core2 + RNR_CFE_TX_PD + slot * RNR_CFE_TX_PD_SZ;
-+	u32 phys, w0, w1, i;
-+	u8 own = 0x80;
-+	u8 *frame;
-+
-+	if (!priv->tx_buf || !priv->core2)
-+		return;
-+	if (len > TX_MAX_LEN)
-+		len = TX_MAX_LEN;
-+	if (len < TX_MIN_LEN)
-+		len = TX_MIN_LEN;	/* v0.16: always >= 60 B */
-+	if (data_len > len)
-+		data_len = len;
-+
-+	/*
-+	 * Two places the frame can live:
-+	 *
-+	 *   default         our own coherent buffer (any DDR address; the
-+	 *                   40-bit split in the descriptor is lossless, so this
-+	 *                   works as long as the Runner can reach the region)
-+	 *   phys_override   CFE's own low window, 0x10600 + slot * 0x840 -- the
-+	 *                   exact buffers CFE used, which the Runner is known
-+	 *                   to have DMA'd from 55298 times
-+	 *
-+	 * v0.10 measures both instead of arguing about which one is reachable.
-+	 */
-+	/*
-+	 * v0.12.0 -- the 0x26fa panic fix.
-+	 *
-+	 * devm_memremap() returns ERR_PTR(-ENOMEM) on failure, NOT NULL.  v0.10
-+	 * stored that cookie in cfe_tx and its `if (!priv->cfe_tx)` test let it
-+	 * through; PROBE B then did memcpy_toio(ERR_PTR + 0x1006, ..) which the
-+	 * MMU reported as a write to virtual 0x00000000000026fa.  Three guards:
-+	 *   (1) cfe_tx must be a real, non-NULL, non-ERR_PTR mapping;
-+	 *   (2) the frame offset must lie inside the mapped window;
-+	 *   (3) otherwise fall back to the coherent buffer and NEVER touch low.
-+	 */
-+	if (priv->tx_phys_override && priv->tx_low_ok &&
-+	    priv->cfe_tx && !IS_ERR(priv->cfe_tx)) {
-+		phys = CFE_TX_BUF_BASE + slot * CFE_TX_BUF_STRIDE;
-+		if (phys >= CFE_TX_WINDOW_PHYS &&
-+		    (phys - CFE_TX_WINDOW_PHYS) + len <= CFE_TX_WINDOW_SIZE) {
-+			frame = (u8 *)priv->cfe_tx + (phys - CFE_TX_WINDOW_PHYS);
-+			memcpy_toio((void __iomem *)frame, data, data_len);
-+			if (len > data_len)
-+				memset_io((void __iomem *)frame + data_len, 0, len - data_len);
-+			wmb();
-+			goto low_ok;
-+		}
-+		if (ndev && !priv->tx_cfe_dumped)
-+			netdev_warn(ndev,
-+				    "XRDP v0.12: low frame %08x outside window; using coherent buffer\n",
-+				    phys);
-+	}
-+	/* v0.16: per-slot DMA-coherent buffer (8 x 2048 B): a burst can no
-+	 * longer overwrite a frame the Runner has not DMAd yet. */
-+	phys = (u32)(priv->tx_buf_phys + slot * CFE_TX_BUF_SZ);
-+	if (!priv->tx_buf)
-+		return;
-+	frame = (u8 *)priv->tx_buf + slot * CFE_TX_BUF_SZ;
-+	memset(frame, 0, len);
-+	memcpy(frame, data, data_len);
-+	dma_wmb();
-+low_ok:
-+
-+	/*
-+	 * The four words, LOGICAL, exactly as cpu_tx_send() ends up with them:
-+	 *
-+	 *   w1 = (phys & 0x3ffff) << 14 | len       0x1046f40
-+	 *   w0 = (phys >> 18) & 0x3fffff            0x1046f98
-+	 *   w2 = 0x14001000                         0x1046dc4 / 0x1046ea8
-+	 *   w3 = 0x20000000                         0x1046ef4 / 0x1047030
-+	 *
-+	 * The BB selector cpu_tx_send() writes into b[0..1] first
-+	 * ((0x30+port)<<6) lands in bits[31:16] and is then erased by the
-+	 * `& ~0x3fffff` of the address step, so it never survives.
-+	 *
-+	 * OWN is not assumed: v0.10 takes the byte position the sweep measured
-+	 * (0 -> w0 bit31, 3 -> w0 bit7) and applies it as a single byte poke, so
-+	 * the ring is handed over exactly the way the hardware asked for it.
-+	 */
-+	w1 = ((phys & 0x3ffffu) << 14) | (len & CFE_PD_LEN_MAX);
-+	w0 = (phys >> 18) & CFE_PD_ADDR_HI_MASK;
-+
-+	xrdp_wr_be32(pd + 12, CFE_PD_W3_CONST);
-+	xrdp_wr_be32(pd + 8, CFE_PD_W2_CONST);
-+	xrdp_wr_be32(pd + 4, w1);
-+	/* v0.14: be32 address first, then CFE strh rev16(temp16) into pd+0..1. */
-+	xrdp_wr_be32(pd + 0, w0);
-+	if (tx_w0_ctrl) {
-+		writew((u16)tx_w0_ctrl, pd + 0);/* ctrl is the LE16 memory image */
-+		wmb();
-+	}
-+	wmb();
-+	/* v0.16: never hand over a slot the Runner still owns. */
-+	{
-+		unsigned int _own_off = priv->tx_own_byte & 3u;
-+		int _spin = 0;
-+		while ((readb(pd + _own_off) & own) && _spin++ < 1000)
-+			udelay(1);
-+		dma_wmb();
-+		if ((readb(pd + _own_off) & own) && ndev && !priv->tx_own_stuck) {
-+			priv->tx_own_stuck = true;
-+			netdev_warn(ndev,
-+				    "XRDP v0.16 slot %u OWN still set after %d us; publishing anyway\n",
-+				    slot, _spin);
-+		}
-+	}
-+	if (!priv->tx_cfe_dumped && ndev)
-+		xinfo(ndev,
-+			    "XRDP v0.14 w0_written: ctrl=%04x pre=%08x bytes=%02x%02x%02x%02x\n",
-+			    tx_w0_ctrl, readl(pd + 0),
-+			    readb(pd + 0), readb(pd + 1), readb(pd + 2), readb(pd + 3));
-+
-+	writeb((u8)(readb(pd + (priv->tx_own_byte & 3u)) | own),
-+	       pd + (priv->tx_own_byte & 3u));
-+	wmb();
-+
-+	for (i = 0; i < 4; i++)
-+		priv->tx_dump_b[i] = readl(pd + i * 4);
-+
-+	priv->tx_slot_idx = (slot + 1) & (CFE_PD_SLOTS - 1);
-+	priv->tx_ingress++;
-+
-+	if (!priv->tx_cfe_dumped && ndev) {
-+		priv->tx_cfe_dumped = true;
-+		xinfo(ndev,
-+			    "XRDP v0.14 CFE-TX: slot=%u len=%u data=%u frame=%08x w0=%08x w1=%08x ctrl=%04x own_byte=%u low=%u\n",
-+			    slot, len, data_len, phys, w0, w1, tx_w0_ctrl,
-+			    priv->tx_own_byte, priv->tx_phys_override);
-+		xinfo(ndev,
-+			    "XRDP v0.10 CFE-TX pd readl=%08x/%08x/%08x/%08x GTPKT=%08x\n",
-+			    priv->tx_dump_b[0], priv->tx_dump_b[1],
-+			    priv->tx_dump_b[2], priv->tx_dump_b[3],
-+			    xrdp_mib_gtpkt(priv));
-+	}
-+}
-+
-+
-+/*
-+ * v0.5.3 (Milestone 2K) -- the two read-only dumps that close the last gap.
-+ *
-+ * Milestone 2J proved from vendor source that the doorbell is one 32-bit
-+ * store of 1 to RNR_REGS_ADDR_CORE0 + 0x4 (0x82d00004).  Run #29 proved the
-+ * store lands and is never consumed.  What is still unknown is which of the
-+ * two possible causes it is:
-+ *
-+ *   (a) the Runner core is parked, so nothing will ever read that register;
-+ *   (b) the Runner runs (RX descriptors keep arriving at 0x82c00800) but the
-+ *       CPU-TX thread polls a ring cursor stored somewhere we do not write.
-+ *
-+ * Both are answerable without writing a single byte:
-+ *
-+ *   RNR_REGS 0x82d00000..0x82d0003c
-+ *       +0x00 GLOBAL_CTRL, +0x04 the wakeup command, +0x5c PC_STS.
-+ *       bcmbca_xrdp_rnr_recover.c:36-38 uses exactly these three offsets.
-+ *       PC_STS moving between two samples means (b), not (a).
-+ *
-+ *   RNR core2 0x82c40700..0x82c40840
-+ *       The CFE PD ring is 4 x 16 bytes at 0x82c40780, so any cursor the
-+ *       Runner polls has to sit in this page.  Dumping the 0xc0 bytes before
-+ *       the ring and the 0xc0 after it shows the cursor, and also settles
-+ *       what 0x82c00800 really is: the rdpa layout calls it
-+ *       RDD_SRAM_PD_FIFO_PTR(0) (the CPU-RX descriptor FIFO), while the CFE
-+ *       layout toggles it once per transmitted frame.
-+ */
-+static void xrdp_rnr_global_dump(struct net_device *ndev, const char *when)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+	u32 w[16];
-+	int i;
-+
-+	if (!priv->global)
-+		return;
-+
-+	for (i = 0; i < 16; i++)
-+		w[i] = readl(priv->global + i * 4);
-+
-+	xinfo(ndev,
-+		    "XRDP RNR-REG[%s] 00=%08x 04=%08x 08=%08x 0c=%08x 10=%08x 14=%08x 18=%08x 1c=%08x\n",
-+		    when, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
-+	xinfo(ndev,
-+		    "XRDP RNR-REG[%s] 20=%08x 24=%08x 28=%08x 2c=%08x 30=%08x 34=%08x 38=%08x 3c=%08x\n",
-+		    when, w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
-+	xinfo(ndev, "XRDP RNR-REG[%s] GLOBAL_CTRL=%08x PC_STS@5c=%08x\n",
-+		    when, w[0], readl(priv->global + RNR_PC_STS));
-+}
-+
-+static void xrdp_core2_scan(struct net_device *ndev)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+	u32 a, b, c, d;
-+	int off;
-+
-+	if (!priv->core2)
-+		return;
-+
-+	/* 0x700..0x7bf: the 192 bytes immediately before the ring.  Only
-+	 * non-zero groups are printed, so a clean page stays quiet. */
-+	for (off = 0x700; off < 0x7c0; off += 16) {
-+		a = readl(priv->core2 + off + 0);
-+		b = readl(priv->core2 + off + 4);
-+		c = readl(priv->core2 + off + 8);
-+		d = readl(priv->core2 + off + 12);
-+		if (!a && !b && !c && !d)
-+			continue;
-+		xinfo(ndev, "XRDP core2 +%03x: %08x %08x %08x %08x\n",
-+			    off, a, b, c, d);
-+	}
-+
-+	/* 0x7c0..0x83f: the four PD slots and the 192 bytes after them,
-+	 * always printed -- this is where a TX cursor has to live. */
-+	for (off = 0x7c0; off < 0x840; off += 16) {
-+		a = readl(priv->core2 + off + 0);
-+		b = readl(priv->core2 + off + 4);
-+		c = readl(priv->core2 + off + 8);
-+		d = readl(priv->core2 + off + 12);
-+		xinfo(ndev, "XRDP core2 +%03x: %08x %08x %08x %08x%s\n",
-+			    off, a, b, c, d,
-+			    (off == RNR_CFE_TX_PD) ? "  <- CFE PD slot 0" :
-+			    (off == RNR_CFE_TX_PD + RNR_CFE_TX_PD_SZ) ?
-+			    "  <- CFE PD slot 1" :
-+			    (off == RNR_CFE_PD_FIFO) ?
-+			    "  <- 0x82c00800 (RX PD FIFO / CFE handshake)" : "");
-+	}
-+}
-+
-+/* ---- net_device ops ---- */
-+static int bcm6856_xrdp_open(struct net_device *ndev)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+
-+	netif_start_queue(ndev);
-+	napi_enable(&priv->napi);
-+	/*
-+	 * Cold-boot hardening: the diagnostic register dumps below touch Runner
-+	 * global/Core2 registers (e.g. RNR_PC_STS @0x5c) that are not mapped /
-+	 * clock-enabled yet when the squashfs cold-boot path brings eth0 up from
-+	 * preinit.  Reading them there raises a synchronous external abort and
-+	 * panics the kernel.  These dumps are purely diagnostic (read-only
-+	 * snapshots), never required for the data path, so gate them behind
-+	 * xrdp_debug (default off).  A warm RAM initramfs boot can still enable
-+	 * them with xrdp_debug=1 for lab diagnosis.
-+	 */
-+	if (unlikely(xrdp_debug)) {
-+		xrdp_dump_state(ndev);
-+		xrdp_dump_tx_state(ndev);
-+		xrdp_tx_probe_rings(ndev);
-+		xrdp_rnr_global_dump(ndev, "open");
-+		xrdp_core2_scan(ndev);
-+		xrdp_tx_dump_raw_slots(ndev);
-+		xrdp_tx_sweep_8slots(ndev);
-+		priv->rnr_pc_first = priv->global ?
-+			readl(priv->global + RNR_PC_STS) : 0;
-+	}
-+	bcm6856_xrdp_rx_scan(ndev);
-+	priv->rx_dumped = false;
-+	/* Cold-boot hardening: core0+0x180 / MIB are XRDP register reads used
-+	 * only for debug snapshots.  On the squashfs cold-boot path these
-+	 * windows are not mapped yet (synchronous external abort at
-+	 * open+0x2b0, confirmed by disassembly), so gate them too. */
-+	if (unlikely(xrdp_debug)) {
-+		priv->tx_last_egress = readb(priv->core0 + RNR_EGRESS_CNT);
-+		priv->tx_cfe_gtpkt = priv->mib ?
-+			readl(priv->mib + UNIMAC_MIB_GTPKT) : 0;
-+	}
-+	hrtimer_start(&priv->rx_hrtimer, ns_to_ktime(1000000LL), HRTIMER_MODE_REL);
-+	netdev_info(ndev, "XRDP eth0 opened (%s, BE descriptors, SBPM TX, xrdp_debug=%d)\n",
-+		    DRV_VERSION, xrdp_debug);
-+	return 0;
-+}
-+
-+static int bcm6856_xrdp_stop(struct net_device *ndev)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+
-+	hrtimer_cancel(&priv->rx_hrtimer);
-+	del_timer(&priv->rx_timer);
-+	napi_disable(&priv->napi);
-+	netif_stop_queue(ndev);
-+	return 0;
-+}
-+
-+static netdev_tx_t bcm6856_xrdp_xmit(struct sk_buff *skb,
-+				     struct net_device *ndev)
-+{
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+	u16 bn0 = SBPM_INVALID_BN, bn1 = SBPM_INVALID_BN;
-+	u8 bns_num = 0;
-+	u32 len = skb->len;
-+	int rc;
-+
-+	if (!priv->core0_alive) {
-+		/* v1.0.9-cb5: the XRDP block was never confirmed powered. */
-+		dev_kfree_skb(skb);
-+		ndev->stats.tx_dropped++;
-+		return NETDEV_TX_OK;
-+	}
-+	if (len > TX_MAX_LEN) {
-+		dev_kfree_skb(skb);
-+		ndev->stats.tx_dropped++;
-+		return NETDEV_TX_OK;
-+	}
-+	if (len < TX_MIN_LEN)
-+		len = TX_MIN_LEN;	/* ETH_ZLEN pad, vendor behaviour */
-+
-+	/* v1.0.8: SBPM alloc moved into the tx_gen45_ring branch below.
-+	 * CFE-TX publishes a coherent-buffer PA and needs NO SBPM BN --
-+	 * allocating here leaked ~514 BNs and froze the shared TX/RX pool. */
-+	/* v1.0.9-cb5: deliberately no core0 read here.  The egress
-+	 * counter only feeds debug prints, and this read was the exact
-+	 * instruction that aborted (xmit+0x50). */
-+
-+	/*
-+	 * v0.7.0: on the first frame, let the hardware decide which descriptor
-+	 * format it accepts.  Two frames go out; the winner is whichever moved
-+	 * UNIMAC GTPKT, and it is locked for the rest of the session.
-+	 */
-+	if (!tx_gen45_ring && !priv->tx_probe_done) {
-+		priv->tx_probe_done = true;
-+		xrdp_tx_autoprobe(priv, skb->data, skb->len, len);
-+		ndev->stats.tx_packets++;
-+		ndev->stats.tx_bytes += len;
-+		dev_kfree_skb(skb);
-+		return NETDEV_TX_OK;
-+	}
-+
-+	/* v0.15: diagnose the first 5 regular TX packets. */
-+	if (!tx_gen45_ring && priv->tx_fmt == 2 && priv->tx_xmit_dbg < 10) {
-+		priv->tx_xmit_dbg++;
-+		{
-+			u16 et = (skb->len >= 14) ?
-+				((u16)skb->data[12] << 8 | skb->data[13]) : 0;
-+			xinfo(ndev,
-+				    "XRDP v0.18.1 TX#%d len=%u ethertype=%04x dst=%pM GTPKT=%08x GTBYT=%08x GTUC=%08x GTBCA=%08x GRPKT=%08x w0ctrl=%04x slot=%u\n",
-+				    priv->tx_xmit_dbg, skb->len, et, skb->data,
-+				    xrdp_mib_gtpkt(priv),
-+				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTBYT) : 0,
-+				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTUC) : 0,
-+				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTBCA) : 0,
-+				    priv->mib ? readl(priv->mib + 0x28) : 0, tx_w0_ctrl,
-+				    priv->tx_slot_idx & (CFE_PD_SLOTS - 1));
-+		}
-+	}
-+
-+	if (tx_gen45_ring) {
-+		/* GEN45 is the only format that transmits via SBPM BNs. */
-+		rc = sbpm_alloc_list(priv, skb->data, len, &bn0, &bn1, &bns_num);
-+		if (rc) {
-+			dev_kfree_skb(skb);
-+			ndev->stats.tx_dropped++;
-+			return NETDEV_TX_OK;
-+		}
-+		xrdp_tx_publish(priv, bn0, bn1, bns_num, len, 0);
-+	} else if (priv->tx_fmt == 2)
-+		xrdp_tx_publish_cfe(priv, skb->data, skb->len, len);
-+	else
-+		xrdp_tx_publish_le(priv, skb->data, skb->len, len);
-+
-+	ndev->stats.tx_packets++;
-+	ndev->stats.tx_bytes += len;
-+	dev_kfree_skb(skb);
-+
-+	/* Cold-boot hardening: diagnostic dumps touching Runner global/Core0
-+	 * registers are unsafe on the squashfs cold-boot path (clock not enabled
-+	 * yet) -> gate behind xrdp_debug (default off). */
-+	if (unlikely(xrdp_debug) && !priv->tx_post_dumped) {
-+		priv->tx_post_dumped = true;
-+		xrdp_rnr_global_dump(ndev, "post-tx");
-+		xinfo(ndev,
-+			    "XRDP RNR PC_STS moved: open=%08x post-tx=%08x%s\n",
-+			    priv->rnr_pc_first,
-+			    priv->global ? readl(priv->global + RNR_PC_STS) : 0,
-+			    (priv->global &&
-+			     readl(priv->global + RNR_PC_STS) != priv->rnr_pc_first) ?
-+			    " (Runner executing)" : " (Runner PC static)");
-+	}
-+
-+	if (unlikely(xrdp_debug) && !priv->tx_dumped) {
-+		priv->tx_dumped = true;
-+		xinfo(ndev,
-+			    "XRDP first TX: %u bytes bn0=%u bn1=%u bns=%u egress_before=%02x egress_now=%02x pd=%08x/%08x/%08x/%08x bb_dest=%08x wakeup=%08x\n",
-+			    len, bn0, bn1, bns_num,
-+			    priv->tx_last_egress,
-+			    readb(priv->core0 + RNR_EGRESS_CNT),
-+			    readl(priv->core0 + RNR_BBH_TX_PD + 0),
-+			    readl(priv->core0 + RNR_BBH_TX_PD + 4),
-+			    readl(priv->core0 + RNR_BBH_TX_PD + 8),
-+			    readl(priv->core0 + RNR_BBH_TX_PD + 12),
-+			    readl(priv->core0 + RNR_BB_DEST_TBL),
-+			    readl(priv->global + GLOBAL_CPU_WAKEUP));
-+	}
-+	return NETDEV_TX_OK;
-+}
-+
-+/* legacy no-op timer callback (timer_setup still references it) */
-+static void bcm6856_xrdp_timer(struct timer_list *t) { }
-+
-+/* v1.0.0: 1 ms hrtimer drives NAPI for sub-3ms RTT (CONFIG_HZ=100 makes
-+ * jiffies-based timers 10 ms minimum, too slow). */
-+/* v1.0.3: periodic hardware register snapshot for the ~19s RX freeze.
-+ * Gated by xrdp_debug, printed once per second to kmsg so the serial console
-+ * captures the exact register state BEFORE and AFTER GRPKT stalls.  Reads the
-+ * SAME ioremap windows the driver already owns -- no /dev/mem (ENXIO here).
-+ * Groups: (0) UNIMAC MIB RX/TX, (1) SBPM, (2) Runner PD_FIFO/CPU_RX idx,
-+ * (3) UNIMAC CMD/MODE, (4) RNR global PC/WAKEUP. */
-+static void bcm6856_xrdp_hw_snap(struct bcm6856_xrdp_priv *priv)
-+{
-+	struct net_device *ndev = priv->ndev;
-+	u32 grpkt=0,grbyt=0,grxpf=0,grflr=0,grovr=0,grpok=0,gtpkt=0,gtbyt=0;
-+	u32 sbpm_alloc=0,sbpm_arply=0,sbpm_gnrply=0,sbpm_cnrply=0,sbpm_frply=0;
-+	u32 fifo=0,lastidx=0,gctrl=0,cwake=0,pcsts=0,umac_cmd=0,umac_mode=0;
-+
-+	if (priv->mib) {
-+		grpkt = readl(priv->mib + 0x28);
-+		grbyt = readl(priv->mib + 0x2c);
-+		grxpf = readl(priv->mib + 0x40);
-+		grflr = readl(priv->mib + 0x4c);
-+		grovr = readl(priv->mib + 0x58);
-+		grpok = readl(priv->mib + 0x64);
-+		gtpkt = readl(priv->mib + UNIMAC_MIB_GTPKT);
-+		gtbyt = readl(priv->mib + UNIMAC_MIB_GTBYT);
-+	}
-+	if (priv->sbpm) {
-+		sbpm_alloc  = readl(priv->sbpm + SBPM_BN_ALLOC);
-+		sbpm_arply  = readl(priv->sbpm + SBPM_BN_ALLOC_RPLY);
-+		sbpm_gnrply = readl(priv->sbpm + 0x28);
-+		sbpm_cnrply = readl(priv->sbpm + SBPM_BN_CONNECT_RPLY);
-+		sbpm_frply  = readl(priv->sbpm + SBPM_BN_FREE_RPLY);
-+	}
-+	if (priv->core0) {
-+		fifo    = readl(priv->core0 + RNR_CFE_RX_RING);
-+		lastidx = readl(priv->core0 + 0xdfc);   /* RDD_CPU_RX_LAST_READ_INDEX */
-+	}
-+	if (priv->global) {
-+		gctrl = readl(priv->global + GLOBAL_CTRL);
-+		cwake = readl(priv->global + GLOBAL_CPU_WAKEUP);
-+		pcsts = readl(priv->global + RNR_PC_STS);
-+	}
-+	if (priv->unimac_all) {
-+		umac_cmd  = readl(priv->unimac_all + 0x08);
-+		umac_mode = readl(priv->unimac_all + 0x44);
-+	}
-+	netdev_info(ndev,
-+		"XRDP HWSNAP GRPKT=%08x GRBYT=%08x GRXPF=%08x GRFLR=%08x GROVR=%08x GRPOK=%08x GTPKT=%08x GTBYT=%08x\n",
-+		grpkt,grbyt,grxpf,grflr,grovr,grpok,gtpkt,gtbyt);
-+	netdev_info(ndev,
-+		"XRDP HWSNAP SBPM alloc=%08x arply=%08x gnrply=%08x cnrply=%08x frply=%08x | FIFO=%08x LASTIDX=%08x | GCTRL=%08x CWAKE=%08x PCSTS=%08x UMAC_CMD=%08x MODE=%08x\n",
-+		sbpm_alloc,sbpm_arply,sbpm_gnrply,sbpm_cnrply,sbpm_frply,
-+		fifo,lastidx,gctrl,cwake,pcsts,umac_cmd,umac_mode);
-+	netdev_info(ndev,
-+		"XRDP HWSNAP POLL rx_idx=%u retok=%u retbad=%u recycled=%u have_rest=%u badphys=%u\n",
-+		priv->rx_idx, priv->rx_retired_ok, priv->rx_retired_bad,
-+		priv->rx_recycled, priv->rx_have_rest, priv->rx_bad_phys);
-+}
-+
-+static enum hrtimer_restart bcm6856_xrdp_hrtimer(struct hrtimer *hrt)
-+{
-+	static unsigned int snap_tick;
-+	struct bcm6856_xrdp_priv *priv =
-+		container_of(hrt, struct bcm6856_xrdp_priv, rx_hrtimer);
-+
-+	if (netif_running(priv->ndev)) {
-+		napi_schedule(&priv->napi);
-+		if (xrdp_debug && ++snap_tick >= 1000) {
-+			snap_tick = 0;
-+			bcm6856_xrdp_hw_snap(priv);
-+		}
-+	}
-+	hrtimer_forward_now(hrt, ns_to_ktime(1000000LL));  /* 1 ms */
-+	return HRTIMER_RESTART;
-+}
-+
-+/* ---- v1.0.4: vendor XRDP_SBPM CPU-RX path (bcmbca_xrdp_api.c) ----
-+ * The Runner delivers new packets into the CPU-RX PD FIFO at
-+ * RNR core0 + 0x800 (0x82c00800), NOT into the static CFE DRAM ring at
-+ * 0x0127e4c0.  Forensics proved the CFE ring goes fully rested at ~515
-+ * packets while GRPKT/GTPKT still move and the FIFO index flips every
-+ * packet.  These helpers consume the PD FIFO exactly the way Broadcom's
-+ * GetPdFromRamFifo()/cpu_ring_read_packet()/drv_sbpm_copy_list() do. */
-+static unsigned int pd_fifo_idx = 1; /* v1.0.5: 1..63; index 0 at core0+0x800 is the TX doorbell handshake, never retire it */
-+
-+static u16 xrdp_sbpm_get_next(struct bcm6856_xrdp_priv *priv, u16 bn)
-+{
-+	int i;
-+	u32 rply = 0;
-+
-+	if (!priv->sbpm)
-+		return SBPM_INVALID_BN;
-+	writel((u32)bn & 0x3fffu, priv->sbpm + 0x24);   /* GET_NEXT */
-+	for (i = 0; i < SBPM_POLL_MAX; i++) {
-+		rply = readl(priv->sbpm + 0x28);          /* GET_NEXT_RPLY */
-+		if (!(rply & 0x40000000u))                /* !busy */
-+			break;
-+		cpu_relax();
-+	}
-+	if (rply & 0x1u) {                            /* bn_valid */
-+		if (!(rply & 0x8000u))                    /* !bn_null */
-+			return (u16)((rply & 0x7ffeu) >> 1);
-+	}
-+	return SBPM_INVALID_BN;
-+}
-+
-+/* Copy one SBPM buffer's payload into CPU memory (vendor _drv_sbpm_copy_single). */
-+static void xrdp_sbpm_copy_one(struct bcm6856_xrdp_priv *priv, u16 bn,
-+			       u8 *dst, u32 skip, u32 size)
-+{
-+	void __iomem *src;
-+	u32 n;
-+
-+	if (!priv->psram || bn > SBPM_MAX_BN)
-+		return;
-+	src = priv->psram + (u32)bn * SBPM_BUF_SIZE + skip;
-+	n = min_t(u32, size, SBPM_BUF_SIZE - skip);
-+	memcpy_fromio(dst, src, n);
-+}
-+
-+/* Consume up to budget PDs from the CPU-RX PD FIFO. Returns frames delivered. */
-+static int __maybe_unused xrdp_rx_pd_fifo(struct bcm6856_xrdp_priv *priv, int budget)
-+{
-+	struct net_device *ndev = priv->ndev;
-+	unsigned int i;
-+	int done = 0;
-+
-+	if (!priv->core0)
-+		return 0;
-+
-+	for (i = 0; i < 63 && done < budget; i++) {
-+		/* v1.0.5: skip index 0 -- core0+0x800 is the TX doorbell
-+		 * handshake (0x01000010<->0x01000030), clearing it here starves
-+		 * the Runner TX thread and no frame ever leaves the box. */
-+		if (pd_fifo_idx == 0)
-+			pd_fifo_idx = 1;
-+		void __iomem *desc = priv->core0 + RNR_CFE_PD_FIFO +
-+			(pd_fifo_idx & 63) * 16;
-+		u32 w0, w1, w2, plen, data_off, abs;
-+		struct sk_buff *skb;
-+		u32 total, copied = 0, skip;
-+		u16 bn0, bn;
-+
-+		w0 = be32_to_cpu(readl(desc + 0));
-+		w1 = be32_to_cpu(readl(desc + 4));
-+		w2 = be32_to_cpu(readl(desc + 8));
-+		if (w1 == 0) {                    /* empty slot: advance */
-+			pd_fifo_idx = (pd_fifo_idx + 1) & 63; if (pd_fifo_idx == 0) pd_fifo_idx = 1;
-+			continue;
-+		}
-+
-+		plen = (w1 >> 2) & 0x3fff;        /* packet_length */
-+		data_off = (w2 >> 6) & 0x7f;      /* lan.data_offset */
-+		abs = (w1 >> 16) & 1u;            /* abs: 1=physical paddr, 0=SBPM bn */
-+
-+		/* Retire the slot unconditionally (vendor GetPdFromRamFifo clears 4 words). */
-+		writel(0, desc + 0);
-+		writel(0, desc + 4);
-+		writel(0, desc + 8);
-+		writel(0, desc + 12);
-+		writew((u16)(0x0800u + (pd_fifo_idx & 63) * 16),
-+		       priv->core0 + 0xdfc);    /* RDD_CPU_RX_LAST_READ_INDEX ack */
-+		pd_fifo_idx = (pd_fifo_idx + 1) & 63; if (pd_fifo_idx == 0) pd_fifo_idx = 1;
-+
-+		if (!plen || plen > RX_LEN_MAX)
-+			continue;
-+
-+		total = data_off + plen;
-+		skb = netdev_alloc_skb_ip_align(ndev, total);
-+		if (!skb) {
-+			ndev->stats.rx_dropped++;
-+			continue;
-+		}
-+
-+		if (abs) {
-+			const char *region = NULL;
-+			const u8 *src;
-+			int how = -1;
-+
-+			src = xrdp_rx_resolve(priv, w0, total, &region, &how);
-+			if (!src) {
-+				dev_kfree_skb(skb);
-+				priv->rx_bad_phys++;
-+				continue;
-+			}
-+			memcpy(skb_put(skb, total), src + data_off, plen);
-+		} else {
-+			bn0 = (u16)((w0 >> 14) & 0x3ffffu);   /* sbpm.bn0 bits[14:31] */
-+			bn = bn0;
-+			skip = SBPM_HEADROOM;                   /* first buffer has 18B headroom */
-+			while (bn != SBPM_INVALID_BN && copied < total) {
-+				xrdp_sbpm_copy_one(priv, bn, skb->data + copied,
-+						   skip, total - copied);
-+				copied += SBPM_BUF_SIZE - skip;
-+				skip = 0;
-+				bn = xrdp_sbpm_get_next(priv, bn);
-+			}
-+			skb_put(skb, min_t(u32, copied, total));
-+			/* release the whole SBPM chain back to the free pool */
-+			if (bn0 != SBPM_INVALID_BN)
-+				sbpm_free_list(priv, bn0);
-+		}
-+
-+		skb->ip_summed = CHECKSUM_NONE;
-+		skb->dev = ndev;
-+		skb->protocol = eth_type_trans(skb, ndev);
-+		netif_receive_skb(skb);
-+		ndev->stats.rx_packets++;
-+		ndev->stats.rx_bytes += plen;
-+		priv->rx_recycled++;
-+		done++;
-+	}
-+	return done;
-+}
-+
-+static int bcm6856_xrdp_poll(struct napi_struct *napi, int budget)
-+{
-+	struct bcm6856_xrdp_priv *priv =
-+		container_of(napi, struct bcm6856_xrdp_priv, napi);
-+	struct net_device *ndev = priv->ndev;
-+	unsigned int scanned = 0;
-+	int done = 0;
-+
-+	/* v1.0.6: the CFE static CPU_RX ring (0x0127e4c0) is the ONLY RX source
-+	 * in the known-good U-Boot/CFE path.  The v1.0.4/v1.0.5 PD-FIFO scan at
-+	 * core0+0x800 also wrote 0xdfc and starved delivery after ~514 pkts --
-+	 * disabled.  See bcm6856-uboot-v3.patch:527-583. */
-+
-+	while (done < budget && scanned < RX_RING_ENTRIES) {
-+		void __iomem *ent = priv->rx_ring +
-+			(priv->rx_idx & (RX_RING_ENTRIES - 1)) * RX_RING_ENTRY_SZ;
-+		u32 r1 = readl(ent + 4);
-+		u32 r2 = readl(ent + 8);
-+		u32 r3 = readl(ent + 12);
-+		u32 w1 = be32_to_cpu(r1);
-+		u32 w2 = be32_to_cpu(r2);
-+		u32 paddr = xrdp_rd_be32(ent + 0);
-+		u32 plen = (w1 >> 2) & 0x3fff;
-+		u32 data_off = (w2 >> 6) & 0x7f;	/* lan.data_offset */
-+		const u8 *src;
-+		const char *region = NULL;
-+		int how = -1;
-+		struct sk_buff *skb;
-+		u16 ethertype = 0;
-+		bool rested;
-+		unsigned int sl;
-+
-+		sl = priv->rx_idx & (RX_RING_ENTRIES - 1);
-+		priv->rx_idx = (priv->rx_idx + 1) & (RX_RING_ENTRIES - 1);
-+		scanned++;
-+
-+		rested = priv->rx_have_rest &&
-+			 r1 == priv->rx_rest_w1 &&
-+			 r2 == priv->rx_rest_w2 &&
-+			 r3 == priv->rx_rest_w3;
-+		if (rested)
-+			continue;
-+
-+		/*
-+		 * v0.17 head-of-line fix.
-+		 *
-+		 * openwrt_boot46_v16b.log:981/983/989/991 shows the wedge:
-+		 *   slot 51  w0=00000000 w1=a4050100 w2=14000080 w3=00000080
-+		 *   slot 52  w0=00000000 w1=f0000100 w2=14000080 w3=00000080
-+		 *   slot 51 again, rx_bad_phys=3
-+		 *
-+		 * Decoded big-endian that is abs=1, valid=1, plen=361/60 with a
-+		 * buffer address of zero: the Runner already released w0 but the
-+		 * stale token w1..w3 kept the slot looking occupied.  A ring is
-+		 * walked in order, so one slot that nobody ever clears parks the
-+		 * completion window behind it and the Runner stops delivering --
-+		 * which is exactly "RX packets:3 then frozen" while GRPKT only
-+		 * ever moved +3 for ten transmitted frames.
-+		 *
-+		 * v0.16 simply `continue`d without touching the slot, so the
-+		 * driver re-flagged the same descriptor on every 1024-slot walk
-+		 * (rx_bad_phys 1 -> 2 -> 3 is the re-visit).  Clear the whole
-+		 * 16 bytes instead: that is the exact retire protocol used by
-+		 * Broadcom's own GPL consumer,
-+		 *   bcmbca_xrdp_api.c:GetPdFromRamFifo()
-+		 *     writel(0, desc_addr + 3); writel(0, desc_addr + 2);
-+		 *     writel(0, desc_addr);     writel(0, desc_addr + 1);
-+		 * and it makes the slot reusable by the Runner again.
-+		 */
-+		if (paddr == 0) {
-+			/* v0.18.1: word0==0 is NOT a wedge.  CPU_RX_DESCRIPTOR
-+			 * .sbpm.bn0 / .fpm.fpm_idx (word0[17:0]) is frequently
-+			 * zero for frames the Runner delivers.  Recover this
-+			 * slot's buffer address sampled at open() and continue
-+			 * with the normal resolve/deliver path below.
-+			 */
-+			paddr = priv->rx_slot_buf[sl];
-+			if (!paddr) {
-+				/* No known buffer: retire preserving rest shape,
-+				 * NEVER zero the descriptor (that parks the ring). */
-+				if (priv->rx_have_rest) {
-+					writel(priv->rx_rest_w1, ent + 4);
-+					writel(priv->rx_rest_w2, ent + 8);
-+					writel(priv->rx_rest_w3, ent + 12);
-+				}
-+				priv->rx_retired_bad++;
-+				if (!priv->rx_hol_reported) {
-+					priv->rx_hol_reported = true;
-+					priv->rx_hol_slot = sl;
-+					netdev_warn(ndev,
-+					    "XRDP v0.18.1 slot %u truly empty (w1=%08x w2=%08x plen=%u) -- retired preserving rest\n",
-+					    sl, w1, w2, plen);
-+				}
-+				continue;
-+			}
-+			if (priv->rx_raw_cnt < 3) {
-+				priv->rx_raw_cnt++;
-+				netdev_warn(ndev,
-+				    "XRDP v0.18.1 slot %u w0=0 RECOVERED buf=%08x w1=%08x plen=%u\n",
-+				    sl, paddr, w1, plen);
-+			}
-+		}
-+
-+		if (!(w2 & 0x80000000u))
-+			continue;
-+		if (!plen || plen > RX_LEN_MAX)
-+			continue;
-+
-+		/*
-+		 * Both reserved regions are no-map: they have NO linear-map
-+		 * alias, so phys_to_virt() would fault (boot24.log pte=0).
-+		 * Resolve strictly inside a mapped region and drop -- never
-+		 * dereference -- anything that does not land in one.
-+		 */
-+		src = xrdp_rx_resolve(priv, paddr, data_off + plen,
-+				      &region, &how);
-+		if (!src) {
-+			u32 c1 = paddr & 0x1fffffffu;
-+			u32 c2 = paddr & 0x0fffffffu;
-+
-+			priv->rx_bad_phys++;
-+			if (priv->rx_raw_cnt < 3) {
-+				priv->rx_raw_cnt++;
-+				netdev_warn(ndev,
-+					    "XRDP v0.18.1 RX bad slot %u RETIRED: w0=%08x w1=%08x w2=%08x w3=%08x | be32 w0=%08x abs=%u plen=%u off=%u valid=%u | c1=%08x c2=%08x fpm_idx(c2)=%d | rx_bad_phys=%u\n",
-+					    (unsigned int)((priv->rx_idx +
-+							    RX_RING_ENTRIES - 1) &
-+							   (RX_RING_ENTRIES - 1)),
-+					    readl(ent + 0), readl(ent + 4),
-+					    readl(ent + 8), readl(ent + 12),
-+					    paddr, (w1 >> 16) & 1u, plen,
-+					    data_off, (w2 >> 31) & 1u,
-+					    c1, c2,
-+					    (c2 >= (u32)FPM_POOL_PHYS) ?
-+					    (int)((c2 - (u32)FPM_POOL_PHYS) /
-+						  FPM_BUF_SIZE) : -1,
-+					    priv->rx_bad_phys);
-+			} else if (priv->rx_bad_phys == 4) {
-+				netdev_warn(ndev,
-+					    "XRDP v0.17 RX: further unresolvable descriptors are counted silently (rx_bad_phys=%u)\n",
-+					    priv->rx_bad_phys);
-+			}
-+			/* v1.0.2: retire preserving the real w0 buffer. */
-+			{
-+				writel(cpu_to_be32(paddr ? paddr : priv->rx_slot_buf[sl]), ent + 0);
-+				if (priv->rx_have_rest) {
-+					writel(priv->rx_rest_w1, ent + 4);
-+					writel(priv->rx_rest_w2, ent + 8);
-+					writel(priv->rx_rest_w3, ent + 12);
-+				}
-+			}
-+			priv->rx_retired_bad++;
-+			continue;
-+		}
-+
-+		skb = netdev_alloc_skb_ip_align(ndev, plen);
-+		if (!skb) {
-+			ndev->stats.rx_dropped++;
-+			continue;
-+		}
-+
-+		src += data_off;
-+		if (plen >= 14)
-+			ethertype = ((u16)src[12] << 8) | src[13];
-+
-+		memcpy(skb_put(skb, plen), src, plen);
-+
-+		if (!priv->rx_dumped) {
-+			priv->rx_dumped = true;
-+			xinfo(ndev,
-+				    "XRDP first RX: len=%u off=%u phys=%08x via=%s/cand%d frame_dst=%pM frame_src=%pM ethertype=%04x GRPKT=%08x\n",
-+				    plen, data_off, paddr, region, how,
-+				    src, src + ETH_ALEN, ethertype,
-+				    priv->mib ? readl(priv->mib + 0x28) : 0);
-+		}
-+
-+		/*
-+		 * Hand the same buffer back to the Runner.  This is
-+		 * rdpa_cpu_ring_rest_desc(p_desc, info->data) -- the frame was
-+		 * already memcpy'd into a fresh skb above, so w0 may keep
-+		 * pointing at the buffer and only the token words are
-+		 * rewritten.  enet_impl7/enet_ring.c:142 does the same thing
-+		 * (rest_desc with a buffer) and the 1020/1024 matching
-+		 * rest-fingerprint proves this is the shape the Runner expects.
-+		 */
-+		/* v1.0.2: hand back the ACTUAL buffer the Runner delivered.
-+		 * v1.0.1 wrote rx_slot_buf[sl] (open-time sample), so every full-MTU
-+		 * cfe-pool buffer (paddr=0x0117xxxx, stride 0x840) was never returned
-+		 * to the hardware CPU_RX pool; sustained RX drained it in ~19s.
-+		 * rdpa_cpu_ring_rest_desc(desc, info->data) (enet_ring.c:142) returns
-+		 * the consumed buffer, so restore w0 with paddr.  Restore w0 even if
-+		 * no rest fingerprint is available -- the buffer must never leak. */
-+		{
-+			writel(cpu_to_be32(paddr), ent + 0);
-+			if (priv->rx_have_rest) {
-+				writel(priv->rx_rest_w1, ent + 4);
-+				writel(priv->rx_rest_w2, ent + 8);
-+				writel(priv->rx_rest_w3, ent + 12);
-+			}
-+			priv->rx_recycled++;
-+			/* v1.0.6: DO NOT write 0xdfc here.  U-Boot v3 recv
-+			 * (bcm6856-uboot-v3.patch:572-580) preserves w0, rewrites
-+			 * w1/w2/w3 and returns -- it NEVER touches LAST_READ_INDEX.
-+			 * Our v1.0.3b write (LASTIDX=0x860 in HWSNAP) corrupted the
-+			 * Runner feed state and froze delivery at ~514 packets. */
-+		}
-+		priv->rx_retired_ok++;
-+
-+		/* v0.15: the frame is copied into a fresh skb; no HW checksum. */
-+		skb->ip_summed = CHECKSUM_NONE;
-+
-+		skb->dev = ndev;
-+		skb->protocol = eth_type_trans(skb, ndev);
-+		/* v0.16: decoded pkt_type (0=HOST 1=BCAST 2=MCAST 3=OTHERHOST). */
-+		if (priv->rx_dbg_cnt < 10) {
-+			priv->rx_dbg_cnt++;
-+			xinfo(ndev,
-+				    "XRDP v0.18.1 RX#%d len=%u dst=%pM src=%pM ethertype=%04x pkt_type=%d GRPKT=%08x GTPKT=%08x GTBYT=%08x retok=%u retbad=%u\n",
-+				    priv->rx_dbg_cnt, plen, src, src + ETH_ALEN,
-+				    ethertype, (int)skb->pkt_type,
-+				    priv->mib ? readl(priv->mib + 0x28) : 0,
-+				    xrdp_mib_gtpkt(priv),
-+				    priv->mib ? readl(priv->mib + UNIMAC_MIB_GTBYT) : 0,
-+				    priv->rx_retired_ok, priv->rx_retired_bad);
-+		}
-+		netif_receive_skb(skb);
-+		ndev->stats.rx_packets++;
-+		ndev->stats.rx_bytes += plen;
-+		done++;
-+	}
-+
-+	if (done < budget)
-+		napi_complete_done(napi, done);
-+
-+	/*
-+	 * v0.18 DECISIVE PROBE.
-+	 *
-+	 * v17 log: the HOL fix works (RX#2/RX#3 crossed the wedged slot) but
-+	 * RX still froze at 3 while GRPKT climbed 0x15e17 -> 0x15e1a.  PDs
-+	 * reach the ring and this loop walks all 1024 slots on every poll,
-+	 * yet nothing is delivered -- so one predicate rejects them
-+	 * silently.  When a poll delivers nothing but GRPKT moved, walk the
-+	 * ring and report every slot with the valid bit (w2 bit31) set,
-+	 * naming the test that rejected it.  Measurement, not another guess.
-+	 */
-+	if (!done && priv->mib && priv->rx_probe_cnt < 8) {
-+		u32 g = readl(priv->mib + 0x28);
-+
-+		if (g != priv->rx_probe_grpkt) {
-+			unsigned int i, hits = 0;
-+
-+			priv->rx_probe_grpkt = g;
-+			priv->rx_probe_cnt++;
-+			xinfo(ndev,
-+				    "XRDP v0.18.1 PROBE#%u GRPKT=%08x fifo@82c00800=%08x rx_idx=%u retok=%u retbad=%u\n",
-+				    priv->rx_probe_cnt, g,
-+				    readl(priv->core0 + RNR_CFE_RX_RING),
-+				    priv->rx_idx, priv->rx_retired_ok,
-+				    priv->rx_retired_bad);
-+			for (i = 0; i < RX_RING_ENTRIES && hits < 8; i++) {
-+				void __iomem *e = priv->rx_ring +
-+					i * RX_RING_ENTRY_SZ;
-+				u32 a0 = readl(e + 0), a1 = readl(e + 4);
-+				u32 a2 = readl(e + 8), a3 = readl(e + 12);
-+				u32 bw1 = be32_to_cpu(a1);
-+				u32 bw2 = be32_to_cpu(a2);
-+				u32 bp = (bw1 >> 2) & 0x3fff;
-+				bool isr = priv->rx_have_rest &&
-+					   a1 == priv->rx_rest_w1 &&
-+					   a2 == priv->rx_rest_w2 &&
-+					   a3 == priv->rx_rest_w3;
-+				const char *why;
-+
-+				if (!(bw2 & 0x80000000u))
-+					continue;
-+				if (xrdp_rd_be32(e + 0) == 0)
-+					why = "PADDR0";
-+				else if (!bp || bp > RX_LEN_MAX)
-+					why = "BADPLEN";
-+				else if (isr)
-+					why = "RESTED";
-+				else
-+					why = "RESOLVE?";
-+				hits++;
-+				xinfo(ndev,
-+					    "XRDP v0.18.1 PROBE#%u slot %u %s: %08x %08x %08x %08x | plen=%u off=%u valid=%u\n",
-+					    priv->rx_probe_cnt, i, why,
-+					    a0, a1, a2, a3, bp,
-+					    (bw2 >> 6) & 0x7f,
-+					    (bw2 >> 31) & 1u);
-+			}
-+			if (!hits)
-+				xinfo(ndev,
-+					    "XRDP v0.18.1 PROBE#%u: no slot anywhere in the ring has the valid bit set\n",
-+					    priv->rx_probe_cnt);
-+		}
-+	}
-+	return done;
-+}
-+
-+static const struct net_device_ops bcm6856_xrdp_netdev_ops = {
-+	.ndo_open		= bcm6856_xrdp_open,
-+	.ndo_stop		= bcm6856_xrdp_stop,
-+	.ndo_start_xmit		= bcm6856_xrdp_xmit,
++static const struct net_device_ops ops={
++ .ndo_open=open_net,.ndo_stop=stop_net,.ndo_start_xmit=transmit,.ndo_get_stats64=get_stats,
++ .ndo_set_mac_address=eth_mac_addr,.ndo_validate_addr=eth_validate_addr,
++ .ndo_tx_timeout=cb7_tx_timeout,
 +};
 +
-+static void bcm6856_xrdp_setup(struct net_device *ndev)
++static int cb7_probe(struct platform_device *pdev)
 +{
-+	ether_setup(ndev);
-+	ndev->netdev_ops = &bcm6856_xrdp_netdev_ops;
++ int rc;
++ struct net_device *nd=alloc_etherdev(sizeof(struct r12));
++ struct r12 *p;
++ if(!nd) return -ENOMEM;
++ SET_NETDEV_DEV(nd,&pdev->dev);
++ p=netdev_priv(nd);p->nd=nd;
++ spin_lock_init(&p->lock);
++ netif_napi_add(nd,&p->napi,poll);
++ hrtimer_init(&p->timer,CLOCK_MONOTONIC,HRTIMER_MODE_REL);
++ p->timer.function=tick;
++ INIT_DELAYED_WORK(&p->link_work,copper_poll);
++ nd->netdev_ops=&ops;
++ nd->mtu=ETH_DATA_LEN; nd->max_mtu=ETH_DATA_LEN;
++ nd->min_mtu=68;
++ nd->tx_queue_len=32;
++ nd->watchdog_timeo=HZ;
++ if(of_get_ethdev_address(pdev->dev.of_node,nd)) eth_hw_addr_random(nd);
++ netif_carrier_off(nd);
++ platform_set_drvdata(pdev,nd);
++ rc=register_netdev(nd);
++ if(!rc) {
++  netdev_info(nd,"BCM6856 XRDP Ethernet %s\n",DRV_VERSION);
++  return 0;
++ }
++ platform_set_drvdata(pdev,NULL);
++ netif_napi_del(&p->napi);
++ free_netdev(nd);
++ return rc;
 +}
 +
-+/* ---- v1.0.9-cb5: cold-boot PMC bring-up for XRDP + WAN/GPON ----
-+ *
-+ * CFE only initialises the XRDP and WAN blocks when it has to use the network
-+ * (TFTP / loadb).  A pure NAND cold boot reads the kernel straight out of
-+ * flash, so data_path_init() never runs, the BPCM power domains are never asked
-+ * to come up, and the first register read of 0x82c00000 or 0x82db0000 raises a
-+ * synchronous external abort that do_sea() turns into a panic (this board runs
-+ * panic_on_oops=1, and do_sea() never consults the exception table).
-+ *
-+ * The sequence below is a literal transcription of the stock 4.1.51
-+ * pmc_xrdp_init() at ffffffc0003dce48, with the transfer primitives taken from
-+ * ReadBPCMRegister @...dadc8 and WriteBPCMRegister @...daf98.  Those two never
-+ * compare the control word back and never test SLAVE_ERR: they poll BUSY until
-+ * it clears and fail only on TIMEOUT.  Reproducing that exactly matters --
-+ * cb4's stricter comparison read the in-flight BUSY bit as a mismatch and
-+ * rejected every healthy transfer with -EIO.
-+ *
-+ * Nothing here touches the GPON TX registers; the laser fuses are the GPON
-+ * driver's job and still run first in its own probe.
-+ */
-+#define XRDP_PMB_PHYS		0xffb20100UL
-+#define XRDP_PMB_CFG		0x00
-+#define XRDP_PMB_KH		0x10
-+#define XRDP_PMB_KH_WR		0x04
-+#define XRDP_PMB_KH_RD		0x0c
-+#define XRDP_PMB_START		0x80000000UL
-+#define XRDP_PMB_TIMEOUT	0x40000000UL
-+#define XRDP_PMB_BUSY		0x10000000UL
-+#define XRDP_PMB_WRITE		0x01000000UL
-+
-+#define XRDP_BPCM_CAPS		1
-+#define XRDP_BPCM_SR_CONTROL	5
-+#define XRDP_BPCM_ZONE0		32
-+#define XRDP_BPCM_ZONE_STRIDE	8	/* (0x80 + z*0x20) >> 2 */
-+
-+#define XRDP_BPCM_XRDP		0x100a
-+#define XRDP_BPCM_RC_LAST	0x1012	/* xrdp_rc0..xrdp_rc7 */
-+#define XRDP_BPCM_WAN		0x1013
-+
-+#define XRDP_ZONE_DPG_CTL_EN	BIT(8)
-+#define XRDP_ZONE_PWR_DN_REQ	BIT(9)
-+#define XRDP_ZONE_PWR_UP_REQ	BIT(10)
-+#define XRDP_ZONE_MEM_PWR_EN	BIT(11)
-+#define XRDP_ZONE_RST_ASSERT	BIT(12)
-+#define XRDP_ZONE_PWR_ON_STATE	BIT(21)
-+#define XRDP_ZONE_PWR_GOOD	BIT(22)
-+
-+/* ReadBPCMRegister: poll BUSY clear, fail only on TIMEOUT. */
-+static int xrdp_pmb_read(void __iomem *pmb, u32 nr, u32 dev, u32 word,
-+			 u32 *out)
++static void cb7_remove(struct platform_device *pdev)
 +{
-+	u32 ctrl, st;
-+	int i;
-+
-+	ctrl = XRDP_PMB_START | (1u << 20) | ((dev & 0xff) * nr + word);
-+	dsb(sy);
-+	__raw_writel(ctrl, pmb + XRDP_PMB_KH);
-+	dsb(sy);
-+
-+	for (i = 0; i < 10000; i++) {
-+		st = __raw_readl(pmb + XRDP_PMB_KH);
-+		if (!(st & XRDP_PMB_BUSY))
-+			break;
-+		udelay(1);
-+	}
-+	if (st & XRDP_PMB_TIMEOUT)
-+		return -EIO;
-+	if (out)
-+		*out = __raw_readl(pmb + XRDP_PMB_KH + XRDP_PMB_KH_RD);
-+	return 0;
++ struct net_device *nd=platform_get_drvdata(pdev);
++ struct r12 *p=netdev_priv(nd);
++ unregister_netdev(nd);
++ if(p->hw_ready) dev_info(&pdev->dev,"remove restore bad=%u\n",restore(p));
++ netif_napi_del(&p->napi);
++ free_netdev(nd);
 +}
-+
-+/* WriteBPCMRegister: same completion rule. */
-+static int xrdp_pmb_write(void __iomem *pmb, u32 nr, u32 dev, u32 word,
-+			  u32 val)
-+{
-+	u32 ctrl, st;
-+	int i;
-+
-+	__raw_writel(val, pmb + XRDP_PMB_KH + XRDP_PMB_KH_WR);
-+	dsb(sy);
-+	ctrl = XRDP_PMB_START | (1u << 20) | XRDP_PMB_WRITE |
-+	       ((dev & 0xff) * nr + word);
-+	__raw_writel(ctrl, pmb + XRDP_PMB_KH);
-+	dsb(sy);
-+
-+	for (i = 0; i < 10000; i++) {
-+		st = __raw_readl(pmb + XRDP_PMB_KH);
-+		if (!(st & XRDP_PMB_BUSY))
-+			break;
-+		udelay(1);
-+	}
-+	if (st & XRDP_PMB_TIMEOUT)
-+		return -EIO;
-+	return 0;
-+}
-+
-+/* power_on_zone: set the four control bits, clear pwr_dn_req, no wait. */
-+static void xrdp_bpcm_power_zone(void __iomem *pmb, u32 nr, u32 dev, u32 z)
-+{
-+	u32 word = XRDP_BPCM_ZONE0 + z * XRDP_BPCM_ZONE_STRIDE;
-+	u32 v = 0;
-+
-+	if (xrdp_pmb_read(pmb, nr, dev, word, &v))
-+		return;
-+	if (v & XRDP_ZONE_PWR_UP_REQ)
-+		return;
-+	v |= XRDP_ZONE_DPG_CTL_EN | XRDP_ZONE_PWR_UP_REQ |
-+	     XRDP_ZONE_MEM_PWR_EN | XRDP_ZONE_RST_ASSERT;
-+	v &= ~XRDP_ZONE_PWR_DN_REQ;
-+	xrdp_pmb_write(pmb, nr, dev, word, v);
-+}
-+
-+/* PowerOnDevice: capabilities give the zone count. */
-+static int xrdp_bpcm_power_device(struct device *dev, void __iomem *pmb,
-+				  u32 nr, u32 id)
-+{
-+	u32 caps = 0, z, zones;
-+	int rc;
-+
-+	rc = xrdp_pmb_read(pmb, nr, id, XRDP_BPCM_CAPS, &caps);
-+	if (rc) {
-+		dev_warn(dev, "XRDP cb5: dev=%04x caps read rc=%d\n", id, rc);
-+		return rc;
-+	}
-+	zones = caps & 0xff;
-+	if (zones > 8)
-+		zones = 8;
-+	dev_info(dev, "XRDP cb5: dev=%04x caps=%08x zones=%u\n", id, caps,
-+		 zones);
-+	for (z = 0; z < zones; z++)
-+		xrdp_bpcm_power_zone(pmb, nr, id, z);
-+	return 0;
-+}
-+
-+static void xrdp_bpcm_sr(struct device *dev, void __iomem *pmb, u32 nr,
-+			 u32 first, u32 last, u32 val, const char *tag)
-+{
-+	u32 d;
-+	int errs = 0;
-+
-+	for (d = first; d <= last; d++) {
-+		if (xrdp_pmb_write(pmb, nr, d, XRDP_BPCM_SR_CONTROL, val))
-+			errs++;
-+	}
-+	if (errs)
-+		dev_warn(dev, "XRDP cb5: sr_control=%08x %s: %d errors\n",
-+			 val, tag, errs);
-+}
-+
-+static void xrdp_bpcm_dump(struct device *dev, void __iomem *pmb, u32 nr,
-+			   const char *when)
-+{
-+	u32 d;
-+
-+	for (d = XRDP_BPCM_XRDP; d <= XRDP_BPCM_WAN; d++) {
-+		u32 z = 0;
-+
-+		if (xrdp_pmb_read(pmb, nr, d, XRDP_BPCM_ZONE0, &z))
-+			continue;
-+		dev_info(dev, "XRDP cb5: %s dev=%04x zone0=%08x on=%u good=%u rst=%u st=%u\n",
-+			 when, d, z, !!(z & XRDP_ZONE_PWR_ON_STATE),
-+			 !!(z & XRDP_ZONE_PWR_GOOD),
-+			 !!(z & XRDP_ZONE_RST_ASSERT), (z >> 14) & 0x1f);
-+	}
-+}
-+
-+/*
-+ * Run pmc_xrdp_init() verbatim.  Returns 0 when the XRDP block reports
-+ * powered, -ENODEV otherwise.  The WAN/GPON block is powered in the same pass
-+ * so the GPON driver finds it alive instead of aborting on its first read.
-+ */
-+static int xrdp_pmc_bringup(struct device *dev)
-+{
-+	void __iomem *pmb = devm_ioremap(dev, XRDP_PMB_PHYS, 0x40);
-+	u32 cfg, nr, id, zc = 0;
-+	int rc;
-+
-+	if (!pmb) {
-+		dev_warn(dev, "XRDP cb5: PMB window unavailable\n");
-+		return -ENODEV;
-+	}
-+	cfg = readl(pmb + XRDP_PMB_CFG);
-+	nr = (cfg >> 20) & 0x3ff;
-+	dev_info(dev, "XRDP cb5: PMB cfg=%08x num_regs=%u\n", cfg, nr);
-+	if (!nr)
-+		return -ENODEV;
-+
-+	/* PowerOnDevice over the whole XRDP cluster, in the stock order. */
-+	for (id = XRDP_BPCM_XRDP; id <= XRDP_BPCM_RC_LAST; id++)
-+		xrdp_bpcm_power_device(dev, pmb, nr, id);
-+
-+	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST,
-+		     7u, "assert");
-+	udelay(1000);
-+	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP + 1, XRDP_BPCM_RC_LAST - 2,
-+		     0u, "release");
-+	udelay(1000);
-+	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST - 2,
-+		     0x0fffffffUL, "run");
-+	udelay(1000);
-+
-+	/* WAN / GPON: the second half of the same vendor function. */
-+	rc = xrdp_bpcm_power_device(dev, pmb, nr, XRDP_BPCM_WAN);
-+	if (rc)
-+		dev_warn(dev, "XRDP cb5: WAN power-on rc=%d\n", rc);
-+	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST - 2,
-+		     7u, "wan assert");
-+	udelay(1000);
-+	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP + 1, XRDP_BPCM_RC_LAST - 2,
-+		     0u, "wan release");
-+	udelay(1000);
-+	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST - 2,
-+		     0x0fffffffUL, "wan run");
-+	udelay(1000);
-+
-+	xrdp_bpcm_dump(dev, pmb, nr, "after");
-+
-+	rc = xrdp_pmb_read(pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_ZONE0, &zc);
-+	if (rc) {
-+		dev_warn(dev, "XRDP cb5: xrdp zone0 read rc=%d\n", rc);
-+		return -ENODEV;
-+	}
-+	dev_info(dev, "XRDP cb5: xrdp zone0=%08x on=%u good=%u\n", zc,
-+		 !!(zc & XRDP_ZONE_PWR_ON_STATE), !!(zc & XRDP_ZONE_PWR_GOOD));
-+	return 0;
-+}
-+
-+static int xrdp_coldboot_bringup(struct device *dev,
-+				 struct bcm6856_xrdp_priv *priv)
-+{
-+	int rc;
-+
-+	priv->core0_alive = false;
-+	rc = xrdp_pmc_bringup(dev);
-+	if (rc) {
-+		dev_err(dev, "XRDP cb5: PMC bring-up failed; refusing eth0 instead of panicking\n");
-+		return -ENODEV;
-+	}
-+	priv->core0_alive = true;
-+	dev_info(dev, "XRDP cb5: PMC bring-up done, core0 may be accessed\n");
-+	return 0;
-+}
-+
-+/* ---- platform driver ---- */
-+static int bcm6856_xrdp_probe(struct platform_device *pdev)
-+{
-+	struct device *dev = &pdev->dev;
-+	struct bcm6856_xrdp_priv *priv;
-+	struct net_device *ndev;
-+	struct resource *res;
-+	int ret;
-+
-+	ndev = alloc_etherdev(sizeof(*priv));
-+	if (!ndev)
-+		return -ENOMEM;
-+	SET_NETDEV_DEV(ndev, dev);
-+	platform_set_drvdata(pdev, ndev);
-+	priv = netdev_priv(ndev);
-+	priv->ndev = ndev;
-+	priv->dev = dev;
-+
-+	/* Map only measured sub-blocks, never a blanket 16MB XRDP window. */
-+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-+	priv->core0 = devm_ioremap_resource(dev, res);
-+	if (IS_ERR(priv->core0)) {
-+		ret = PTR_ERR(priv->core0);
-+		goto err;
-+	}
-+
-+#define MAPnamed(idx, member) do { \
-+	res = platform_get_resource(pdev, IORESOURCE_MEM, (idx)); \
-+	if (!res) { ret = -ENODEV; goto err; } \
-+	priv->member = devm_ioremap_resource(dev, res); \
-+	if (IS_ERR(priv->member)) { ret = PTR_ERR(priv->member); goto err; } \
-+} while (0)
-+	MAPnamed(1, global);
-+	MAPnamed(2, sbpm);
-+	MAPnamed(3, unimac);
-+
-+	/* v1.0.9-cb5: power XRDP + WAN through the PMC before any core0 read. */
-+	ret = xrdp_coldboot_bringup(dev, priv);
-+	if (ret)
-+		goto err;
-+	/* v0.12: read-only window over all six UNIMAC command registers. */
-+	priv->unimac_all = devm_ioremap(dev, 0x82da0000UL,
-+					UNIMAC_MIB_PORT_STRIDE * UNIMAC_MIB_PORT_COUNT);
-+	if (!priv->unimac_all)
-+		dev_warn(dev, "XRDP: UNIMAC all-port window not mapped; CMD reads skipped\n");
-+
-+	/* SBPM packet pool (PSRAM_MEM_ADDRS, CONFIG_BCM6856). */
-+	priv->psram = devm_ioremap(dev, PSRAM_PHYS, PSRAM_SIZE);
-+	if (!priv->psram) {
-+		ret = -ENOMEM;
-+		goto err;
-+	}
-+
-+	/* UNIMAC MIB counters @0x82da8000 (6856_map_part.h). */
-+	priv->mib = devm_ioremap(dev, 0x82da8000UL,
-+				 UNIMAC_MIB_PORT_STRIDE * UNIMAC_MIB_PORT_COUNT);
-+	if (!priv->mib) {
-+		ret = -ENOMEM;
-+		goto err;
-+	}
-+
-+	/*
-+	 * The whole CFE RX region -- 1024 packet buffers plus the ring table --
-+	 * is reserved no-map in the DTS, so it has no linear-map alias.  Map it
-+	 * exactly once, writable-combining, and derive the ring table from it.
-+	 * devm_* takes care of unmapping on every exit path.
-+	 */
-+	priv->rx_pool = (void __iomem *)devm_memremap(dev, RX_POOL_PHYS,
-+						      RX_POOL_SIZE,
-+						      MEMREMAP_WC);
-+	if (!priv->rx_pool) {
-+		ret = -ENOMEM;
-+		goto err;
-+	}
-+	priv->rx_ring = priv->rx_pool + RX_POOL_RING_OFF;
-+	priv->rx_idx = 0;
-+
-+	/*
-+	 * Second resolvable region: the CFE FPM / RNR pool.  Also no-map in
-+	 * the DTS, so it needs its own mapping; a failure here is not fatal,
-+	 * it only means FPM-sourced descriptors stay unresolvable (and get
-+	 * dumped raw) instead of being consumed.
-+	 */
-+	priv->fpm_pool = (void __iomem *)devm_memremap(dev, FPM_POOL_PHYS,
-+						       FPM_POOL_SIZE,
-+						       MEMREMAP_WC);
-+	if (!priv->fpm_pool)
-+		dev_warn(dev,
-+			 "XRDP: FPM pool %08lx not mapped; only the CFE RX pool can resolve descriptors\n",
-+			 (unsigned long)FPM_POOL_PHYS);
-+
-+	/*
-+	 * v1.0.1: third resolvable region -- the CFE low DRAM pool.  The DTS
-+	 * reserves 0x01000000..0x01ffffff (xrdp-cfe-pool, no-map) and CFE's own
-+	 * code lives at its base; the recycled full-MTU RX buffers sit above
-+	 * that code at 0x0117xxxx.  Map it WC exactly like the other two
-+	 * no-map pools.  A failure is non-fatal (those frames stay unresolvable).
-+	 */
-+	priv->cfe_pool = (void __iomem *)devm_memremap(dev, CFE_POOL_PHYS,
-+							       CFE_POOL_SIZE,
-+							       MEMREMAP_WC);
-+	if (!priv->cfe_pool)
-+		dev_warn(dev,
-+			 "XRDP: CFE low pool %08lx not mapped; full-MTU frames may be dropped\n",
-+			 (unsigned long)CFE_POOL_PHYS);
-+
-+	/*
-+	 * RNR core2 holds the CFE TX frame buffer (core2+0x000) and the 16-byte
-+	 * PD ring (core2+0x780 == 0x82c40780).  One 4 KiB page covers both, and
-+	 * it is the only window the CFE TX path needs.
-+	 */
-+	priv->core2 = devm_ioremap(dev, RNR_MEM_CORE2_PHYS, SUBBLK_SIZE);
-+	if (!priv->core2) {
-+		ret = -ENOMEM;
-+		goto err;
-+	}
-+
-+	/*
-+	 * Read-only windows onto the two candidate Runner-core bases, so the
-+	 * first log line tells us which BBH TX PD ring table the Runner
-+	 * firmware actually initialised.  A failure to map is not fatal.
-+	 */
-+	priv->rnr_a = devm_ioremap(dev, RNR_TBL_CAND_A_PHYS, SUBBLK_SIZE);
-+	priv->rnr_b = devm_ioremap(dev, RNR_TBL_CAND_B_PHYS, SUBBLK_SIZE);
-+	if (!priv->rnr_a || !priv->rnr_b)
-+		dev_warn(dev, "XRDP: one Runner-core probe window unavailable\n");
-+
-+	/*
-+	 * v0.6.0: the CPU-TX frame buffer whose PHYSICAL address the descriptor
-+	 * encodes.  CFE allocated 8 x 2048 B from its own heap for the same job;
-+	 * one coherent 2 KiB block is enough because the descriptor is repointed
-+	 * at every send and the OWN bit serialises reuse.
-+	 */
-+	priv->tx_buf = dmam_alloc_coherent(dev, CFE_TX_BUF_SZ * CFE_PD_SLOTS,
-+					   &priv->tx_buf_phys, GFP_KERNEL);
-+	if (!priv->tx_buf) {
-+		dev_err(dev, "XRDP: cannot allocate the CPU-TX frame buffer\n");
-+		ret = -ENOMEM;
-+		goto err;
-+	}
-+	priv->tx_slot_idx = (tx_slot >= 0 && tx_slot < CFE_PD_SLOTS) ?
-+			    (unsigned int)tx_slot : 0;
-+	priv->tx_fmt = tx_fmt;
-+	/*
-+	 * v0.10.0: map the CFE low TX window as well.  CFE's own eight frame
-+	 * buffers live at 0x10600 + slot*0x840, i.e. 0x10600..0x141c0, which the
-+	 * 0x10000..0x17fff window covers with room to spare.  The DTS reserves
-+	 * 0x0..0xffff separately, so this region is mapped writable-combining on
-+	 * its own; if it fails the driver simply keeps using its coherent buffer.
-+	 */
-+	priv->cfe_tx = (void __iomem *)devm_memremap(dev, CFE_TX_WINDOW_PHYS,
-+						     CFE_TX_WINDOW_SIZE,
-+						     MEMREMAP_WC);
-+	priv->tx_low_ok = false;
-+	if (IS_ERR(priv->cfe_tx)) {
-+		dev_warn(dev,
-+			 "XRDP: CFE low TX window %08lx not mapped (%ld); publish stays in the coherent buffer\n",
-+			 (unsigned long)CFE_TX_WINDOW_PHYS, PTR_ERR(priv->cfe_tx));
-+		priv->cfe_tx = NULL;
-+	} else if (!priv->cfe_tx) {
-+		dev_warn(dev,
-+			 "XRDP: CFE low TX window %08lx returned NULL; publish stays in the coherent buffer\n",
-+			 (unsigned long)CFE_TX_WINDOW_PHYS);
-+		priv->cfe_tx = NULL;
-+	} else {
-+		priv->tx_low_ok = true;
-+	}
-+	priv->tx_own_byte = 0;
-+	priv->tx_phys_override = 0;
-+	priv->tx_sweep_slot = -1;
-+	priv->tx_probe_done = (tx_fmt != 0);
-+	dev_info(dev, "XRDP CPU-TX frame buffer: phys=%pa slot=%u cfe_window=%s\n",
-+		 &priv->tx_buf_phys, priv->tx_slot_idx,
-+		 priv->cfe_tx ? "mapped" : "unavailable");
-+
-+	/* Stable local MAC; CFE does not program a real one for eth0. */
-+	{
-+		/* v0.15: use the board CFE/OTP MAC so ARP replies aimed at
-+		 * c4:a1:51:0f:16:d2 are not dropped as PACKET_OTHERHOST. */
-+		u8 mac[ETH_ALEN] = { 0xc4, 0xa1, 0x51, 0x0f, 0x16, 0xd2 };
-+
-+		eth_hw_addr_set(ndev, mac);
-+	}
-+
-+	netif_napi_add_weight(ndev, &priv->napi, bcm6856_xrdp_poll, 256);
-+	timer_setup(&priv->rx_timer, bcm6856_xrdp_timer, 0); /* legacy, unused in v1.0.0 */
-+	hrtimer_init(&priv->rx_hrtimer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-+	priv->rx_hrtimer.function = bcm6856_xrdp_hrtimer;
-+	bcm6856_xrdp_setup(ndev);
-+
-+	ret = register_netdev(ndev);
-+	if (ret) {
-+		netif_napi_del(&priv->napi);
-+		goto err;
-+	}
-+
-+	dev_info(dev, "BCM6856 XRDP eth0 registered (%s, BE RX descriptors, CPU-TX 8-slot ring + 82c00800 handshake, autoprobe tx_fmt=%d)\n",
-+		 DRV_VERSION, priv->tx_fmt);
-+	xrdp_dump_state(ndev);
-+	xrdp_dump_tx_state(ndev);
-+	xrdp_tx_probe_rings(ndev);
-+	return 0;
-+
-+err:
-+	free_netdev(ndev);
-+	return ret;
-+}
-+
-+static void bcm6856_xrdp_remove(struct platform_device *pdev)
-+{
-+	struct net_device *ndev = platform_get_drvdata(pdev);
-+	struct bcm6856_xrdp_priv *priv = netdev_priv(ndev);
-+
-+	hrtimer_cancel(&priv->rx_hrtimer);
-+	del_timer(&priv->rx_timer);
-+	unregister_netdev(ndev);
-+	netif_napi_del(&priv->napi);
-+	/* rx_pool is devm_memremap(): released with the device. */
-+	free_netdev(ndev);
-+}
-+
-+static const struct of_device_id bcm6856_xrdp_of_match[] = {
-+	{ .compatible = "brcm,bcm6856-xrdp-eth" },
-+	{ },
++static const struct of_device_id cb7_of_match[]={
++ {.compatible="brcm,bcm6856-xrdp-eth"},{}
 +};
-+MODULE_DEVICE_TABLE(of, bcm6856_xrdp_of_match);
-+
-+static struct platform_driver bcm6856_xrdp_driver = {
-+	.probe	= bcm6856_xrdp_probe,
-+	.remove	= bcm6856_xrdp_remove,
-+	.driver	= {
-+		.name		= DRV_NAME,
-+		.of_match_table	= bcm6856_xrdp_of_match,
-+	},
++MODULE_DEVICE_TABLE(of,cb7_of_match);
++static struct platform_driver cb7_driver={
++ .probe=cb7_probe,.remove=cb7_remove,
++ .driver={.name="bcm6856-xrdp-eth",.of_match_table=cb7_of_match,.suppress_bind_attrs=true},
 +};
-+module_platform_driver(bcm6856_xrdp_driver);
-+
-+MODULE_AUTHOR("TEWA-1000G mainline port");
-+MODULE_DESCRIPTION("BCM6856 XRDP Ethernet driver v1.0.8 (BE RX descriptors, CFE 0x82c40780 CPU-TX ring, 0x82c00800 handshake doorbell, eight-slot OWN sweep, low-window frame path, RX pool + FPM + CFE-low-pool resolver for full-MTU frames)");
++module_platform_driver(cb7_driver);
 +MODULE_LICENSE("GPL");
-
--- 
-2.43.0
++MODULE_DESCRIPTION("BCM6856 XRDP copper Ethernet with chained SBPM");
++MODULE_VERSION(DRV_VERSION);
+diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_r12_hw.h b/drivers/net/ethernet/broadcom/bcm6856_xrdp_r12_hw.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_r12_hw.h
+@@ -0,0 +1,246 @@
++// SPDX-License-Identifier: GPL-2.0
++/* R11 E: verified standalone Core0 image and LAN configuration. */
++static const u32 image[212]={
++[0]=0x6008006,
++[3]=0x1a008006,
++[6]=0x42061032,
++[7]=0x83062032,
++[8]=0x24,
++[9]=0x3074032,
++[10]=0x83076032,
++[11]=0x5f8040a,
++[12]=0xc094ac,
++[13]=0x8020,
++[14]=0x740180b0,
++[15]=0x230104cc,
++[16]=0xb8d9ac,
++[17]=0xf4ffc3b0,
++[18]=0x80a10684,
++[19]=0x19800006,
++[20]=0xe18d4a8,
++[21]=0x400c0b0,
++[22]=0x8020,
++[23]=0x40380b0,
++[24]=0x862104cc,
++[25]=0x20,
++[26]=0x21c0036,
++[27]=0x421c1036,
++[28]=0x831c2036,
++[29]=0x31d4036,
++[30]=0x831d6036,
++[31]=0x31e8036,
++[32]=0x831ea036,
++[33]=0x31fc036,
++[34]=0x831fe036,
++[35]=0x3200037,
++[36]=0x83202037,
++[37]=0x3214037,
++[38]=0x83216037,
++[39]=0x3228037,
++[40]=0x8322a037,
++[41]=0x323c037,
++[42]=0x8323e037,
++[43]=0x820080c6,
++[44]=0x1684ac,
++[45]=0xc20e8036,
++[53]=0xc2,
++[61]=0x21c0032,
++[62]=0x421c1032,
++[63]=0x831c2032,
++[64]=0x31d4032,
++[65]=0x831d6032,
++[66]=0x31e8032,
++[67]=0x831ea032,
++[68]=0x31fc032,
++[69]=0x831fe032,
++[70]=0x3200033,
++[71]=0x83202033,
++[72]=0x3214033,
++[73]=0x83216033,
++[74]=0x3228033,
++[75]=0x8322a033,
++[76]=0x323c033,
++[77]=0x8323e033,
++[81]=0x1008022,
++[85]=0x4400c0b0,
++[86]=0x40080b0,
++[87]=0x1c69e,
++[88]=0x8001c480,
++[89]=0x140040b0,
++[91]=0x2008630,
++[92]=0x80008480,
++[93]=0x2008634,
++[94]=0x26008632,
++[95]=0x80008482,
++[96]=0x26008636,
++[97]=0x47002833,
++[98]=0x300e830,
++[99]=0x402689ac,
++[100]=0x4f7c890a,
++[101]=0xc0aa87ad,
++[102]=0x20004497,
++[103]=0x400d0b0,
++[104]=0x40080b0,
++[105]=0x81d69e,
++[106]=0xa0018480,
++[107]=0xb8c7ac,
++[108]=0x40060b1,
++[109]=0x200d430,
++[110]=0x8080d680,
++[111]=0x200d434,
++[112]=0x2600d432,
++[113]=0x8081d680,
++[114]=0x8080d682,
++[115]=0x2600d436,
++[116]=0x40070b1,
++[117]=0x400e0b0,
++[118]=0x6a0a4a8,
++[119]=0x1f0462a9,
++[120]=0x61c60a9,
++[121]=0x85c24431,
++[122]=0x40080b0,
++[123]=0x400d0b0,
++[124]=0x1f0470a9,
++[125]=0x7a4e5a8,
++[126]=0x628aca8,
++[127]=0x1860a9,
++[128]=0x79156aa9,
++[129]=0xec889a8,
++[130]=0x2b8d7a8,
++[131]=0x1d0470a9,
++[132]=0x26805833,
++[134]=0xa2e03a02,
++[135]=0x47806837,
++[136]=0x6808836,
++[137]=0x2680d836,
++[138]=0x44080b0,
++[139]=0x821883,
++[140]=0x1400d0b0,
++[141]=0x8811889,
++[142]=0x40080b0,
++[143]=0x81d69e,
++[144]=0xa0018480,
++[147]=0x200d430,
++[148]=0x8080d680,
++[149]=0x200d434,
++[150]=0x2600d432,
++[151]=0x8081c680,
++[152]=0x8000c682,
++[153]=0x2600c436,
++[154]=0x6a0a4a8,
++[155]=0x90005cc,
++[156]=0x1f0422a9,
++[157]=0x6e1dfaa8,
++[158]=0x628aca8,
++[159]=0x47150024,
++[160]=0xc84125cd,
++[162]=0x340090b1,
++[163]=0x40050b1,
++[164]=0x819c9f,
++[165]=0x20835a81,
++[168]=0x2809a31,
++[169]=0x80809c81,
++[170]=0x2809a35,
++[171]=0x26809a33,
++[172]=0x80819c81,
++[173]=0x80809c83,
++[174]=0x26809a37,
++[175]=0x240050b1,
++[176]=0x6210024,
++[177]=0x2ae0ac2,
++[179]=0x2400c0b0,
++[180]=0x40080b0,
++[181]=0x1c69e,
++[182]=0x80018480,
++[183]=0x85c24431,
++[185]=0x200c430,
++[186]=0x8000c680,
++[187]=0x200c434,
++[188]=0x2600c432,
++[189]=0x8000c682,
++[190]=0x10008007,
++[191]=0x2600c436,
++[192]=0x240180b0,
++[193]=0x9a000006,
++[194]=0x400a0b0,
++[195]=0x408b0b0,
++[196]=0x1a59e,
++[197]=0x4081a580,
++[198]=0x140040b0,
++[200]=0x200b530,
++[201]=0x8080b580,
++[202]=0x200b534,
++[203]=0x2600b532,
++[204]=0x8080b582,
++[205]=0x2600b536,
++[206]=0x300e430,
++[207]=0x4700c432,
++[208]=0x280a430,
++[209]=0xc141c5cc,
++[210]=0x87300024,
++[211]=0x26000436,
++};
++static const u32 ctx[512]={[1]=4,[2]=0x12000000,[8]=0x40015401,[9]=0x80000,[24]=0x50000000,[25]=0xdc000000,[32]=0x803};
++static const u32 data0[4096]={[25]=0x1000000,[0x63c/4]=0,[0x640/4]=0x80000,[0x644/4]=0x100000,[0x648/4]=0x180000,[0x64c/4]=0x200000,[0x650/4]=0x280000};
++static const struct {u32 a,v;} txcfg[]={
++ {0x82d90000,0x1},
++ {0x82d90004,0x17301513},
++ {0x82d90020,0xc0780},
++ {0x82d90024,0xc0780},
++ {0x82d9000c,0x20200007},
++ {0x82d90018,0x10030},
++ {0x82d90908,0x1000003},
++ {0x82d90920,0x1400000},
++ {0x82d90940,0x13f013f},
++ {0x82d90960,0x280000},
++ {0x82d90980,0x270027},
++ {0x82d90800,0x0},
++ {0x82d90850,0xfff0fff},
++ {0x82d9003c,0x12047c5e},
++ {0x82d99824,0x1e},
++ {0x82d99844,0x203},
++ {0x82d99864,0x84},
++ {0x82d99884,0x201f},
++ {0x82d9a024,0x1e},
++ {0x82d9a044,0x203},
++ {0x82d9a064,0x84},
++ {0x82d9a084,0x201f},
++};
++static const struct {u32 a,v;} rcfg[]={
++ {0x82d94020,0x505},
++ {0x82d94000,0x301215},
++ {0x82d94024,0x40404040},
++ {0x82d94028,0x5ee05ee},
++ {0x82d9402c,0x5ee05ee},
++ {0x82d94030,0x12},
++ {0x82d94044,0xff},
++  {0x82d94064,0xf},
++ {0x82d9a004,5},
++ {0x82d80184,0xa0c80a8},
++ {0x82d80080,0xff3ff3ff},
++ {0x82d80100,0xff3ff3ff},
++ {0x82d80400,0x2001f},
++  {0x82d80620,1},
++  {0x82d80300,0x43a1},
++  {0x82d80380,0x400},
++ {0x82d80480,0x28},
++ {0x82d80520,1},
++ {0x82d80604,1},
++ {0x82d80900,1},
++  {0x82d80980,0x100},
++  {0x82d80004,1},
++  {0x82d80850,0x201},
++  {0x82d82000,0},
++  {0x82d8200c,0},
++  {0x82d82700,1},
++  {0x82d8270c,0x3ff},
++  {0x82d82714,0x400},
++  {0x82d82708,0x400},
++  {0x82d82704,1},
++  {0x82d804d0,0x36d},
++  {0x82d804d8,0x93},
++  {0x82d804d4,0x36d},
++  {0x82d804dc,0x93},
++  {0x82d9403c,0x3},
++  {0x82d80000,0x101},
++};

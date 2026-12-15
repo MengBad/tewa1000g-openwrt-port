@@ -6,6 +6,7 @@
 #include <linux/rtnetlink.h>
 #include <linux/delay.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 #include <net/net_namespace.h>
 #include "bcm6856_xrdp_r12_hw.h"
 
@@ -32,6 +33,8 @@ struct r12 {
  struct net_device *nd;
  struct napi_struct napi;
  struct hrtimer timer;
+ struct delayed_work link_work;
+ u32 phy_state[4];
  spinlock_t lock;
  void __iomem *m[MAPS];
  u32 *image_old;
@@ -413,8 +416,9 @@ static int mdio_read(void __iomem *m, void __iomem *sel, unsigned int id, unsign
  return v&BIT(28)?-EIO:v&0xffff;
 }
 
-static bool log_copper_links(struct net_device *nd)
+static bool log_copper_links(struct r12 *p)
 {
+ struct net_device *nd=p->nd;
  static const int rate[]={0,10,10,100,0,100,1000,1000};
  void __iomem *m=ioremap(0xff802060,8), *sel=ioremap(0xff85a068,4);
  unsigned int id;
@@ -424,20 +428,36 @@ static bool log_copper_links(struct net_device *nd)
   int latched=mdio_read(m,sel,id,1), live,aux,mode;
   live=latched<0?latched:mdio_read(m,sel,id,1);
   aux=live<0?live:mdio_read(m,sel,id,0x19);
-  if(live<0 || aux<0 || live==0xffff || aux==0xffff) {
-   netdev_info(nd,"PHYAD=%u invalid BMSR=%d AUXSTAT=%d\n",id,live,aux);
+  if(live<=0 || aux<0 || live==0xffff || aux==0xffff) {
+   if(p->phy_state[id-1]!=0) netdev_info(nd,"PHYAD=%u unavailable BMSR=%d AUXSTAT=%d\n",id,live,aux);
+   p->phy_state[id-1]=0;
    continue;
   }
   mode=(aux>>8)&7;
-  netdev_info(nd,"PHYAD=%u BMSR=%04x/%04x AUXSTAT=%04x link=%u speed=%d duplex=%s\n",
+  if(p->phy_state[id-1]!=((u32)live<<16|aux))
+   netdev_info(nd,"PHYAD=%u BMSR=%04x/%04x AUXSTAT=%04x link=%u speed=%d duplex=%s\n",
               id,latched,live,aux,!!(live&4),(live&4)?rate[mode]:0,
               (live&4)&&rate[mode]?(mode==2||mode==5||mode==7?"full":"half"):"unknown");
-  if(id==1) link0=!!(live&4);
+  p->phy_state[id-1]=(u32)live<<16|aux;
+  /* Until the board map is verified, retain the R13 p0 policy only. */
+  if(id==1) link0=(live&4) && (aux&4) && mode==7;
  }
  out:
  if(m) iounmap(m);
  if(sel) iounmap(sel);
  return link0;
+}
+
+static void copper_poll(struct work_struct *work)
+{
+ struct r12 *p=container_of(to_delayed_work(work),struct r12,link_work);
+ bool link;
+ if(!READ_ONCE(p->running)) return;
+ link=log_copper_links(p);
+ if(!READ_ONCE(p->running)) return;
+ if(link) netif_carrier_on(p->nd);
+ else netif_carrier_off(p->nd);
+ schedule_delayed_work(&p->link_work,HZ);
 }
 
 static int open_net(struct net_device *nd)
@@ -476,7 +496,11 @@ static int open_net(struct net_device *nd)
  napi_enable(&p->napi);
  WRITE_ONCE(p->running,true);
  hrtimer_start(&p->timer,ms_to_ktime(1),HRTIMER_MODE_REL);
- if(p->active_loop || log_copper_links(nd)) netif_carrier_on(nd);
+ if(p->active_loop) netif_carrier_on(nd);
+ else {
+  memset(p->phy_state,0xff,sizeof(p->phy_state));
+  schedule_delayed_work(&p->link_work,HZ);
+ }
  netif_start_queue(nd);
  netdev_info(nd,"opened loopback=%u wire-frame limit=%u FIFO_consumer=%u\n",p->active_loop,MAX_FRAME,p->slot);
  return 0;
@@ -488,6 +512,7 @@ static int stop_net(struct net_device *nd)
  unsigned int i,bad;
  u32 hwtx,bac;
  WRITE_ONCE(p->running,false);
+ cancel_delayed_work_sync(&p->link_work);
  netif_tx_disable(nd);
  hrtimer_cancel(&p->timer);
  /* Allow the last TX and any looped RX to complete before stopping the core. */
@@ -533,6 +558,7 @@ static int __init r12_init(void)
  netif_napi_add(nd,&p->napi,poll);
  hrtimer_init(&p->timer,CLOCK_MONOTONIC,HRTIMER_MODE_REL);
  p->timer.function=tick;
+ INIT_DELAYED_WORK(&p->link_work,copper_poll);
  nd->netdev_ops=&ops;
  nd->features=0; nd->hw_features=0;
  nd->mtu=MAX_FRAME-ETH_HLEN; nd->max_mtu=nd->mtu;

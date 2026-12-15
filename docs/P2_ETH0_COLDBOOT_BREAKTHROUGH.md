@@ -502,3 +502,27 @@ E：RX/LAN/Core0 恢复 bad=0，CMD=010000d8，QEGPHY=0010105f bad=0；专项 BD
 - G3 未通过：非环回模式成功打开；PHYAD 1/3/4 `BMSR=79c9/79c9 AUXSTAT=1000`，PHYAD2 `0000/0000 AUXSTAT=0000`（不当作有效链路），4 口未见 link up，速率/双工不可判。三帧已从 AF_PACKET 提交，但 Linux `tx_dropped=3`，`GTPKT_delta=0`；无 carrier 时不强制发包、不伪造链路。需接通 p0 对应铜口，使 PHYAD1 实测 link up 后复验。
 - G4 PASS：down 无 MAC disable 错误，rmmod `exit restore bad=0`，四项测试期间 boot_id `5cced517-8700-4f70-bfad-4136188ece31` 前后一致。启动时已有 memremap WARNING，测试未新增 Oops/Panic/WARNING；eth0 回到 UP,LOWER_UP，br-lan 转发恢复，GPON v0.4.7 `010b/4800/LOCKED/0.000 mA`。RAM 临时文件已清理，COM3 已释放。全轮脚本按 G3 失败退出 1。原始日志 `docs/logs/p2_eth_r13_r4.log`。
 - approvals_allowed：本轮一次授权 `sync; reboot`、冷态 SBPM 初始化与 RAM-only 测试；无额外审批、Flash/MTD 刷写命令、Windows 网络修改或 commit/push。
+
+
+## R14A：周期 MDIO 部分实现并实测；R14B 未解锁
+
+- 本地 `0004-arm64-dts-bcmbca-add-tewa-1000g.patch:333–341` 描述 CFE p0 及 XRDP 节点，不声明四个插孔至 PHY/UNIMAC/BBH/VIQ 的映射。SDK `32+(port<<6)` 只确定目标 BB 编码；不能证明板级布线或该微码已完整配置额外队列。PHYAD2 仍读全零，不认作有效端口。没有臆造 p1..p3 映射、速率配置或扩大写入范围。
+- 候选增加 1 秒 delayed_work：仅非环回时执行只读 C22 BMSR 双读及 AUXSTAT，日志仅在状态变更时打印，停止时同步取消；保持已验证范围内的 p0 千兆全双工策略。CT210 `make -j4`，最终产物 50424 B，UTC `2026-12-15 20:27:29.032617484`，CT/本机/板端 MD5 `e0fb7abba0e6545d105d7d26cf766bf7`。
+- 非环回实测 PHYAD1/3/4 `BMSR=79c9/79c9 AUXSTAT=1000`，均无链路；PHYAD2 `BMSR=0 AUXSTAT=0` 不可用，carrier=0。前两次串口自动化因首次异步 printk 插入应答而早停，最后候选将首次轮询也延迟一秒，完整跑到环回。
+- 最终暖态重新加载后，梯度首帧 `GTPKT +1 / GRPKT +1 / GRBYT +64`，但 `BBH_INPKT=0 DISPCONG=1`、Dispatcher `qin=268/qout=266` 未变、FIFO 空。12 帧回归未过；跨完整 rmmod 后重新初始化仍有遗留状态，不能用 R13 同模块 down/up 结果代替。未额外重启或写复位寄存器。
+- `GL_BAC=16/free_bn=2032` 起止一致，`exit restore bad=0`，boot_id 不变，无新增 Oops/Panic/WARNING；eth0 恢复 UP,LOWER_UP，GPON v0.4.7 `010b/4800/LOCKED/0.000 mA`，临时文件已清理、COM3 已释放。原始日志 `docs/logs/p2_eth_r14a.log`。
+- 14A 未通过，未改本地 0006 或 CT210 906、未同步 GPON 源码、未构建或声称产出 cb7 镜像。需要逐口插线对照 PHYAD、MAC/BBH 计数与源端口，并解决完整卸载后的 Dispatcher 初始化，再进入 14B。
+- approvals_allowed：仅 CT210 编译和 RAM 模块验证；无额外审批、重启、Flash/MTD 或 Windows 网络修改、commit/push。
+
+
+## R14B：CT 210 离线编译、打包及解包验证通过，未上板
+
+- 按大脑批复，完整暖态 rmmod/reload 与四铜口板级实插不作为本次离线打包门槛。`0006-bcm6856-xrdp-eth-coldboot-v108.patch` 替换旧 CFE RX 环实现，CT 210 同步路径 `target/linux/bcm4908/patches-6.12/906-bcm6856-xrdp-eth-diagnostic-driver.patch`；旧补丁保留 `/root/backup_906_v109.patch`。新补丁纯 LF，SHA256 `5c91cbd428346feacfb1c3615a0f39e54dfa9a07287b54b5c030706c46fa4cae`。在独立的干净 Kconfig/Makefile/驱动基线上 `git apply --check` 通过，OpenWrt 重新应用 906 成功，`CONFIG_BCM6856_XRDP_ETH=y`、DTS `brcm,bcm6856-xrdp-eth` 匹配。
+- cb7 采用内建 platform_driver、默认 eth0/MTU 1500、MAX_FRAME 1522、DT MAC 优先、默认非环回；保留标准 ARP，移除 CFE 0x0127e4c0 和旧 memremap 调用。仅 p0 已知路径，按 PHYAD1 链路与 10/100/1000 协商同步 MAC，PHYAD 1..4 状态记录。RX 坏 PD 清槽前进、计 rx_errors，对经边界和链检查的 BN 尝试 SA18；TX pending 时 250 us 轮询，空闲 1 ms，超时只在硬件交还描述符后恢复，不覆盖仍归硬件的链。未验证硬件永久卡住时的复位恢复，也未声称 4 口映射/VLAN/实线已验收。
+- 使用 `make -j4 V=s target/linux/clean`、`target/linux/compile` 和全量 `make -j4 V=s`，流水线退出 0。日志 `/root/cb7-stage/build.log` 有三个被 make 忽略的 TF-A/U-Boot 安装目标 `rmdir` 诊断，非驱动编译或镜像打包失败，不宣称日志字面零 error。新 vmlinux SHA256 `72081d7b6460ed71fa75aa1f0270520eb07e2df32b950853435bb21eb08779b0`。
+- GPON：用户给出的 `e6900c54de1430db7b6006d2936f11f372bf520881b129390b6b787da2454f79` 是已审计的 54,600 B `KCFLAGS=-DGPON_RAM_047` 试验模块的 SHA256，不是 C 源码。实际同步的仓库源码为 `711284ea5f2405ad819aa3173d0e68c464320ff005a2c9739671c3cfe7349d0d`，与 CT210 `/root/bench47.izxqZ7kN/bcm6856_gpon_rx.c` 字节一致；旧 CT 源在 `/root/cb7-stage/gpon.previous.c`。从本次 UBI 根文件系统提取的模块字符串为 `v0.4.7-phase1.14-cb6`，SHA256 `195bd8207d6a3bc03ca787d6d87834162484571d4aa6f3708375e3a289f751fc`。未改包编译选项或 autoload，`90-bcm6856-gpon-rx` 内容仍只有 `bcm6856_gpon_rx`，不得视为已验证的 38 步锁相启动配置。
+- CT210 `/root/cb7out/` 产物名共同前缀 `openwrt-bcm4908-generic-tianyi_tewa-1000g-`：
+  - `initramfs.bin`：28,276,744 B，UTC `2026-12-15 20:44:46.444532004`，SHA256 `878b57daa60fe2ba29bfadd62f36fc1fb27a89f54abd4804051e384c51592263`。
+  - `squashfs.ubi.bin` 与 `cfe.ubi.bin`：各 13,238,272 B，UTC `2026-12-15 20:44:51.985569667`，SHA256 `704c5e7f2607e6304f7941e9f11734ecc20e3b7b50f77317c744a570bb59d0f0`，字节完全一致。
+- 最终 initramfs 直接验证 cb7 存在、cb5 不在。UBI CRC 与 CFE bootfs 记录核验通过，拆除 Broadcom 20 B 封装后解压 LZMA，实际 UBI 内核 SHA256 `bffcecf6dfd3d880573bde1b88a3afdb9c4bebc04e9ba75f87aafc4ae45af53c`，同样含 cb7、不含 cb5。仅离线验证，未证明 RAM 启动后的 GPON 锁相、旧路径 WARNING 消失、实线吞吐或 Flash 门禁。
+- approvals_allowed：仅操作 CT210 构建树及离线镜像；未碰 COM3、光猫、重启、Flash/MTD、Windows 网络或 git commit/push。
