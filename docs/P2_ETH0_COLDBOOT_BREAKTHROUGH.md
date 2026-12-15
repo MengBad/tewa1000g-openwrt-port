@@ -409,3 +409,96 @@ BCM6856 GPON RX-only monitor        v0.4.7-phase1.14-cb6
 6. TX 走 SA30、PSRAM 多 BN、Core0+50 大端 PD、+dc=32、长度最后发布、门铃1；用 PD 消费与计数差验收，不能重复释放。stop 先禁入口与队列、同步 NAPI/中断、排空 DMA 再释放环、逆序恢复。验收须另获冷启许可，做无 CFE 冷启、ARP/双向流量、跨环持续压测、MTU1500 完整13107200 B SHA256、rx_bad_phys=0、零 Oops、GPON 不退化。未执行刷写。
 
 两臂已恢复配置和 eth0，清理临时文件并关闭 COM3；MIB、MDIO 读响应、硬件 BN 等动态状态不回写。approvals_allowed：未见额外审批事件。
+
+## R11 预检：CT210 SSH 超时，未编译、未加载（0/2）
+
+2026-12-16：10.0.0.221:22 Connection timed out；Windows 默认路由 192.168.42.129，未改 IP。logs/p2_eth_r11_preflight.log 仅为串口只读状态。未用旧模块，未触发 R12。
+
+poc/xrdp_r11.c 草案已删全池搜索，64槽发送前空基线、仅接受单个新大端 PD，排除 TX BN，要求 MAC 增量、BBH_RX0 INPKT=1、错误汇总零及含 nonce 的全部60字节匹配。hardware/bcm6856_src/xrdp/bcmbca_xrdp_api.c:28–67,117–174 给出 BN=w0>>14、长度=(w1>>2)&0x3fff、offset=(w2>>6)&127、清槽顺序3/2/0/1。uboot/net_port 同名接收函数只返回 -ENOSYS。rdp_drv_sbpm.c:46–61,108–126 的无上下文 free 用 HEADROOM_SIZE=18，非分配 SA30；硬件 ACK 未验证。27项候选中25项有表值，604/004只取队列0位，非原表全口掩码；未证明共享分发池状态、计数读清和 SA 适配，部署前需核验。配置按实际写入长度回滚。approvals_allowed：未观察到额外批准事件。
+
+
+## R11 实测：MAC 回环通过，BBH_RX0 分发拒收
+
+CT210 `make -j4`、strip、gzip level 9；vermagic `6.12.120 SMP mod_unload aarch64`。A 在 DSP 配置保护停，现场 `REORDER_CFG=0x00350000` 并非零；B 的 23 项写回读通过，但发包前 `errOR=1` 被 `counters(true)` 转成 `~0U`，触发 `-EIO`，在 SBPM alloc 之前。该汇总不能倒推 B 的具体寄存器。
+
+续跑 C（SHA256 `9877c4666a6e416acd1dd6c22918358372514c52fe86828f2492e0a1836adf82`）改为逐项差值并读两次基线。发送前两次 BBH_RX0 INPKT=0、各项错误=0，FIFO 0/64。TX BN=2047；本帧 GTPKT 3→4、GTBYT 192→256、GRPKT 1→2、GRBYT 64→128。BBH_RX0 `DISPCONG`（+0x11c，原厂 ELF）0→1，INPKT=0；DSP qin/out=0/0、task=0。未见新 PD，未访问候选 RX BN，也未发出 RX free。SA18/SA30 ACK 未验证。`rc=-61`。
+
+现场 Dispatcher 的 FLL head/tail 和 pool size 都是 0，且 23 项未开启 reorder；这与拒收一致，尚不能单独证明根因。原厂启动涉及共享描述符链、池状态和启用顺序；未证明与 GPON 的隔离、链的完整性及活动状态的可回滚性，不盲写、不冲第二次续跑。R12 门禁未通过。
+
+日志：`logs/p2_eth_r11_a.log`、`logs/p2_eth_r11_b.log`、`logs/p2_eth_r11_c.log`。LAN/RX/Core0 恢复 `bad=0`，CMD=`010000d8`，QEGPHY=`0010105f bad=0`；eth0 `UP,LOWER_UP`，临时文件清理并释放 COM3。GPON v0.4.7、010b、4800、LOCKED、0.000 mA；零 Flash 写、未重建 INIT_FREE。`approvals_allowed`：未观察到额外审批事件。
+
+
+## R11 Dispatcher 专项：代码已补，CT210 构建未完成
+
+按原厂表与 rdp_drv_dis_reor.c:123–153，候选补入 BDRAM 1023 项 next、FLL、公共/保证池及 reorder，限制队列 0 并保留 REORDER_CFG 高位；BDRAM 按专项授权保留，其余表项仍走回滚。没有上机验证。CT210 `/root/r11.MB8Is3gW` 已进入 make -j4，随后停滞，新 SSH 连接返回 `ssh: connect to host 10.0.0.221 port 22: Connection timed out`。取消本地等待，远端退出未确认。未用旧模块，专项 0/2，未操作 COM3、Flash 或 INIT_FREE，未启动 R12。approvals_allowed：用户批准本次 Dispatcher 初始化；未观察到额外工具审批事件。
+
+
+## R11 Dispatcher 专项 D/E：60B 回环通过，分发计数门槛未齐
+
+旧 CT210 构建目录已不存在；新建目录 make -j4，strip，校验 vermagic 6.12.120，gzip -9，逐端校验传输摘要。D：1023 项 BDRAM 和 33 项 RX 配置读回成功，但 INPKT=0，DISPCONG=1。E 按 data_path_6856.c:910 和 rdp_drv_dis_reor.c:228–246 加队列 0 限额及 QDES 头尾哨兵；SHA256 12ea1f9d0a91278d8927c88605ecd118806aa62f9d5ac3fc0c8c88277dd4d022。
+
+E：GTPKT 5→6、GTBYT 320→384、GRPKT 3→4、GRBYT 192→256；BBH_RX0 INPKT 0→1、DISPCONG=0。FIFO 发前 0/64，新增槽 0，PD 00000000/000000f0/80000000/00000000，TX BN=2047、RX BN=0，长度60，PD offset=0，PSRAM headroom=18。带独立 nonce 的 60B memcmp=0。原厂无上下文 SA18 释放，首次读 ACK=80008001，未对同一 BN 重复试 SA30。
+
+仍缺严格门禁之一：DSP qin/out=1/0、task=0。QDES BFOUT 与实时 task 字段不能直接视为累计完成计数；真实新 PD 证明分发已经发生，但不替代明确要求的计数正值。未为凑数修改统计控制或启动 R12。下一步先从 ELF/source 核实累计出队和任务事件统计模式，再制定采样。
+
+E：RX/LAN/Core0 恢复 bad=0，CMD=010000d8，QEGPHY=0010105f bad=0；专项 BDRAM 按批准保留，未宣称共享动态状态字节级回滚。eth0 UP,LOWER_UP，GPON v0.4.7 / 010b / 4800 / LOCKED / 0.000 mA；日志未见 Oops/Panic；清理 /tmp 并释放 COM3。零写 Flash、禁区或 INIT_FREE，未重启、提交或推送。approvals_allowed：沿用用户 Dispatcher 专项批准，未见额外工具审批。
+
+
+## R12 A：ethx0 注册/打开通过，收发与卸载验收未通过
+
+- R11 E 按大脑批复正式 PASS；不再以 `qout/task` 瞬时占用为门槛。
+- R12 候选 `poc/bcm6856_xrdp_coldboot_net.c` 及 `poc/bcm6856_xrdp_r12_hw.h`。源码核对：单 BN 步长 128 B，RX headroom 18 B，当前帧上限 110 B（MTU 96，未计 FCS）；多 BN 需按 SDK 的 BN connect 链及 GEN45 BN_NUM/BN0/BN1 构建，并单独验证 RX GET_NEXT、有效长度及整个链的释放。当前未实现或宣称支持 512/1400 B。
+- CT210 `make -j4` 构建 6.12.120 模块；UTC 2026-12-15 19:43:51.136324158，42432 B，MD5 `f6c76601584942efa7e314efc2957540`，与板端一致。只上传到 tmpfs；未发 INIT_FREE 命令。
+- 板端 `insmod`、`ip link set ethx0 up` 成功，日志 `ethx0: opened loopback=1 wire-frame limit=110`。板端无 `timeout`，BusyBox `ip` 不支持 `-s`，因此用户态发包未执行，没有 TX/RX、匹配帧或 SA18 验收值。已修改试验辅助程序使用进程内 alarm 和 sysfs 统计，但未重跑。
+- 清理阶段发送 `rmmod` 后串口返回新开机日志，随后 `uptime` 确认重启。未得到旧启动的 `stop ... restore bad=0`，没有 pstore，不能凭新启动日志认定旧启动无 Oops 或把重启直接归因于 rmmod。新启动出现 `WARNING: CPU: 0 PID: 1 at memremap+0x208/0x210`，不是已定位的 R12 调用栈。未主动重启。
+- 重启后串口只读核验：模块及 R12 临时文件不在，eth0 `UP,LOWER_UP` 仍属 br-lan，GPON v0.4.7 PLL `0x010b`/CAL `0x4800`/`LOCKED`/`0.000 mA`；COM3 已释放。原始记录 `docs/logs/p2_eth_r12.log`。非环回未测。再次上板前需保留完整串口崩溃尾部并核查 NAPI 停止、BBH/Dispatcher 入口关闭与 Core0 停止的先后关系。
+- approvals_allowed：本轮按 R12 批复做 RAM-only 试验，未申请额外工具审批，未写 Flash/MTD、未改 Windows 网络、未提交或推送。
+
+
+## R12 第 2 轮：冷启单 BN 回环与卸载 PASS
+
+- 修复 `undo[]` 容量少一项：按 `txcfg + rcfg + 8` 分配，并在 `setreg()` 写硬件前检查 `nr`。此前实际需 `txcfg + rcfg + 3`。新增冷启动门禁：仅 `INIT_FREE==0x817fc000` 发一次 `0x01ffc000`；轮询到硬件返回 `0x81ffc000`，再核查 `GL_BAC`。已就绪则复用，其余状态拒绝启动。实测 `817fc000->81ffc000 GL_BAC=0 free=2048`。
+- CT 210 `make -j4`，模块 43032 B，构建 UTC `2026-12-15 19:52:20.580269919`，CT、本机和板端 MD5 一致：`9ee8ac1ab23dd444d892694ccbdb4aeb`。
+- AF_PACKET 收到 12 帧逐字节匹配，11×60 B + 1×110 B（单 BN 上限），12 个唯一 nonce。sysfs：TX/RX 各 12 帧、各 770 B，双方 drops=0。`ip link set ethx0 down`：`TX=12 RX=12 matches=12 SA18_ACK=12 GTPKT_delta=12 invalid=0 pending=0 fault=0 restore bad=0`。之后 rmmod 成功，模块和临时文件均已清理。
+- `boot_id` 前后一致，无新增 Oops/Panic/WARNING；已有早期 `memremap` WARNING 未变化。eth0 恢复 `UP,LOWER_UP`、br-lan forwarding；GPON v0.4.7 仍为 `0x010b / 0x4800 / LOCKED / 0.000 mA`。COM3 已释放。
+- 原始日志 `docs/logs/p2_eth_r12_r2.log` 保留脚本 exit 1：内核 printk 插进测试程序 stdout，破坏逐行匹配。离线仅剔除插入的 RX printk 后核验全部 12 个 AF_PACKET 结果，与 `TEST_RC=0`、sysfs 和卸载统计一致；已调整工具缓冲用户态输出，未为修复解析器重跑硬件。非环回、MDIO、多 BN 和标准 MTU 未验收。
+- approvals_allowed：仅本轮冷态一次 INIT_FREE 和 RAM-only 加载；无额外审批、Flash/MTD 写入、Windows 网络改动或 git commit/push。
+
+
+## R13 A1：多 BN 候选已编译，首个 60 B 未收到 RX PD
+
+- SDK `uboot/net_port/drivers/net/bcmbca/xrdp/rdp_drv_sbpm.c:29–106,108–134,195–257,259–319`：PSRAM 步长 128；TX 分配 SA30，CONNECT 为 `from | BIT(14) | (to << 16)`，ACK/READY 检查；GET_NEXT 使用 `+0x24/+0x28`，判 busy、valid、null；SA18 以链头释放整链。`xrdp_tx_sbpm.c:196–220`：BN0 首段在 PD+12，BN1 末段在 PD+8，段数位 14..20、长度位 0..13；1514 B TX 12 BN，RX 在首段偏移为 18 时也需 12 BN。候选先串链后发布 PD；RX 限界、查重复和终结，随后整链释放。MTU=1500 是候选配置，并非验收结论。
+- CT210 `make -j4` 新模块 44568 B，UTC `2026-12-15 19:57:27.065808756`，CT/本机/目标 MD5 `dcbc2e9525a5b6b705439a017443e373`。梯度测试器使用不同长度及 nonce，板端 `ethx0` 成功打开。
+- A1 复用已就绪 SBPM，打开前 `GL_BAC=17/free=2031`。第一帧 60 B 用户态 `TEST_RC=2`；`GTPKT_delta=1`，没有 RX 帧、匹配或 SA18 ACK，`pending=1 invalid=0 fault=0`；卸载前 `GL_BAC=17/free_bn=2031` 与打开时相同，不能用来证明全部 2048 空闲或多 BN 零泄漏。测试未到 128–1514 B，不把 A1 归因于链格式；首帧就是单 BN。未重置共享池，未补跑门禁 B/MDIO。
+- `ip link set ethx0 down` 返回 `restore bad=0`，rmmod 完成；boot_id 不变，未增加 Oops/Panic/WARNING。eth0 `UP,LOWER_UP`、br-lan forwarding，GPON `v0.4.7 / 0x010b / 0x4800 / LOCKED / 0.000 mA`，已清理 RAM 文件并释放 COM3。原始记录 `docs/logs/p2_eth_r13.log`。
+- 下一步对比 R12 60 B 首帧同口径，采 UNIMAC GRPKT、BBH_RX INPKT/DISPCONG、Dispatcher 和 FIFO，先定位 RX PD 未出现的层；当前不建议合并主线。
+- approvals_allowed：R13 RAM-only；无额外审批，无 INIT_FREE 写入、Flash/MTD 写入、Windows 网络修改、提交或推送。
+
+
+## R13 A2：链路已到 BBH，FIFO 槽 12 出现非法 PD
+
+- 按批复以起止 free_bn 相等判净占用。仅加只读计数与停机 FIFO 全扫；TX 恢复 R12 的低半字最后发布，保留 PD+4 高半字中的 LAST 和 count[6:2]。GEN45 字段复核：BN_NUM 位 20:14，长度 13:0，BN0/BN1 位 17:0 分别在 +12/+8。没有新增 DSPTCHR 复位写入。
+- CT210 `make -j4`，46520 B，UTC `2026-12-15 20:02:21.815602865`，CT/本机/板端 MD5 `1460c91db85f8d33cfa36156e2082408`。
+- 60 B 首帧 `GTPKT +1 / GRPKT +1 / GRBYT +64 / BBH_INPKT +1`。BBH 读清诊断窗 `DISPCONG=0`，8 个 RXERR 均 0；DSP QDES `qin 12→13 / qout 10→11`，drop 窗停止采样 `1`；不能当累计差分。打开时 64 槽全空，停机非零仅槽 12，`PD=bc390000/0000ac90/80000000/00000000`，解码 `BN=192740`、`len=11044`，两者越界，不能把它当作真实 60 B PD，不能跳槽后盲目释放。槽 12 与 R12 已消费 12 槽对应，是持久生产者状态线索，不足以证明 FLL/QDES 是唯一根因。
+- 用户态 `TEST_RC=2`，TX/RX 完成统计均 0，`pending=1`。A 未通过，B 未启动，无 1514 B 验收。`GL_BAC=17/free_bn=2031→2031`，本轮净占用 0。下次先核实 Runner FIFO 生产者索引、生成 PD 的来源与 Dispatcher 动态状态的复位/初始化语义，再单变量修改；不靠扩大轮询范围或重建共享 SBPM 池掩盖非法描述符。
+- `restore bad=0`，rmmod 完成，前后 boot_id 相同，无新增 Oops/Panic/WARNING。eth0 恢复 `UP,LOWER_UP`，GPON `v0.4.7 / 0x010b / 0x4800 / LOCKED / 0.000 mA`，临时文件已清理、COM3 已释放。原始日志 `docs/logs/p2_eth_r13_r2.log`。
+- approvals_allowed：R13 RAM-only，无额外审批，未写 INIT_FREE/Flash/MTD，未改 Windows 网络，未提交或推送。
+
+
+## R13 A3：冷态满 MTU 载荷通过，SBPM 净占用门禁失败
+
+- `rdpa.ko` RU 符号核实：BBH_RX `+0x34` 是 `GENERAL_CONFIGURATION_FLOWCTRL`，`+0x68` 才是 `GENERAL_CONFIGURATION_RXRSTRST`；DSPTCHR `+0x990` 是 `...INTR_CTRL_0_ISR`，不是复位寄存器。Runner `+0x5c` 是 `CFG_PC_STS`，`+0` 为 GLOBAL_CTRL；未找到足以证明 FIFO 生产者独立清零的位域。未把表项当复位脉冲写入，也未推定保留全部 FLL 就能安全复用。
+- 按授权仅执行一次 `sync; reboot`。重新进入串口后用已由 CT210 `make -j4` 编译且未改动的 A2 诊断组做冷态对照，CT/本机/板端 MD5 `1460c91db85f8d33cfa36156e2082408`。冷态 SBPM `817fc000→81ffc000`，GL_BAC=0/free=2048；RX、Dispatcher 初始计数均 0。重启阶段输出被宿主 GBK 编码错误截断，但新的 boot_id 和冷态基线均已实测。
+- AF_PACKET 梯度 12/12 `exact=1`，两帧 1514 B 完整比对通过，sysfs TX/RX 各 12 帧、5672 B，双方 drops=0；GTPKT+12、GRPKT+12、GRBYT+5720（每帧含 4 B FCS），SA18_ACK=12，invalid/pending/fault=0、FIFO 空。**但 `GL_BAC 0→16 / free_bn 2048→2032`，发生在原生 eth0 重新打开前**，不能归因于 br-lan 背景流量。RX 链头 ACK 数不是 BN 个数；尚未区分 TX 回收、RX 链回收或延迟在途，不手工释放已经移交所有权的 BN。A 未全过，B 未启动，热重开尚未修复。
+- `restore bad=0`、rmmod 成功，测试期间 boot_id `ed6fedde-5b8a-411c-b3e1-4dd2aeae03cf` 不变，无新增 Oops/Panic/WARNING；eth0 与 GPON 恢复，RAM 临时文件清理并释放 COM3。原始记录 `docs/logs/p2_eth_r13_r3.log`。后续先按各帧长度分辨 SA30/SA18 回收与 GL_BAC 增量，并确认已知复位的独占作用域再测热重开。
+- approvals_allowed：一次软件重启与已批准的冷态 SBPM 初始化，均已执行；RAM-only 加载，无额外审批、Flash/MTD 刷写命令、Windows 网络修改或 git commit/push。
+
+
+## R13 R4：满 MTU 压测、同模块重新打开及卸载通过；非环回链路门禁未通过
+
+- 保留 SBPM/DSPTCHR/Core0/FIFO 消费者状态跨 `ndo_stop`/`ndo_open`，down 停 timer/NAPI、关 MAC，完整寄存器恢复仅在卸载。`loopback` 参数 0644，只在 open 时采样当次模式。非环回启用按真实 PHYAD1 链路报告 carrier，Clause-22 BMSR 双读与 AUXSTAT `0x19` 只读，不切换 MDIO 总线、不写 PHY 配置。CT210 `make -j4`；49112 B，UTC `2026-12-15 20:17:31.838927110`，三端 MD5 `fa3ca4ea3446b5d069c8ff41f288bbbc`。
+- G1 PASS：授权单次软件重启后的同一开机周期，256×1514 B，TX/RX 各 256 帧、387584 B，256 个独立 nonce 全部 exact=1，双方 drops=0，SA18_ACK=256，GTPKT+256。第 16、256 帧后及 down，GL_BAC 恒为 16/free_bn=2032。收发名义 BN 周转量 6144，未见累积泄漏；不把固定 16 个的物理归属判为已证。
+- G2 PASS：不卸载直接 down/up。梯度 12/12 exact，TX/RX 各 5672 B，drops=0，SA18_ACK=12，GL_BAC=16、free_bn=2032 不变；FIFO 消费者从 0 到 12。
+- G3 未通过：非环回模式成功打开；PHYAD 1/3/4 `BMSR=79c9/79c9 AUXSTAT=1000`，PHYAD2 `0000/0000 AUXSTAT=0000`（不当作有效链路），4 口未见 link up，速率/双工不可判。三帧已从 AF_PACKET 提交，但 Linux `tx_dropped=3`，`GTPKT_delta=0`；无 carrier 时不强制发包、不伪造链路。需接通 p0 对应铜口，使 PHYAD1 实测 link up 后复验。
+- G4 PASS：down 无 MAC disable 错误，rmmod `exit restore bad=0`，四项测试期间 boot_id `5cced517-8700-4f70-bfad-4136188ece31` 前后一致。启动时已有 memremap WARNING，测试未新增 Oops/Panic/WARNING；eth0 回到 UP,LOWER_UP，br-lan 转发恢复，GPON v0.4.7 `010b/4800/LOCKED/0.000 mA`。RAM 临时文件已清理，COM3 已释放。全轮脚本按 G3 失败退出 1。原始日志 `docs/logs/p2_eth_r13_r4.log`。
+- approvals_allowed：本轮一次授权 `sync; reboot`、冷态 SBPM 初始化与 RAM-only 测试；无额外审批、Flash/MTD 刷写命令、Windows 网络修改或 commit/push。
