@@ -526,3 +526,32 @@ E：RX/LAN/Core0 恢复 bad=0，CMD=010000d8，QEGPHY=0010105f bad=0；专项 BD
   - `squashfs.ubi.bin` 与 `cfe.ubi.bin`：各 13,238,272 B，UTC `2026-12-15 20:44:51.985569667`，SHA256 `704c5e7f2607e6304f7941e9f11734ecc20e3b7b50f77317c744a570bb59d0f0`，字节完全一致。
 - 最终 initramfs 直接验证 cb7 存在、cb5 不在。UBI CRC 与 CFE bootfs 记录核验通过，拆除 Broadcom 20 B 封装后解压 LZMA，实际 UBI 内核 SHA256 `bffcecf6dfd3d880573bde1b88a3afdb9c4bebc04e9ba75f87aafc4ae45af53c`，同样含 cb7、不含 cb5。仅离线验证，未证明 RAM 启动后的 GPON 锁相、旧路径 WARNING 消失、实线吞吐或 Flash 门禁。
 - approvals_allowed：仅操作 CT210 构建树及离线镜像；未碰 COM3、光猫、重启、Flash/MTD、Windows 网络或 git commit/push。
+
+
+## R15：无 TFTP 冷启确认当前铜口走 PHYAD1/p0，但仅协商百兆
+
+- R15 RAM 模块从 cb7 数据面同步：保留 ARP、MTU 1500/帧上限 1522、坏 RX PD 回收须先验证链、推进槽位并记错误、pending 250 us/空闲 1 ms、描述符交还后超时恢复，以及 1 秒只读 MDIO 与 10/100/1000 MAC 配速。CT210 `make -j4`，52232 B，UTC `2026-12-15 20:50:22.998819592`，CT/本机/板端 MD5 `f9b452edf77016922bd46bad37f19b11`。
+- 只执行一次授权 `sync; reboot`，默认启动当前板端系统，无 CFE TFTP 交互；新 boot_id `3a67c645-466d-4fa6-b915-fc22da0ce685`。首段串口上传受启动期 printk 插行干扰，在同 boot_id 取消 ash 续行提示后恢复上传，没有二次重启。仅向 `/tmp` tmpfs 写模块。原生 eth0 down，ethx0 加入 br-lan，确认桥上原有 192.168.1.1/24。
+- Windows `Get-NetAdapter`/CIM 只读调用返回拒绝访问；通过 .NET NetworkInterface 和 netsh 只读取证：Realtek PCIe GbE Family Controller（以太网，既有 192.168.1.2/24）从 Down 变 Up，`Speed=100000000`。板端 108.305305 打开后约 5.18 s，PHYAD1 `BMSR=79e9/79ed AUXSTAT=ed3c link=1 speed=100 duplex=full`，PHYAD3/4 未见 link，PHYAD2 全零。随后 ethx0 加入 forwarding。p0 UNIMAC GTPKT/GRPKT 各 +1、BBH_RX0 INPKT +1，Linux TX/RX 各 1、SA18_ACK=1。锁定当前所插链路 PHYAD1/p0/BBH_RX0，不推断其他物理口。探活首次读取 carrier 时协商尚未完成，后续驱动与 Windows 的同窗证据仅证明百兆，不证明千兆。
+- 千兆硬门禁不满足；未运行 ping、SSH、13 MB SCP。Windows 侧已准备 13107200 B 测试文件 SHA256 `cd8f15386f9beb74084da54d5b039fa7d4b11f7189d67b07a69d9f1b83675ae9`，未向板端上传。未判定大流量零泄漏；本轮 `free_bn 2032→2032`、invalid/pending/fault=0。
+- 门禁 4：`exit restore bad=0`，同一 boot_id，未新增 Oops/Panic/WARNING；板端 eth0 恢复 UP,LOWER_UP，GPON v0.4.7 `010b / 4800 / LOCKED / 0.000 mA`，临时文件清理、COM3 释放。原始日志 `docs/logs/p2_eth_r15_cable.log`。后续用已知可达千兆的四对网线复验，再只读核对双方 1000BASE-T 广告/协商，待 carrier 稳定后跑四级门禁；本轮不再重启或强制速率。
+- approvals_allowed：仅一次软件重启与冷态 RAM 验证；未修改 Windows 网卡配置，未写 Flash/MTD 或光口寄存器，未提交或推送。
+
+
+## R15 第 2 轮：确认本端通告千兆；实线百兆转发可见，受控 IP/SCP 未执行
+
+- CT210 `make -j4` 构建 53184 B，UTC `2026-12-15 20:56:57.280499555`，CT/本机/板端 MD5 `993e8f6f2b62ae55f985d48eacb133a6`。授权一次 `sync; reboot`，默认启动，无 TFTP；`boot_id=4a83290c-d5a1-45d4-92ff-11a66685b04f`。后续恢复都沿用此 boot_id，无第二次重启。
+- PHYAD1 实测 `BMCR=1140 BMSR=79ed ANAR=0141 ANLPAR=cde1 CTRL1000=0e00 STAT1000=0000 AUXSTAT=ed3c`。`CTRL1000[9]=1`，板端广告 1000BASE-T Full；`STAT1000[11:10]=0`，当次未见对端千兆能力。Realtek 只读注册项 `*SpeedDuplex=0`，驱动枚举明确为“自动侦测”（另有“1.0 Gbps 全双工”选项），未配置强制百兆。两侧证据缩小到千兆通告/训练未达成，尚不能只凭这些寄存器在网线、接触、对端 PHY 行为间定因。`UNIMAC p0 CMD=010000d7 speed_field=1 duplex=full`，与 100 Mbps Full 一致。
+- ethx0 实际进入 br-lan forwarding，后台流量 Linux TX=7/RX=47、GTPKT +7、GRPKT +47、BBH_INPKT +47、SA18_ACK=47；invalid/pending/fault=0，GL_BAC=16/free_bn=2032 起止一致。不是压力数据。串口异步 printk 打乱开口命令开始标记；结束标记 `__R15E__0` 和后续 dmesg 均证实开口成功，但脚本仍进入清理。**ping、SSH、13 MB SCP 均未发起**，无 RTT/吞吐/SHA256 对端结果。本轮最后打开后 FIFO 消费者已达 47，完整卸载后不再用未验收的暖态重载冒充冷态；未追加未经批准的重启。脚本已改为开口指令仅检结束码、再查询真实 carrier（未对其重跑）。
+- 门禁 4 通过：`exit restore bad=0`，`boot_id` 不变、无新增 Oops/Panic/WARNING，eth0 恢复 `UP,LOWER_UP`，GPON `v0.4.7 / 010b / 4800 / LOCKED / 0.000 mA`，临时文件已清理且模块不在，COM3 已释放。原始日志 `docs/logs/p2_eth_r15_r2.log`。
+- approvals_allowed：一次授权软件重启和 RAM 验证；无 Flash/MTD 写入、GPON 光口操作、Windows 网卡配置修改或 commit/push。
+
+
+## R15 第 3 轮：百兆实线 SSH/SCP 通过，Windows 默认 ping 未通过
+
+- 复用上一轮 53184 B 模块，MD5 `993e8f6f2b62ae55f985d48eacb133a6` 三端匹配，未重编。按批准一次软件 `sync; reboot`，无 TFTP；本轮验证阶段 boot_id 一致。`ethx0` 以 MTU 1500 加入 br-lan；PHYAD1 `BMSR=79ed CTRL1000=0e00 STAT1000=0000 AUXSTAT=ed3c`，`UNIMAC p0 CMD=010000d7`，板端 carrier=1，Windows Realtek Up/100000000 bps，100 Mbps 全双工。
+- 门禁 1 未过：Windows `ping -4 -n 5` 五次均本地 `PING: transmit failed. 常见故障。`，5 发 0 收，100% 损失，无 RTT。该命令未绑定源地址；后续 SSH/SCP 明确绑定了 `192.168.1.2`，不能把 ping 的本地发送失败当成光猫丢 ICMP。
+- 门禁 2 PASS：绑定 `192.168.1.2` SSH 实际到达 `192.168.1.1`，返回 uptime、`/tmp` tmpfs 剩余 217.1 MiB、`ethx0 UP,LOWER_UP mtu 1500 master br-lan`。
+- 门禁 3 PASS：绑定同一源地址执行 `scp -O`，板端精确 13107200 B，双端 SHA256 `cd8f15386f9beb74084da54d5b039fa7d4b11f7189d67b07a69d9f1b83675ae9`。从 SCP 开始至板端大小/哈希核对及删除结束约 2.000 秒（端到端 6.554 MB/s，非纯链路吞吐）。包统计（压测前→后）：RX packets 63→9670、bytes 7450→13664410；TX packets 27→3413、bytes 3448→211688；RX dropped 3→3、TX dropped 0→0、RX/TX errors 均 0。新增 9607 个 RX 帧含后台与协议开销，未抓包逐帧断言都为 1500 B TCP。压力中 `GL_BAC=23/free=2025` 出现过，停机回到 `GL_BAC=16/free=2032`，与开口基线相同；`SA18_ACK=9670`、RX FIFO 空，未观察到净 BN 泄漏。
+- 门禁 4 PASS：`exit restore bad=0`，测试阶段 boot_id 不变、无新增 Oops/Panic/WARNING，eth0 恢复 UP,LOWER_UP，GPON v0.4.7 `010b / 4800 / LOCKED / 0.000 mA`，临时文件均已清理、COM3 已释放。原始日志 `docs/logs/p2_eth_r15_r3.log`。千兆及 Windows ICMP 门禁仍未通过。
+- approvals_allowed：一次授权软件重启与复用 RAM 模块验证；无 TFTP、Flash/MTD 写入、GPON 光口操作、Windows 网卡配置修改、提交或推送。

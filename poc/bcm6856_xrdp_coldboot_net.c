@@ -8,18 +8,21 @@
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <net/net_namespace.h>
+#include <linux/bitfield.h>
 #include "bcm6856_xrdp_r12_hw.h"
 
 #define STRIDE 128
 #define HEADROOM 18
-#define MAX_FRAME ETH_FRAME_LEN
+#define MAX_FRAME 1522
+#define UMAC_CMD_SPEED GENMASK(3, 2)
+#define UMAC_CMD_HD BIT(10)
 #define MAX_CHAIN DIV_ROUND_UP(MAX_FRAME + STRIDE - 1, STRIDE)
 #define NBN 2048
 #define NSLOT 64
 #define NDATA 4096
 #define NINST 8192
 #define NCTX 384
-static bool loopback = true;
+static bool loopback;
 module_param(loopback, bool, 0644);
 static const u32 physeq[] = {0x10115f,0x30115f,0x30111e,0x301100,0x101100,0x101000};
 enum { G, DATA, INST, SB, PS, DSP, TX, RX, DMA, MAC, PHY, MIB, MAPS };
@@ -41,6 +44,7 @@ struct r12 {
  struct { void __iomem *reg; u32 value; } undo[ARRAY_SIZE(txcfg)+ARRAY_SIZE(rcfg)+8];
  unsigned int nr, phy_steps, slot;
  bool claimed, core_saved, hw_ready, running, pending, failed, active_loop;
+ unsigned long tx_deadline;
  u32 tx_mib, ack, invalid, matches, fault, hwtx0;
  u32 bac0, gr0, gb0, rfcs0, flr0;
  u16 tx_chain[MAX_CHAIN];
@@ -50,6 +54,7 @@ struct r12 {
  u8 rx_data[MAX_FRAME];
  struct rtnl_link_stats64 stats;
 };
+
 static struct net_device *device;
 
 static int setreg(struct r12 *p, void __iomem *r, u32 value)
@@ -188,7 +193,9 @@ static int setup_hw(struct r12 *p)
  for(i=0;i<ARRAY_SIZE(rcfg);i++) {
   r=cfg_reg(p,rcfg[i].a);
   if(!r || readl(r)==0xdeadbeef || readl(r)==~0U ||
-     setreg(p,r,rcfg[i].v|(rcfg[i].a==0x82d80000 ? readl(r)&0xffff0000 : 0))) return -EIO;
+     setreg(p,r,(rcfg[i].a==0x82d94028 || rcfg[i].a==0x82d9402c ?
+                (MAX_FRAME+ETH_FCS_LEN)*0x10001u : rcfg[i].v)|
+                (rcfg[i].a==0x82d80000 ? readl(r)&0xffff0000 : 0))) return -EIO;
  }
  if(setreg(p,p->m[G]+0x44,0x826) || setreg(p,p->m[G]+0x4c,4)) return -EIO;
  p->hwtx0=readl(p->m[MIB]+0xa8);
@@ -248,6 +255,7 @@ static netdev_tx_t transmit(struct sk_buff *skb, struct net_device *nd)
  }
  p->tx_count=count; p->tx_len=n; p->tx_mib=readl(p->m[MIB]+0xa8);
  p->pending=true;
+ p->tx_deadline=jiffies+max_t(unsigned long,1,HZ/4);
  netif_stop_queue(nd);
  writel(0,pd);
  iowrite32be(0x80000000|(count<<14),pd+4);
@@ -275,12 +283,12 @@ static bool release_chain(struct r12 *p, u32 bn, bool rx)
  u32 v;
  writel(bn|(18U<<14)|BIT(31),s+0x38);
  if(readl_poll_timeout_atomic(s+0x3c,v,v&BIT(31),1,1000) || !(v&1))
-  return failed(p,4);
+  return rx ? false : failed(p,4);
  if(rx) p->ack++;
  return true;
 }
 
-static int copy_rx_chain(struct r12 *p, u32 bn, u32 len, u32 skip)
+static int walk_rx_chain(struct r12 *p, u32 bn, u32 len, u32 skip, bool copy)
 {
  void __iomem *s=p->m[SB];
  u16 seen[MAX_CHAIN];
@@ -288,19 +296,19 @@ static int copy_rx_chain(struct r12 *p, u32 bn, u32 len, u32 skip)
  u32 reply;
  if(skip>=STRIDE) return -EINVAL;
  for(;;) {
-  unsigned int bytes=min_t(unsigned int,len-pos,STRIDE-skip);
+  unsigned int bytes=copy ? min_t(unsigned int,len-pos,STRIDE-skip) : 0;
   if(bn>=NBN || count>=ARRAY_SIZE(seen)) return -EINVAL;
   for(i=0;i<count;i++) if(seen[i]==bn) return -EINVAL;
   if(p->active_loop && p->pending)
    for(i=0;i<p->tx_count;i++) if(p->tx_chain[i]==bn) return -EINVAL;
   seen[count++]=bn;
-  memcpy_fromio(p->rx_data+pos,p->m[PS]+bn*STRIDE+skip,bytes);
+  if(bytes) memcpy_fromio(p->rx_data+pos,p->m[PS]+bn*STRIDE+skip,bytes);
   pos+=bytes; skip=0;
   writel(bn,s+0x24);
   if(readl_poll_timeout_atomic(s+0x28,reply,!(reply&BIT(30)),1,1000)) return -ETIMEDOUT;
   if(!(reply&1)) return -EIO;
-  if(reply&BIT(15)) return pos==len ? 0 : -EMSGSIZE;
-  if(pos==len) return -EMSGSIZE;
+  if(reply&BIT(15)) return !copy || pos==len ? 0 : -EMSGSIZE;
+  if(copy && pos==len) return -EMSGSIZE;
   bn=(reply>>1)&0x3fff;
  }
 }
@@ -315,25 +323,32 @@ static int poll(struct napi_struct *napi, int budget)
   struct sk_buff *skb=NULL;
   void __iomem *pd;
   u32 w,bn,len,off;
-  bool match=false;
+  bool match=false,reclaim=false;
   spin_lock_irqsave(&p->lock,flags);
-  if(p->failed) goto unlock_stop;
   pd=p->m[DATA]+0x800+16*p->slot;
   w=ioread32be(pd+4);
   if(!w) goto unlock_stop;
   bn=ioread32be(pd)>>14;
   off=(ioread32be(pd+8)>>6)&127;
   len=(w>>2)&16383;
-  if(bn>=NBN || (w&BIT(16)) || len<ETH_HLEN || len>MAX_FRAME ||
-     copy_rx_chain(p,bn,len,HEADROOM+off)) {
-   p->invalid++; failed(p,5); goto unlock_stop;
+  if(bn<NBN && !(w&BIT(16)) && len>=ETH_HLEN && len<=MAX_FRAME &&
+     !walk_rx_chain(p,bn,len,HEADROOM+off,true)) {
+   match=p->active_loop && p->pending && len==p->tx_len && !memcmp(p->rx_data,p->tx_data,len);
+   skb=netdev_alloc_skb_ip_align(p->nd,len);
+   if(skb) skb_put_data(skb,p->rx_data,len);
+   reclaim=true;
+  } else {
+   p->invalid++;
+   p->stats.rx_errors++;
+   /* Never pass an out-of-range, non-SBPM or unverified chain to FREE. */
+   reclaim=bn<NBN && !(w&BIT(16)) && !walk_rx_chain(p,bn,0,0,false);
   }
-  match=p->active_loop && p->pending && len==p->tx_len && !memcmp(p->rx_data,p->tx_data,len);
-  skb=netdev_alloc_skb_ip_align(p->nd,len);
-  if(skb) skb_put_data(skb,p->rx_data,len);
   writel(0,pd+12); writel(0,pd+8); writel(0,pd); wmb(); writel(0,pd+4);
-  if(readl(pd+4)) {failed(p,6); dev_kfree_skb_any(skb); goto unlock_stop;}
-  if(!release_chain(p,bn,true)) {dev_kfree_skb_any(skb); goto unlock_stop;}
+  if(readl(pd+4) || (reclaim && !release_chain(p,bn,true))) {
+   p->stats.rx_errors++;
+   dev_kfree_skb_any(skb);
+   skb=NULL;
+  }
   p->slot=(p->slot+1)%NSLOT;
   done++;
   if(skb) {
@@ -348,7 +363,7 @@ static int poll(struct napi_struct *napi, int budget)
   break;
  }
  spin_lock_irqsave(&p->lock,flags);
- if(!p->failed && p->pending && (!p->active_loop || (p->matches==p->stats.tx_packets+1)) &&
+ if(!p->failed && p->pending && (!p->active_loop || p->matches>p->stats.tx_packets) &&
     readl(p->m[MIB]+0xa8)!=p->tx_mib && !(ioread32be(p->m[DATA]+0x54)&0x3fff)) {
   p->stats.tx_packets++; p->stats.tx_bytes+=p->tx_len;
   p->pending=false;
@@ -357,6 +372,13 @@ static int poll(struct napi_struct *napi, int budget)
    netdev_info(p->nd,"checkpoint TX=%llu RX=%llu GL_BAC=%u free_bn=%u\n",
                p->stats.tx_packets,p->stats.rx_packets,bac,bac<=NBN?NBN-bac:0);
   }
+  if(READ_ONCE(p->running)) netif_wake_queue(p->nd);
+ } else if(!p->failed && p->pending && time_after_eq(jiffies,p->tx_deadline) &&
+           !(ioread32be(p->m[DATA]+0x54)&0x3fff)) {
+  /* Descriptor consumed; hardware owns BN reclamation even if the frame
+   * never reached the MAC/loopback. Never overwrite a live descriptor. */
+  p->stats.tx_errors++;
+  p->pending=false;
   if(READ_ONCE(p->running)) netif_wake_queue(p->nd);
  }
  spin_unlock_irqrestore(&p->lock,flags);
@@ -369,7 +391,7 @@ static enum hrtimer_restart tick(struct hrtimer *t)
  struct r12 *p=container_of(t,struct r12,timer);
  if(!READ_ONCE(p->running)) return HRTIMER_NORESTART;
  napi_schedule(&p->napi);
- hrtimer_forward_now(t,ms_to_ktime(1));
+ hrtimer_forward_now(t,ns_to_ktime(READ_ONCE(p->pending)?250000:1000000));
  return HRTIMER_RESTART;
 }
 
@@ -416,13 +438,13 @@ static int mdio_read(void __iomem *m, void __iomem *sel, unsigned int id, unsign
  return v&BIT(28)?-EIO:v&0xffff;
 }
 
-static bool log_copper_links(struct r12 *p)
+static int log_copper_links(struct r12 *p)
 {
  struct net_device *nd=p->nd;
  static const int rate[]={0,10,10,100,0,100,1000,1000};
  void __iomem *m=ioremap(0xff802060,8), *sel=ioremap(0xff85a068,4);
  unsigned int id;
- bool link0=false;
+ int mode0=0;
  if(!m || !sel) goto out;
  for(id=1;id<=4;id++) {
   int latched=mdio_read(m,sel,id,1), live,aux,mode;
@@ -438,25 +460,50 @@ static bool log_copper_links(struct r12 *p)
    netdev_info(nd,"PHYAD=%u BMSR=%04x/%04x AUXSTAT=%04x link=%u speed=%d duplex=%s\n",
               id,latched,live,aux,!!(live&4),(live&4)?rate[mode]:0,
               (live&4)&&rate[mode]?(mode==2||mode==5||mode==7?"full":"half"):"unknown");
+  if(id==1 && (live&4) && (p->phy_state[id-1]==~0U || !(p->phy_state[id-1]&BIT(18)))) {
+   int bmcr=mdio_read(m,sel,id,0), anar=mdio_read(m,sel,id,4);
+   int lpa=mdio_read(m,sel,id,5), gctl=mdio_read(m,sel,id,9);
+   int gstat=mdio_read(m,sel,id,10);
+   if(bmcr<0 || anar<0 || lpa<0 || gctl<0 || gstat<0)
+    netdev_warn(nd,"PHYAD=1 register read error: %d/%d/%d/%d/%d\n",bmcr,anar,lpa,gctl,gstat);
+   else
+    netdev_info(nd,"PHYAD=1 Clause22 BMCR=%04x BMSR=%04x ANAR=%04x ANLPAR=%04x CTRL1000=%04x STAT1000=%04x AUXSTAT=%04x\n",
+                bmcr,live,anar,lpa,gctl,gstat,aux);
+  }
   p->phy_state[id-1]=(u32)live<<16|aux;
   /* Until the board map is verified, retain the R13 p0 policy only. */
-  if(id==1) link0=(live&4) && (aux&4) && mode==7;
+  if(id==1 && (live&4) && (aux&4) && rate[mode]) mode0=mode;
  }
  out:
  if(m) iounmap(m);
  if(sel) iounmap(sel);
- return link0;
+ return mode0;
 }
 
 static void copper_poll(struct work_struct *work)
 {
  struct r12 *p=container_of(to_delayed_work(work),struct r12,link_work);
- bool link;
+ unsigned long flags;
+ u32 old,cmd,speed;
+ int mode;
  if(!READ_ONCE(p->running)) return;
- link=log_copper_links(p);
+ mode=log_copper_links(p);
  if(!READ_ONCE(p->running)) return;
- if(link) netif_carrier_on(p->nd);
- else netif_carrier_off(p->nd);
+ if(!mode) netif_carrier_off(p->nd);
+ else {
+  speed=mode<=2?0:mode<=5?1:2;
+  spin_lock_irqsave(&p->lock,flags);
+  old=readl(p->m[MAC]+8);
+  cmd=(old&~(UMAC_CMD_SPEED|UMAC_CMD_HD))|FIELD_PREP(UMAC_CMD_SPEED,speed);
+  if(mode==1 || mode==3 || mode==6) cmd|=UMAC_CMD_HD;
+  if(cmd!=old && !p->pending) {writel(cmd,p->m[MAC]+8);old=readl(p->m[MAC]+8);}
+  if(old==cmd && !netif_carrier_ok(p->nd))
+   netdev_info(p->nd,"UNIMAC p0 CMD=%08x speed_field=%u duplex=%s\n",old,
+               (unsigned int)FIELD_GET(UMAC_CMD_SPEED,old),old&UMAC_CMD_HD?"half":"full");
+  if(old==cmd) netif_carrier_on(p->nd);
+  else netif_carrier_off(p->nd);
+  spin_unlock_irqrestore(&p->lock,flags);
+ }
  schedule_delayed_work(&p->link_work,HZ);
 }
 
@@ -477,6 +524,7 @@ static int open_net(struct net_device *nd)
   }
   /* Save the original command exactly once for module_exit. */
   rc=setreg(p,p->m[MAC]+8,0x010000d8);
+  if(!rc) rc=setreg(p,p->m[MAC]+0x14,MAX_FRAME+ETH_FCS_LEN);
   if(rc) {restore(p);return rc;}
   p->hw_ready=true;
   p->slot=0;
@@ -516,7 +564,7 @@ static int stop_net(struct net_device *nd)
  netif_tx_disable(nd);
  hrtimer_cancel(&p->timer);
  /* Allow the last TX and any looped RX to complete before stopping the core. */
- for(i=0;i<50;i++) {
+ for(i=0;i<300;i++) {
   napi_schedule(&p->napi);
   usleep_range(1000,1500);
   if(!READ_ONCE(p->pending)) break;
@@ -534,6 +582,13 @@ static int stop_net(struct net_device *nd)
  return 0;
 }
 
+static void cb7_tx_timeout(struct net_device *nd, unsigned int queue)
+{
+ struct r12 *p=netdev_priv(nd);
+ if(READ_ONCE(p->running)) napi_schedule(&p->napi);
+ netdev_warn(nd,"XRDP TX watchdog queue %u; retaining hardware-owned descriptors\n",queue);
+}
+
 static int guard_eth0(struct notifier_block *nb, unsigned long event, void *info)
 {
  struct net_device *nd=netdev_notifier_info_to_dev(info);
@@ -544,6 +599,8 @@ static int guard_eth0(struct notifier_block *nb, unsigned long event, void *info
 static struct notifier_block guard={.notifier_call=guard_eth0};
 static const struct net_device_ops ops={
  .ndo_open=open_net,.ndo_stop=stop_net,.ndo_start_xmit=transmit,.ndo_get_stats64=get_stats,
+ .ndo_set_mac_address=eth_mac_addr,.ndo_validate_addr=eth_validate_addr,
+ .ndo_tx_timeout=cb7_tx_timeout,
 };
 
 static int __init r12_init(void)
@@ -561,11 +618,15 @@ static int __init r12_init(void)
  INIT_DELAYED_WORK(&p->link_work,copper_poll);
  nd->netdev_ops=&ops;
  nd->features=0; nd->hw_features=0;
- nd->mtu=MAX_FRAME-ETH_HLEN; nd->max_mtu=nd->mtu;
+ nd->mtu=ETH_DATA_LEN; nd->max_mtu=ETH_DATA_LEN;
  nd->min_mtu=68;
- nd->flags|=IFF_NOARP;
+ nd->watchdog_timeo=HZ;
  nd->tx_queue_len=32;
- eth_hw_addr_random(nd);
+ {
+  struct net_device *native=dev_get_by_name(&init_net,"eth0");
+  if(native) {eth_hw_addr_set(nd,native->dev_addr);dev_put(native);}
+  else eth_hw_addr_random(nd);
+ }
  netif_carrier_off(nd);
  device=nd;
  rc=register_netdevice_notifier(&guard);
@@ -592,4 +653,4 @@ static void __exit r12_exit(void)
 module_init(r12_init);
 module_exit(r12_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("BCM6856 XRDP R13 chained-SBPM copper bring-up netdev");
+MODULE_DESCRIPTION("BCM6856 XRDP R15 wired chained-SBPM copper bring-up netdev");
