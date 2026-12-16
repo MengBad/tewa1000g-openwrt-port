@@ -1,6 +1,6 @@
 # TEWA-1000G 主线 OpenWrt 25.12（Linux 6.12.120）硬件支持矩阵与开源边界
 
-> 整理：2026-12-16 · 纯离线只读快照 · 证据口径：`0004-arm64-dts-bcmbca-add-tewa-1000g.patch` + `docs/` 实测记录
+> 整理：2026-12-16 · 含 M2 实机复测 · 证据口径：`0004-arm64-dts-bcmbca-add-tewa-1000g.patch` + `docs/` 实测记录
 > 状态标记：**[验]** 有实机/日志铁证 · **[就绪]** 已进 DTS/镜像或 RAM 验证、未持久化 · **[规划]** 未实现 · **[边界]** 开源侧受限
 > 本文件不替代任何实机验收；版本与口径冲突处如实标注，不把推断写成结论。
 
@@ -19,7 +19,7 @@
 | LED | 10 颗前面板 GPIO LED，全 GPIO_ACTIVE_LOW | [就绪] | power/los/pon/internet/voip/usb/lan1-4；O1→O2 现场以 `los` 灭 / `pon` 常亮判光同步 |
 | 按键 | Reset，GPIO82（bank2 bit18）→ KEY_RESTART → procd failsafe | [就绪] | `gpio-keys-polled`，poll=60ms；OpenWrt 层已清理 `gpio_button_hotplug` 与重复 `gpio-keys-polled` 冲突，仅保留一处 |
 | I2C / DDM | i2c@ff802100（brcm,brcmper-i2c，100kHz），SFF-8472 光模块 EEPROM/DDM | [就绪] | Milestone 2A；gpon-watch 只读 Temp/Vcc/TX_Bias/TX_Power/RX_Power |
-| GPON 光口 | RX-only 驱动 v0.4.7-phase1.14-cb6 | [验/边界] | 书桌无光锁相 `PLL_LOCK(0xd128)=0x010b (bit8=1)`、`CAL_STATUS(0xd01e)=0x4800`；五重 TX 硬件熔断 LOCKED、`TX_Bias=0.000 mA`；O1→O2 实插验收单就绪。O2→O5 须单独授权 + 光功率计/OLT 时序验证，当前未放行 |
+| XG-PON1 光口 | RX-only v0.5.3，2026-12-16 | [验/边界] | [M2 实测](M2_XGPON1_LIVE_FIBER_RX_SYNC.md) 30.18 秒 10/10 同步，ΔSFC 241399，BIP/FEC 错误计数 0，广播 PLOAM 20，六重熔断通过，TX_Bias 0.000 mA。已写入 overlay，未测重启和 ONU 注册 |
 | Watchdog / Thermal | wdt0 syscon@ff800480（现仅 syscon-reboot）；Thermal 无 DTS 节点 | [规划] | 软件 reboot 已用；真正 watchdog 驱动与 thermal 归入 P2 |
 
 > 版本口径：`v3.0.0-cb7` 已合入 `mainline_6.12_patches/0006-bcm6856-xrdp-eth-coldboot-v108.patch`（commit `a254516`），5GHz 卡 `14e4:4360` 实机 `bcma0` 读出 `chip id 0x4352 rev 0x03`。
@@ -38,12 +38,12 @@
 
 - 当前从 `Boot image=0`（mtd1）启动；刷机/切槽前必读 `/proc/mtd` 与 cmdline 复核分区和 Boot image。
 - **一键退回原厂**：CFE 交互（`ty`）执行 `c` 改 `Boot image` 为 1 → 从 mtd2 原厂系统启动；全程不擦不写任何 mtd。
-- **GPON 驱动软件回滚**（纯 UBIFS overlay，不刷 mtd）：`cp /root/bcm6856_gpon_rx.ko.v044.bak /lib/modules/6.12.120/bcm6856_gpon_rx.ko && sync && reboot`；logger 用 `/root/gpon-fiber-logger.sh.v047.bak` 还原。备份基线：驱动 52872 B / MD5 `a032f340ae3dd0cf0f653e0cbd042e7f`。
+- **光口回滚**：当前退路为同目录 `bcm6856_gpon_rx.ko.v047.bak`，校验值和操作顺序见 [M2](M2_XGPON1_LIVE_FIBER_RX_SYNC.md)。
 
 ## 三、下一步路线图（单变量、判据前置、可回滚）
 
 1. **cb7 / mtd1 冷启验收**：沿用 R15 口径补千兆——换已知可达千兆的网线，核对双方 1000BASE-T 广告/协商，carrier 稳定后跑 ping/SSH/13MB 门禁（SHA256 一致、`rx_bad_phys=0`、0 Oops）。当前百兆 SCP 已过，千兆未过。
-2. **弱电箱 60 秒 O1→O2 实插**：只带光猫 + 电源 + 跳线，看 `los` 灭 / `pon` 常亮；回书桌 `scp root@192.168.1.1:/root/fiber_test.log`，五项全绿（`RX_Power > -28dBm`、`LOF 1→0`、PLOAM 计数 >0、抓到真实下行帧、`TX_Bias` 恒 0）。
+2. **光口后续**：延长纯 RX 观察窗口，单独验证冷启动和 LED 行为。同步以接收状态及计数为准。
 3. **多 LAN 口 p1..p3 + Watchdog（cb8）**：逐口插线对照 PHYAD ↔ MAC/BBH ↔ 源端口映射，清掉暖态 Dispatcher 遗留后扩展；补真正 watchdog 驱动。
 4. **O2→O5 评估**：须单独书面授权 + 光功率计/衰减器或迷你 OLT；逐锁释放 TX 三锁、`dev=0x900` 页、LBE ns 级突发、真实 SN/LOID、GEM 数据面，全程 fail-safe。
 

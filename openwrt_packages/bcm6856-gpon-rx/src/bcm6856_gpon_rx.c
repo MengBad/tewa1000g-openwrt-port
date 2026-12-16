@@ -1,162 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/*
- * bcm6856_gpon_rx.c -- BCM6856 (TEWA-1000G) GPON Phase-1.6 RX-ONLY driver.
- *
- * DRV_VER: v0.4.7-phase1.14-cb6 (38-step experiment: RAM build only)
- *
- * ===========================================================================
- * v0.4.4 FIXES (SerDes PLL_LOCK 0xd128 == 0x0000 root cause)
- * ===========================================================================
- *  1. rx45[]: every "mov w2,w3" step was written with val=0 in v0.4.3.
- *     writePONSerdesReg packs PMI_LP2=(val<<16)|(~mask&0xffff), so the two
- *     d154 entries must carry val=0x2000 (PLL reset release), not 0.  Fixed
- *     all w2==w3 entries (d001/d003/d02b/d07c/d081/d010/d040) to val=aux per
- *     bcm_pondrv.ko disassembly + Classify.md §4.
- *  2. serdes_rx_only_init(): default RX_OSR_MODE to 4 (vendor GPON 2.488G)
- *     and add WAN_PLL0_LCREF_SEL(bit2) alongside REFIN_EN -- both were absent
- *     (measured MISC_2=0x286, PLL=0x001 on cb6 v0.4.3).
- *  3. debugfs/serdes_pmi: read-only echo of 0xd080/0xd092/0xd070 to verify
- *     the PMI writes actually landed.  No new writes, no TX registers touched.
- *   ALL FIVE TX fuses and the GEARBOX TXPG/TXFIFO reset lock remain intact.
- *
- * ===========================================================================
- * WHY THIS REWRITE EXISTS (the decisive register-offset bug)
- * ===========================================================================
- * The vendor module gponstack.ko describes every register with a 56-byte
- * `ru_reg_rec`:
- *      +0x08 u32  addr   <- BYTE OFFSET INSIDE THE BLOCK (4-byte aligned)
- *      +0x18 u32  index  <- GLOBAL REGISTER SEQUENCE NUMBER (0x57,0x58,...)
- * Phase-1 read `index` as if it were a byte offset.  Consequences:
- *
- *   RCVR_STATUS  read at 0x82db1057 (readb)  instead of 0x82db1000 (readl)
- *   RCVR_CONFIG  read at 0x82db1058 (readb)  instead of 0x82db1004 (readl)
- *   TEN          WRITTEN at 0x82db0001 (writeb) instead of 0x82db0004 (writel)
- *
- * The TEN case was actively harmful: 0x82db0001 is the SECOND BYTE of the
- * TDLY register, so the Phase-1 "kill-switch" was corrupting TDLY.BDLY while
- * never touching the real transmitter enable.  That also explains why reading
- * 0x82db1057 with no fibre attached returned LOF=0 (it was reading unrelated
- * register bytes).
- *
- * PROOF (aarch64-objdump of gponstack.ko):
- *   ag_drv_gpon_rx_general_config_rcvr_status_get:  ldr  w4, [x4]      (+0x000)
- *   ag_drv_gpon_rx_general_config_rcvr_config_get:  ldr  w1, [x1, #4]  (+0x004)
- *   both then decode with ubfx  -> 32-bit register access, 4-byte aligned.
- *
- * ===========================================================================
- * PHASE 1.6 ADDITIONS (v0.3.0)
- * ===========================================================================
- *   A. FIFTH hardware fuse: WAN_TOP MISC_2 @0x82db2048
- *        bit7  PMD_LN_TX_H_PWRDN = 1   (TX lane high-side power FET open)
- *        bit9  PMD_TX_DISABLE    = 1   (PMD transmitter disabled)
- *        bit8  PMD_LN_RX_H_PWRDN = 0   (RX lane powered -- NEVER powered down)
- *      Written and read back in killswitch_assert()/killswitch_verify() and
- *      shown in debugfs/tx_killswitch.
- *   B. serdes_rx_only_init(): safe RX-only subset of the vendor 2.488G
- *      SerDes bring-up.  The vendor's writePONSerdesReg()/rx_pi_spacing()/
- *      rx_sigdet_dis() steps are NOT reimplemented: their MMIO transport
- *      (PCS SerDes MDIO, preamble 0x53e3) and their per-register values are
- *      not yet confirmed, and blindly replaying them could reach the TX lane.
- *      Everything that IS confirmed is implemented, and the five fuses are
- *      re-asserted and re-verified the moment the init returns.
- *   C. debugfs/optical (0444): read-only SFF-8472 A2h DOM via raw I2C.
- *      No I2C write of any kind beyond the one-byte read-pointer that any
- *      I2C read transaction requires.  Graceful N/A when no adapter/slave
- *      answers -- never an Oops.
- *
- * ===========================================================================
- * HARD SAFETY CONTRACT
- * ===========================================================================
- *   1. The FIRST hardware write in probe() is the five-fuse laser
- *      kill-switch.  It is read-back verified; on failure probe() returns
- *      -EIO and the module refuses to load.  No code path in this file can
- *      emit light.
- *   2. No TX / ranging / burst / serial-number / PLOAMu transmit code exists.
- *   3. MISCAC2.PLOAMU (PLOAM upload = TX) is forced to 0 and verified.
- *   4. MISC_3.LASER_OE is forced to 0 and verified (extra hardening on top of
- *      the five counted fuses).
- *   5. debugfs nodes are read-only (0444) except tx_killswitch, whose only
- *      accepted write is '1' and which can only re-assert the fuses.
- *   6. serdes_rx_only_init() ends with killswitch_assert() again, so no
- *      SerDes step can leave the transmitter armed.
- *   7. remove() re-asserts the kill-switch so the laser is never left armed.
- *
- * ===========================================================================
- * VERIFIED REGISTER MAP (parsed from gponstack.ko / bcm_pondrv.ko)
- * ===========================================================================
- * GPON MAC window : 0x82db0000 .. 0x82db1bff
- * WAN TOP window  : 0x82db2000 .. 0x82db20ff
- *
- *  GPON_TX_GEN_CTRL                base 0x82db0000
- *    TDLY            0x82db0000  BDLY[14:0] FDLY[18:16] SDLY[21:19]
- *    TEN             0x82db0004  TXEN bit0 SCREN bit1 BIPEN bit2 FECEN bit3
- *                                LOOPBEN bit4 PLSEN bit5 TDMEN bit6
- *                                MISCTXEN bit7 RNGEN bit8
- *    POL             0x82db0008
- *    NPREP/TPVLD/TDBVLD/TDBCONF/TPCLR 0x10/0x14/0x18/0x1c/0x20
- *
- *  GPON_TX_GENERAL_CONFIGURATION   base 0x82db0050
- *    ONUID           0x82db0050
- *    MISCAC2         0x82db00e0  PLOAMU bit0 DBRU[2:1] FECU bit3 QU[9:4]
- *    FLUSH           0x82db0194
- *
- *  GPON_RX_GENERAL_CONFIG          base 0x82db1000
- *    RCVR_STATUS     0x82db1000  LOF bit0 FEC_STATE bit1 LCDG_STATE bit2
- *                                BIT_ALIGN[11:8]
- *    RCVR_CONFIG     0x82db1004  DES_DISABLE bit0 FEC_DISABLE bit1
- *                                RX_DISABLE bit2 LOOPBACK_ENABLE bit3
- *                                FEC_FORCE bit4 FEC_ST_DISC bit5
- *                                SQUELCH_DIS bit6 SOP_RESET bit7
- *                                DIN_POLARITY bit8
- *    LOF_PARAMS      0x82db1008  DELTA[3:0] ALPHA[7:4]
- *    RANDOMSD        0x82db100c
- *
- *  GPON_RX_IRQ                     base 0x82db1010
- *    GRXISR          0x82db1010  RXFIFO b0 TDMFIFO b1 AES b2 ACCFIFO b3
- *                                LOFCHNG b4 LCDGCHNG b5 FECCHNG b6 TOD b7 FWI b8
- *    GRXIER          0x82db1014  (same bit layout)
- *    GRXITR          0x82db1018  IST[8:0]
- *
- *  GPON_RX_PLOAM                   base 0x82db1020
- *    ONU_ID          0x82db1020  ONU_ID[7:0] ONU_ID_DISABLE bit8
- *    PARAMS          0x82db1028  CRC_OVERRD b0 IDLE_FILTER b1 FAPL b2
- *
- *  GPON_RX_PM_COUNTER              base 0x82db1a00  (21 x u32, stride +4)
- *    +0x00 BWMAPERR   +0x04 PLOAMERR  +0x08 PLENDERR  +0x0c SFMISMATCH
- *    +0x10 BIP        +0x14 GEMFRAG   +0x18 ETHPACK   +0x1c TDMFRAG
- *    +0x20 SYMERROR   +0x24 BITERROR  +0x28 AESERROR  +0x2c TDMSTATS
- *    +0x30 ETHFRAG    +0x34 ETHBYTECNT+0x38 FECUCCWCNT+0x3c FECCCWCNT
- *    +0x40 PLONUCNT   +0x44 PLBCSTCNT +0x50 BW_CNT
- *
- *  GPON_RX_BWMAP_RECORD            base 0x82db1a80
- *    CONFIG          0x82db1a80  STOP_ON_MAP_END b0 RCD_ALL b1
- *                                RCD_ALL_ONU b2 RCD_SPECIFIC_ALLOC b3
- *                                SPECIFIC_ALLOC[15:4]
- *    ENABLE          0x82db1a84  RCD_ENABLE b0
- *    STATUS          0x82db1a88  RCD_DONE b0 RCD_MISMATCH b1 ECD_EMPTY b2
- *                                RCD_LAST_PTR[8:3]
- *    READ_IF         0x82db1a8c  READ_ADDR[5:0]
- *    RDATA           0x82db1a90  RCD_DATA[31:0]
- *
- *  WAN TOP (base 0x82db2000), all 32-bit aligned
- *    GEARBOX_0       0x82db2004  SW_RESET_TXPG_RESET b0 SW_RESET_TXFIFO_RESET b1
- *    EARLY_TXEN_CFG  0x82db2030  EARLY_TXEN_BYPASS b26
- *    RESCAL_CFG      0x82db2034  PWRDN b13 RSTB b15 DIAG_ON b14 CTRL[12:0]
- *    RESCAL_STATUS0  0x82db2038  COMP/DONE/VALID/STATE/PON/CTRL_DFS/CNT
- *    RESCAL_STATUS1  0x82db203c  CURR_COMP_CNT
- *    MISC_0          0x82db2040  PMD_LANE_MODE[31:16] EPON_AE_2P5_FULL_RATE b12
- *    MISC_1          0x82db2044  PMD_CORE_0/1_MODE
- *    MISC_2          0x82db2048  TX_H_PWRDN b7 RX_H_PWRDN b8 TX_DISABLE b9
- *                                LN_H_RSTB b2 LN_DP_H_RSTB b1 EXT_LOS b6
- *                                RX_MODE b0 TX_MODE[17:16] RX_OSR_MODE[23:20]
- *                                TX_OSR_MODE[15:12]
- *    MISC_3          0x82db204c  LASER_MODE[4:2] LASER_INVERT b1 LASER_OE b7
- *    WAN_SERDES_PLL  0x82db2050  PLL0_REFIN_EN b0 PLL0_REFOUT_EN b1 LCREF_SEL b2
- *    PMI_LP_0..3     0x82db205c/60/64/68   (PMD mailbox -- never written here)
- *    SERDES_STATUS   0x82db2094  PMI_LP_ACK b7 PMI_LP_ERR b8 STATUS[11:0]
- *    FORCE_LBE       0x82db209c  FORCE_LBE b0 VALUE b1 OE b2 OE_VALUE b3
+/* BCM6856 cb7 RX-only. Default XG-PON1 Z04, xgpon_mode=0 for GPON.
+ * NGPON RX only after RX clock setup. Never map the NGPON TX block.
+ * Six TX interlocks plus LASER_OE. No ONU registration or upstream.
+ * Only ngpon consumes the XG PM counters. O2 is an RX sync label.
  */
-
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
@@ -172,7 +19,33 @@
 #include <linux/i2c.h>
 
 #define DRV_NAME "bcm6856-gpon-rx"
-#define DRV_VER  "v0.4.7-phase1.14-cb6"
+#define DRV_VER "v0.5.3-xgpon1-rx-cb7"
+#define NGPON_MAC_PHYS 0x82db4000UL
+#define NGPON_MAC_SIZE 0x2000UL
+static void __iomem *ngpon;
+static int ploam_filt = 1, rcvr_desc_dis;
+module_param(ploam_filt, int, 0444);
+module_param(rcvr_desc_dis, int, 0444);
+static bool saved_bc;
+static u32 bc1, bc2;
+static int ngpon_en = 1;
+module_param(ngpon_en, int, 0444);
+static u32 oldclk, oldmux, oldgb, oldos, oldm0, oldm1;
+static int xgpon_mode = 1;
+module_param(xgpon_mode, int, 0444);
+static int xgpon_rev_b0 = 0;
+module_param(xgpon_rev_b0, int, 0444);
+static int ngpon_mac_mode = 0x00;
+module_param(ngpon_mac_mode, int, 0444);
+static int ngpon_ser_flip = 1;
+module_param(ngpon_ser_flip, int, 0444);
+static int ngpon_ser_inv = 0;
+module_param(ngpon_ser_inv, int, 0444);
+static int ngpon_20b_flip = 0;
+module_param(ngpon_20b_flip, int, 0444);
+static int ngpon_out_flip = 0;
+module_param(ngpon_out_flip, int, 0444);
+
 
 /* ---- physical windows ---- */
 #define GPON_MAC_PHYS   0x82db0000UL
@@ -209,6 +82,13 @@
 #define PMI_STAT_ERR     0x00020000u
 #define PMI_DEV_PON      0x0800u   /* main PON SerDes page */
 #define PMI_TIMEOUT_US   2000
+/* ---- v0.4.9: vendor wan_init pure-RX fields (TX bits untouched) ---- */
+#define WAN_OVERSAMPLE           0x00b8   /* WAN_TOP +0xb8 = 0x82db20b8 */
+#define GEARBOX_RX_16BIT_ORDER   0x04000000u  /* GEARBOX_0 bit26 (RX only) */
+#define MISC2_CFGNGPONRXCLK_MASK (3u << 27)   /* MISC_2 bits[28:27] */
+#define MISC3_WAN_IF_SEL         0x00000040u   /* MISC_3 bit6 */
+#define MISC3_WAN_IF_SEL_HS      0x00000020u   /* MISC_3 bit5 (handshake, keep 0) */
+#define RCVR_CONFIG_DIN_POL      0x00000100u   /* RCVR_CONFIG bit8 */
 
 /* ---- GPON MAC offsets (u32, verified) ---- */
 #define GPON_TDLY        0x0000
@@ -341,6 +221,54 @@ module_param(serdes_rx_45, int, 0444);
 MODULE_PARM_DESC(serdes_rx_45,
     "1 = replay the whitelisted pure-RX PMI subset (default 1, 0=OFF)");
 
+/* ---- v0.4.9 pure-RX combo params (safe defaults) ---- */
+static int gpon_rx_clk = -1;
+module_param(gpon_rx_clk, int, 0444);
+MODULE_PARM_DESC(gpon_rx_clk, "OVERSAMPLE bits[1:0] CFG_GPON_RX_CLK (vendor GPON=1); -1=leave untouched");
+static int rx_16bit_order = 1;
+module_param(rx_16bit_order, int, 0444);
+MODULE_PARM_DESC(rx_16bit_order, "1 = set GEARBOX_0 RX_16BIT_ORDER bit26 (TX reset bits kept 0x3)");
+static int din_polarity = 0;
+module_param(din_polarity, int, 0444);
+MODULE_PARM_DESC(din_polarity, "1 = set GPON RCVR_CONFIG DIN_POLARITY bit8");
+static int do_rx_pi = 1;
+module_param(do_rx_pi, int, 0444);
+MODULE_PARM_DESC(do_rx_pi, "1 = replay vendor rx_pi_spacing(32,0) pure-RX PMI sequence");
+static int do_rx_sigdet = 1;
+module_param(do_rx_sigdet, int, 0444);
+MODULE_PARM_DESC(do_rx_sigdet, "1 = replay vendor rx_sigdet_dis() pure-RX PMI sequence");
+
+/* ---- v0.4.10 pure-RX experiment params (safe defaults) ---- */
+static int rx_pol_inv = 0;
+module_param(rx_pol_inv, int, 0444);
+MODULE_PARM_DESC(rx_pol_inv, "1 = set SerDes RX_POLARITY_INVERT 0xd0d3 bit0=1 (RX only)");
+static int pll_ctl_val = -1;
+module_param(pll_ctl_val, int, 0444);
+MODULE_PARM_DESC(pll_ctl_val, ">=0: force WAN_SERDES_PLL bits0/1/2/8/9/10 to this value (0x105=internal lcref default)");
+static int rcvr_cfg_clear_sq = 0;
+module_param(rcvr_cfg_clear_sq, int, 0444);
+MODULE_PARM_DESC(rcvr_cfg_clear_sq, "1 = clear RCVR_CONFIG bits5/6 (FEC_ST_DISC/SQUELCH_DIS); default 0 keeps 0x60");
+static int mem_reb = 0;
+module_param(mem_reb, int, 0444);
+MODULE_PARM_DESC(mem_reb, "1 = set MISC_3 bit0 MEM_REB (LASER_OE still forced 0)");
+
+/* ---- v0.4.11 pure-RX binary-search params (safe defaults) ---- */
+
+
+
+static int pll_b7 = -1;
+module_param(pll_b7, int, 0444);
+MODULE_PARM_DESC(pll_b7, "XG only, >=0: override PMI 0xd0b7 PLL0 FRAC_N low value on replay");
+static int pll_b8 = -1;
+module_param(pll_b8, int, 0444);
+MODULE_PARM_DESC(pll_b8, "XG only, >=0: override PMI 0xd0b8 PLL0 FRAC_N high value on replay");
+static int d080_val = 0xc000;
+module_param(d080_val, int, 0444);
+MODULE_PARM_DESC(d080_val, "XG only, >=0: override PMI 0xd080 RX_DIG OSR value on replay");
+static int dump_bpcm = 0;
+module_param(dump_bpcm, int, 0444);
+MODULE_PARM_DESC(dump_bpcm, "1 = read-only BPCM bus0 + 0x1013 dump in cb5_wan_power_on");
+
 /* ---- device state ---- */
 static void __iomem *gpon;
 static void __iomem *wan;
@@ -375,7 +303,7 @@ static bool killswitch_verify(void)
 	       ((misc & MISCAC2_PLOAMU) == 0) &&
 	       ((m2 & MISC2_FUSE_SET) == MISC2_FUSE_SET) &&
 	       ((m2 & MISC2_FUSE_CLR) == 0) &&
-	       ((m3 & MISC3_LASER_OE) == 0);
+	       ((m3 & MISC3_LASER_OE) == 0) && ((m2 & (3u << 25)) == 0);
 }
 
 /*
@@ -414,11 +342,13 @@ static int killswitch_assert(void)
 	v = readl(wan + WAN_MISC_2);
 	v |= MISC2_FUSE_SET;
 	v &= ~MISC2_FUSE_CLR;
+	v &= ~(3u << 25);
 	writel(v, wan + WAN_MISC_2);
 
 	/* Extra hardening (not counted in the five): laser output enable off. */
 	v = readl(wan + WAN_MISC_3);
 	writel(v & ~MISC3_LASER_OE, wan + WAN_MISC_3);
+
 
 	/* Settle then verify.  A single retry covers posted-write latency. */
 	udelay(10);
@@ -463,6 +393,9 @@ static int rx_enable(void)
 	/* RX_DISABLE=0 -> receiver on; DES_DISABLE=0 -> keep GTC descrambling
 	 * compatible with the live scrambled downstream. */
 	cfg &= ~(RCVR_CONFIG_RX_DISABLE | RCVR_CONFIG_DES_DISABLE);
+	if (rcvr_cfg_clear_sq) cfg &= ~(BIT(5) | BIT(6));  /* FEC_ST_DISC / SQUELCH_DIS */
+	if (din_polarity) cfg |= RCVR_CONFIG_DIN_POL;
+	else cfg &= ~RCVR_CONFIG_DIN_POL;
 	writel(cfg, gpon + GPON_RCVR_CONFIG);
 
 	writel((u32)lof_params & 0x000000ffu, gpon + GPON_LOF_PARAMS);
@@ -512,7 +445,7 @@ static int pmi_serdes_read16(u16 dev, u16 reg16, u16 *out)
 /* v0.4.0 optional 45-step B-class pure-RX PMI subset.  DOUBLE WHITELIST:
  *   (a) dev must be 0x800 (any 0x900 write is rejected);
  *   (b) reg16 must NOT be in the TX blacklist d0b1/b2/b4/b6/b7/b8/b9.
- * Each entry: {dev, reg16, val, mask}.  Values are from Classify.md §4 (B-class,
+ * Each entry: {dev, reg16, val, mask}.  Values are from Classify.md 搂4 (B-class,
  * with '-' source-register copies resolved to the adjacent aux value). */
 struct pmi_rx_step { u16 dev, reg; u32 val, mask; };
 /*
@@ -524,7 +457,7 @@ struct pmi_rx_step { u16 dev, reg; u32 val, mask; };
  * "mov w3,#0x2000; mov w2,w3", i.e. write bit13=1 to take the PMD core PLL
  * out of reset.  v0.4.3 wrote 0 there, holding the PLL in reset forever --
  * the direct cause of PLL_LOCK(0xd128)=0x0000 on the bench.  Corrected every
- * w2==w3 entry to val=aux per the original disassembly + Classify.md §4.
+ * w2==w3 entry to val=aux per the original disassembly + Classify.md 搂4.
  */
 /* GPON_2_1_params; the eight extra tuples exist only in the desk build. */
 static const struct pmi_rx_step rx45[] = {
@@ -596,6 +529,28 @@ static int pmi_serdes_write16_checked(unsigned int index)
 	if (index >= ARRAY_SIZE(rx45)) return -EINVAL;
 	step = &rx45[index];
 	dev = step->dev; reg16 = step->reg; val = step->val; mask = step->mask;
+ if (xgpon_mode) {
+  switch (reg16) {
+  case 0xd050: val = xgpon_mode == 2 ? 0 : 3; break;
+  case 0xd080: val = xgpon_mode == 2 ? 0xc000 : (xgpon_rev_b0 ? 0 : 0xc040); break;
+  case 0xd07c: val = xgpon_rev_b0 ? 0x100 : 0; break;
+  case 0xd0a1: val = xgpon_rev_b0 ? 0x27 : 0x26; break;
+  case 0xd092: val = 0xa804; mask = 0xffff; break;
+  }
+ }
+	/* v0.4.11: single-variable FRAC_N / RX_DIG override (still double-whitelisted). */
+	if (pll_b7 >= 0 && reg16 == 0xd0b7) {
+		val = (u16)(pll_b7 & 0xffff);
+		pr_info("%s: v0.4.11 override d0b7=%04x (mask=%08x)\n", DRV_NAME, val, mask);
+	}
+	if (pll_b8 >= 0 && reg16 == 0xd0b8) {
+		val = (u16)(pll_b8 & 0xffff);
+		pr_info("%s: v0.4.11 override d0b8=%04x (mask=%08x)\n", DRV_NAME, val, mask);
+	}
+	if (xgpon_mode && d080_val >= 0 && reg16 == 0xd080) {
+		val = (u16)(d080_val & 0xffff);
+		pr_info("%s: v0.4.11 override d080=%04x (mask=%08x)\n", DRV_NAME, val, mask);
+	}
 #ifdef GPON_RAM_047
 	exempt = (index < 7 || index == 8) && serdes_rx_45 == 1;
 #endif
@@ -623,6 +578,39 @@ static int pmi_serdes_write16_checked(unsigned int index)
 	return ret;
 }
 
+
+/* v0.4.9: direct pure-RX PMI write -- HARD whitelist of 4 RX registers only.
+ * Reuses the exact LP1/LP2/LP0 timing of pmi_serdes_write16_checked().
+ * dev is hard-wired to PMI_DEV_PON (0x800); any 0x900 / other reg is -EPERM. */
+static int bench_guard(void);
+static int pmi_serdes_write16_rx(u16 reg16, u16 val, u16 mask)
+{
+    u32 stat;
+    int ret = -ETIMEDOUT;
+
+    switch (reg16) {
+    case 0xd004: case 0xd0c1: case 0xd0c2: case 0xd0c3: case 0xd0d3:
+        break;
+    default:
+        pr_err("%s: REFUSE RX-only PMI write reg=%04x (not whitelisted)\n",
+               DRV_NAME, reg16);
+        return -EPERM;
+    }
+    if (!wan)
+        return -EIO;
+    mutex_lock(&pmi_mutex);
+    writel(((u32)PMI_DEV_PON << 16) | reg16, wan + PMI_LP1_ADDR);
+    writel(((u32)val << 16) | ((~mask) & 0xffff), wan + PMI_LP2_DATA);
+    writel(PMI_CTRL_WRITE | PMI_CTRL_EN, wan + PMI_LP0_CTRL);
+    udelay(20);
+    stat = readl(wan + PMI_LP3_STAT);
+    ret = (stat & PMI_STAT_ERR) ? -EIO : 0;
+    writel(0, wan + PMI_LP0_CTRL);
+    udelay(2);
+    mutex_unlock(&pmi_mutex);
+    return bench_guard() ? -EIO : ret;
+}
+
 /* v0.4.0: replay 45 whitelisted B-class steps, then RE-ASSERT fuses. */
 #if IS_ENABLED(CONFIG_I2C)
 static int sff_read_word(struct i2c_adapter *, u16, u8, u16 *);
@@ -646,6 +634,130 @@ static int bench_guard(void)
 #else
 	return -ENODEV;
 #endif
+}
+
+
+/* v0.4.9: exact transcribe of vendor rx_set_clk90_offset / rx_set_clkp1_offset /
+ * rx_pi_spacing / rx_sigdet_dis from bcm_pondrv.ko disassembly.  Every PMI write
+ * goes through the RX-only whitelist above; every phase runs bench_guard(). */
+static int rx_set_clk90_offset(u8 offset)
+{
+    u16 raw = 0;
+    u8 cur, base, target, steps, i;
+    int rc;
+
+    rc = pmi_serdes_read16(PMI_DEV_PON, 0xd009, &raw);
+    if (rc)
+        return rc;
+    cur = (u8)(raw & 0x7f);
+    base = (u8)((raw >> 8) & 0x7f);
+    target = (u8)(base + (offset & 0x3f));
+    if (cur > target) {
+        steps = (u8)(cur - target);
+        rc = pmi_serdes_write16_rx(0xd004, 0x4001, 0x74ff);
+    } else {
+        steps = (u8)(target - cur);
+        rc = pmi_serdes_write16_rx(0xd004, 0x4401, 0x74ff);
+    }
+    if (rc || steps > 128)
+        return rc ? rc : -EINVAL;
+    for (i = 0; i < steps; i++) {
+        rc = pmi_serdes_write16_rx(0xd004, 0x0200, 0x0200);
+        if (rc)
+            return rc;
+    }
+    pr_info("%s: RX clk90 offset=%u base=%u target=%u steps=%u\n",
+            DRV_NAME, offset, base, target, steps);
+    return 0;
+}
+
+static int rx_set_clkp1_offset(u8 offset)
+{
+    u16 raw = 0;
+    u8 cur, base, target, steps, i;   /* cur=w0=(raw>>8)&0x7f, base=w1=raw&0x7f */
+    int rc;
+
+    rc = pmi_serdes_read16(PMI_DEV_PON, 0xd007, &raw);
+    if (rc)
+        return rc;
+    cur = (u8)((raw >> 8) & 0x7f);
+    base = (u8)(raw & 0x7f);
+    target = (u8)(base + (offset & 0x3f));
+    if (cur > target) {
+        steps = (u8)(cur - target);
+        rc = pmi_serdes_write16_rx(0xd004, 0x2001, 0x74ff);
+    } else {
+        steps = (u8)(target - cur);
+        rc = pmi_serdes_write16_rx(0xd004, 0x2401, 0x74ff);
+    }
+    if (rc || steps > 128)
+        return rc ? rc : -EINVAL;
+    for (i = 0; i < steps; i++) {
+        rc = pmi_serdes_write16_rx(0xd004, 0x0200, 0x0200);
+        if (rc)
+            return rc;
+    }
+    pr_info("%s: RX clkp1 offset=%u base=%u target=%u steps=%u\n",
+            DRV_NAME, offset, base, target, steps);
+    return 0;
+}
+
+static int rx_pi_spacing_and_sigdet(void)
+{
+    u16 b90 = 0, b91 = 0, ba = 0, be = 0, b5 = 0;
+    u16 a90 = 0, a91 = 0, aa = 0, ae = 0, a5 = 0;
+    int rc;
+
+    pmi_serdes_read16(PMI_DEV_PON, 0xd009, &b90);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd007, &b91);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd01a, &ba);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd01e, &be);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd005, &b5);
+
+    if (do_rx_pi) {
+        if (bench_guard())
+            return -EIO;
+        if ((rc = pmi_serdes_write16_rx(0xd004, 0x0800, 0x0800)))
+            return rc;
+        if ((rc = rx_set_clk90_offset(32)))
+            return rc;
+        if ((rc = rx_set_clkp1_offset(0)))
+            return rc;
+        if ((rc = pmi_serdes_write16_rx(0xd004, 0x0000, 0x7800)))
+            return rc;
+        udelay(100);
+        if (bench_guard())
+            return -EIO;
+    }
+    if (do_rx_sigdet) {
+        if ((rc = pmi_serdes_write16_rx(0xd0c1, 0x0061, 0x0061)))
+            return rc;
+        if ((rc = pmi_serdes_write16_rx(0xd0c2, 0x0000, 0x0077)))
+            return rc;
+        if ((rc = pmi_serdes_write16_rx(0xd0c3, 0x0040, 0x00c0)))
+            return rc;
+        if (bench_guard())
+            return -EIO;
+    }
+
+    if (bench_guard())
+        return -EIO;
+    if ((rc = pmi_serdes_write16_rx(0xd0d3,
+                                    rx_pol_inv ? (u16)0x0001 : (u16)0x0000,
+                                    (u16)0x0001)))
+        return rc;
+    pr_info("%s: v0.4.10 RX_POL d0d3=%04x (rx_pol_inv=%d)\n",
+            DRV_NAME, rx_pol_inv ? (u16)0x0001 : (u16)0x0000, rx_pol_inv ? 1 : 0);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd009, &a90);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd007, &a91);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd01a, &aa);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd01e, &ae);
+    pmi_serdes_read16(PMI_DEV_PON, 0xd005, &a5);
+    pr_info("%s: RX PI/SIGDET before d009=%04x d007=%04x d01a=%04x d01e=%04x d005=%04x\n",
+            DRV_NAME, b90, b91, ba, be, b5);
+    pr_info("%s: RX PI/SIGDET after  d009=%04x d007=%04x d01a=%04x d01e=%04x d005=%04x (pi=%d sigdet=%d)\n",
+            DRV_NAME, a90, a91, aa, ae, a5, do_rx_pi, do_rx_sigdet);
+    return 0;
 }
 
 static int serdes_rx_45_apply(void)
@@ -673,6 +785,12 @@ static int serdes_rx_45_apply(void)
 		if (rx45[i].reg == 0xd154)
 			msleep(5);
 	}
+	if (do_rx_pi || do_rx_sigdet) {
+		if (rx_pi_spacing_and_sigdet()) {
+			pr_err("%s: RX PI/SIGDET sequence FAILED\n", DRV_NAME);
+			return -EIO;
+		}
+	}
 	pr_info("%s: GPON %d/%zu PMI guards passed, DOM bias zero after each write\n", DRV_NAME, i, ARRAY_SIZE(rx45));
 	return 0;
 }
@@ -691,6 +809,46 @@ static int serdes_pmi_show(struct seq_file *m, void *v)
 		{ 0xd0b7, "FRAC_B7" },
 		{ 0xd0b8, "FRAC_B8" },
 		{ 0xd0b9, "CTRL_B9" },
+		{ 0xd01a, "DSC_STATE" },
+		{ 0xd009, "PI_CLK90"  },
+		{ 0xd007, "PI_CLKP1"  },
+		{ 0xd0c1, "SIGDET_C1" },
+		{ 0xd0c2, "SIGDET_C2" },
+		{ 0xd0c3, "SIGDET_C3" },
+		{ 0xd089, "OSR_MODE_ST"},
+		{ 0xd08d, "PLL_SEL_8D" },
+		{ 0xd0dc, "PMD_LOCK_DC"},
+		{ 0xd0c8, "SIGDET_C8" },
+		{ 0xd0d3, "RX_POL_D3"  },
+		{ 0xd00a, "CDR_0A"    },
+		{ 0xd040, "VGA_40"    },
+		{ 0xd042, "PF_42"     },
+		{ 0xd049, "DFE_49"    },
+		{ 0xd07a, "RX_7A"     },
+		{ 0xd0a1, "RX_A1"     },
+		{ 0xd0a2, "RX_A2"     },
+		{ 0xd0ba, "PLL_DIV_BA"},
+		{ 0xd127, "PLL_127"   },
+		{ 0xd129, "PLL_129"   },
+		{ 0xd154, "CORE_RST_154"},
+		{ 0xd158, "CORE_158"  },
+		{ 0xd08b, "OSR_ST_8B" },
+		{ 0xd0b1, "RB_d0b1"   },
+		{ 0xd0b2, "RB_d0b2"   },
+		{ 0xd0b4, "RB_d0b4"   },
+		{ 0xd0b6, "RB_d0b6"   },
+		{ 0xd001, "RB_d001"   },
+		{ 0xd002, "RB_d002"   },
+		{ 0xd003, "RB_d003"   },
+		{ 0xd010, "RB_d010"   },
+		{ 0xd017, "RB_d017"   },
+		{ 0xd018, "RB_d018"   },
+		{ 0xd02b, "RB_d02b"   },
+		{ 0xd041, "RB_d041"   },
+		{ 0xd050, "RB_d050"   },
+		{ 0xd07c, "RB_d07c"   },
+		{ 0xd081, "RB_d081"   },
+		{ 0xd0a0, "RB_d0a0"   },
 	};
 	int i, ret;
 	u16 val;
@@ -756,14 +914,17 @@ static int serdes_rx_only_init(void)
 	v |= MISC2_FUSE_SET;
 	v &= ~MISC2_FUSE_CLR;
 	writel(v, wan + WAN_MISC_2);
+ if (bench_guard()) return -EIO;
 
 	/* Step 3: laser output enable must be 0 (never 1, on any path). */
 	v = readl(wan + WAN_MISC_3);
 	writel(v & ~MISC3_LASER_OE, wan + WAN_MISC_3);
+ if (bench_guard()) return -EIO;
 
 	/* Step 4: RX lane powered -- clear bit8 explicitly. */
 	v = readl(wan + WAN_MISC_2);
 	writel(v & ~MISC2_RX_H_PWRDN, wan + WAN_MISC_2);
+ if (bench_guard()) return -EIO;
 
 	/* Step 5: RX mode / RX oversample.
 	 * v0.4.4: vendor GPON 2.488G requires RX_OSR_MODE=4 (wan_init@0x12958
@@ -773,26 +934,42 @@ static int serdes_rx_only_init(void)
 	 * RX_MODE(bit0) is left at the hardware value unless explicitly set. */
 	v = readl(wan + WAN_MISC_2);
 	v &= ~MISC2_RX_OSR_MASK;
-	v |= ((u32)((rx_osr_mode >= 0 ? rx_osr_mode : 4) & 0xf)
+ if (xgpon_mode) v = ((v | MISC2_FUSE_SET) & ~((15u << 25) | MISC2_RX_H_PWRDN)) | (2u << 27);
+	v |= ((u32)((rx_osr_mode >= 0 ? rx_osr_mode : (xgpon_mode ? 0 : 4)) & 0xf)
 	      << MISC2_RX_OSR_SHIFT);
 	writel(v, wan + WAN_MISC_2);
+ if (bench_guard()) return -EIO;
 	if (rx_mode >= 0) {
 		v = readl(wan + WAN_MISC_2);
 		v &= ~MISC2_RX_MODE;
 		if (rx_mode & 1)
 			v |= MISC2_RX_MODE;
 		writel(v, wan + WAN_MISC_2);
+ if (bench_guard()) return -EIO;
 	}
 
 	/* set_pll_refclk(selector=2), 12188..121e0 before 1279c.
 	 * PLL1 LCREF_SEL=0, REFIN_EN=1; leave both REFOUT bits alone. */
+ if (xgpon_mode) { writel(0x105, wan + WAN_SERDES_PLL); if (bench_guard()) return -EIO; } else 	if (pll_ctl_val >= 0) {
+ if (bench_guard()) return -EIO;
+		v = (readl(wan + WAN_SERDES_PLL) & ~0x707u) | ((u32)pll_ctl_val & 0x707u);
+		writel(v, wan + WAN_SERDES_PLL);
+ if (bench_guard()) return -EIO;
+		pr_info("%s: v0.4.10 PLL ctl override=%08x PLL=%08x\n",
+		        DRV_NAME, (u32)pll_ctl_val & 0x707u, readl(wan + WAN_SERDES_PLL));
+	} else {
 	if (serdes_rx_45 == 1) {
 		writel(readl(wan + WAN_SERDES_PLL) & ~BIT(10), wan + WAN_SERDES_PLL);
+ if (bench_guard()) return -EIO;
 		writel(readl(wan + WAN_SERDES_PLL) | BIT(8), wan + WAN_SERDES_PLL);
+ if (bench_guard()) return -EIO;
 	}
 	writel(readl(wan + WAN_SERDES_PLL) | WAN_PLL0_LCREF_SEL, wan + WAN_SERDES_PLL);
+ if (bench_guard()) return -EIO;
 	writel(readl(wan + WAN_SERDES_PLL) | WAN_PLL0_REFIN_EN, wan + WAN_SERDES_PLL);
+ if (bench_guard()) return -EIO;
 	readl(wan + WAN_SERDES_PLL);
+	}
 	udelay(100);
 
 	/* Step 6: release lane / lane-datapath / core-datapath / POR resets.
@@ -809,6 +986,7 @@ static int serdes_rx_only_init(void)
 		if (bench_guard()) return -EIO;
 		v = (readl(wan + WAN_MISC_2) | MISC2_FUSE_SET) & ~0x3eu;
 		writel(v, wan + WAN_MISC_2);
+ if (bench_guard()) return -EIO;
 		readl(wan + WAN_MISC_2);
 		udelay(200);
 		for (bit = 0x20; bit >= 2; bit >>= 1) {
@@ -819,6 +997,7 @@ static int serdes_rx_only_init(void)
 			}
 			v |= bit;
 			writel(v, wan + WAN_MISC_2);
+ if (bench_guard()) return -EIO;
 		}
 		if (bench_guard() || readl(wan + WAN_MISC_2) != v) return -EIO;
 		pr_info("%s: POR 200us release 20/10/08/04/02 verified\n", DRV_NAME);
@@ -829,6 +1008,7 @@ static int serdes_rx_only_init(void)
 	writel(v | MISC2_POR_H_RSTB | MISC2_CORE_1_DP_H_RSTB |
 	       MISC2_CORE_0_DP_H_RSTB | MISC2_LN_H_RSTB | MISC2_LN_DP_H_RSTB,
 	       wan + WAN_MISC_2);
+ if (bench_guard()) return -EIO;
 	}
 	pr_info("%s: SerDes resets released MISC_2=%08x (POR/CORE0DP/CORE1DP/LN/LNDP)\n",
 		DRV_NAME, readl(wan + WAN_MISC_2));
@@ -838,6 +1018,7 @@ static int serdes_rx_only_init(void)
 	v |= WAN_RESCAL_RSTB;
 	v &= ~WAN_RESCAL_PWRDN;
 	writel(v, wan + WAN_RESCAL_CFG);
+ if (bench_guard()) return -EIO;
 
 	/* Step 8: bounded convergence poll -- never an unbounded loop.
 	 * The RESCAL_STATUS0 bit positions are not confirmed in the vendor
@@ -855,11 +1036,50 @@ static int serdes_rx_only_init(void)
 		DRV_NAME, i + 1, readl(wan + WAN_RESCAL_ST0),
 		readl(wan + WAN_RESCAL_ST1));
 
+    /* v0.4.9: vendor wan_init pure-RX clock/mux (TX fuses/reset preserved). */
+ if (xgpon_mode) {
+  if (i == 200) return -ETIMEDOUT;
+  v = (readl(wan + WAN_OVERSAMPLE) & ~3u) | ((gpon_rx_clk < 0 ? 2 : gpon_rx_clk) & 3);
+  if (bench_guard()) return -EIO;
+  writel(v, wan + WAN_OVERSAMPLE);
+  if (bench_guard()) return -EIO;
+  writel(2, wan + WAN_MISC_0);
+  if (bench_guard()) return -EIO;
+  writel(0, wan + WAN_MISC_1);
+  if (bench_guard()) return -EIO;
+  writel((readl(wan + WAN_MISC_3) & ~MISC3_LASER_OE) | 0x60, wan + WAN_MISC_3);
+  if (bench_guard()) return -EIO;
+ } else     if (init_serdes && serdes_rx_45 == 1) {
+        {
+            v = (readl(wan + WAN_OVERSAMPLE) & ~3u) | ((u32)(gpon_rx_clk < 0 ? 1 : gpon_rx_clk) & 3u);
+            writel(v, wan + WAN_OVERSAMPLE);
+            writel(0x00000002u, wan + WAN_MISC_0);  /* vendor wan_init@12824..1283c */
+        }
+        v = readl(wan + WAN_GEARBOX_0) | GEARBOX_TX_RESET;   /* keep bit0/1=0x3 locked */
+        if (rx_16bit_order)
+            v |= GEARBOX_RX_16BIT_ORDER;
+        else
+            v &= ~GEARBOX_RX_16BIT_ORDER;
+        writel(v, wan + WAN_GEARBOX_0);
+
+        v = (readl(wan + WAN_MISC_2) & ~MISC2_CFGNGPONRXCLK_MASK) | MISC2_FUSE_SET;
+        v &= ~MISC2_FUSE_CLR;   /* keep RX_OSR_MODE=4, RSTB releases, TX fuses */
+        writel(v, wan + WAN_MISC_2);
+
+        v = (readl(wan + WAN_MISC_3) &
+             ~(MISC3_LASER_OE | MISC3_WAN_IF_SEL_HS)) | MISC3_WAN_IF_SEL;
+        if (mem_reb) v |= BIT(0);   /* MEM_REB=1, LASER_OE still forced 0 */
+        writel(v, wan + WAN_MISC_3);
+        readl(wan + WAN_MISC_3);
+        pr_info("%s: v0.4.10 RX mux OVERSAMPLE=%08x GEARBOX_0=%08x MISC_0=%08x MISC_2=%08x MISC_3=%08x\n",
+                DRV_NAME, readl(wan + WAN_OVERSAMPLE), readl(wan + WAN_GEARBOX_0),
+                readl(wan + WAN_MISC_0), readl(wan + WAN_MISC_2), readl(wan + WAN_MISC_3));
+    }
 	pr_info("%s: SerDes RX-only subset done (MISC_2=%08x MISC_3=%08x RESCAL_CFG=%08x PLL=%08x)\n",
 		DRV_NAME, readl(wan + WAN_MISC_2), readl(wan + WAN_MISC_3),
 		readl(wan + WAN_RESCAL_CFG), readl(wan + WAN_SERDES_PLL));
-	pr_info("%s: SKIPPED vendor steps 10-12 (writePONSerdesReg x95 / rx_pi_spacing / rx_sigdet_dis): transport and values unconfirmed, TX-reachable -- not replayed\n",
-		DRV_NAME);
+
+
 
 	/* MANDATORY: no SerDes step may leave the transmitter armed. */
 	return killswitch_assert();
@@ -1077,7 +1297,7 @@ static const char * const pm_names[GPON_PM_COUNT] = {
 	"BW_CNT",
 };
 
-static int status_show(struct seq_file *m, void *v)
+static int legacy_status_show(struct seq_file *m, void *v)
 {
 	u32 st = readl(gpon + GPON_RCVR_STATUS);
 	u32 cfg = readl(gpon + GPON_RCVR_CONFIG);
@@ -1127,6 +1347,8 @@ static int regs_show(struct seq_file *m, void *v)
 		"  MISC_2       (0x0048) = 0x%08x\n"
 		"  MISC_3       (0x004c) = 0x%08x\n"
 		"  SERDES_PLL   (0x0050) = 0x%08x\n"
+		"  OVERSAMPLE   (0x00b8) = 0x%08x\n"
+		"  GEARBOX_ST   (0x0098) = 0x%08x\n"
 		"== GPON TX @0x82db0000 ==\n"
 		"  TDLY         (0x0000) = 0x%08x\n"
 		"  TEN          (0x0004) = 0x%08x  TXEN=%d MISCTXEN=%d\n"
@@ -1155,6 +1377,8 @@ static int regs_show(struct seq_file *m, void *v)
 		readl(wan + WAN_RESCAL_ST1), readl(wan + WAN_MISC_0),
 		readl(wan + WAN_MISC_1), readl(wan + WAN_MISC_2),
 		readl(wan + WAN_MISC_3), readl(wan + WAN_SERDES_PLL),
+		readl(wan + WAN_OVERSAMPLE),
+		readl(wan + 0x0098),
 		readl(gpon + GPON_TDLY),
 		readl(gpon + GPON_TEN),
 		!!(readl(gpon + GPON_TEN) & TEN_TXEN),
@@ -1184,6 +1408,7 @@ static int tx_killswitch_show(struct seq_file *m, void *v)
 	u32 m2 = readl(wan + WAN_MISC_2);
 	u32 m3 = readl(wan + WAN_MISC_3);
 
+ seq_printf(m,"  FUSE 6 NGPON_TX_CLK_GATED_OFF CFGNGPONTXCLK=%u\n",(m2 >> 25) & 3u);
 	seq_printf(m,
 		"TX_DISABLED: %s\n"
 		"  FUSE 1  FORCE_LBE   @0x82db209c = 0x%08x  (need (v&0x0d)==0x0d && (v&0x02)==0)\n"
@@ -1234,7 +1459,7 @@ static ssize_t tx_killswitch_write(struct file *f, const char __user *ubuf,
 	return cnt;
 }
 
-static int rx_sync_show(struct seq_file *m, void *v)
+static int legacy_rx_sync_show(struct seq_file *m, void *v)
 {
 	u32 st = readl(gpon + GPON_RCVR_STATUS);
 	bool lof = st & RCVR_STATUS_LOF;
@@ -1416,6 +1641,107 @@ static int bwmap_show(struct seq_file *m, void *v)
 		.release = single_release,                                   \
 	}
 
+/* Keep logger and watch compatible without consuming read-clear PM. */
+static int xg_sync_show(struct seq_file *m, bool status)
+{
+	u32 st, cfg;
+	bool locked;
+	const char *state;
+
+	if (!ngpon || (readl(wan + WAN_MISC_2) & (15u << 25)) != (2u << 27))
+		return -EIO;
+	st = readl(ngpon);
+	cfg = readl(ngpon + 4);
+	locked = killswitch_verify();
+	state = (st & 7) == 7 ? (xgpon_mode == 1 ? "O2-Standby(XG-PON1 synced)" :
+		"O2-Standby(XGS-PON synced)") : "O1-Initial(unlocked)";
+	if (status)
+		seq_printf(m, "driver: %s\nTX_DISABLED: %s (killswitch_verify=%d)\n",
+			   DRV_VER, locked ? "YES" : "NO", locked);
+	seq_printf(m, "%sstate: %s [RX only]\n", status ? "rx_" : "", state);
+	seq_printf(m, "RCVR_STATUS=0x%08x FRAME_SYNC=%u XGEM_SYNC=%u PONID_CONSIST=%u LOF=%u\n",
+		   st, st & 1, (st >> 1) & 1, (st >> 2) & 1, !(st & 1));
+	seq_printf(m, "RCVRSTAT=0x%08x RCVRCFG=0x%08x\n", st, cfg);
+	seq_printf(m, "PONID=0x%08x_%08x SYNC_SFC=0x%08x_%08x\n",
+		   readl(ngpon + 0x20), readl(ngpon + 0x24),
+		   readl(ngpon + 0x28), readl(ngpon + 0x2c));
+	return 0;
+}
+
+static int status_show(struct seq_file *m, void *v)
+{
+	if (xgpon_mode && ngpon_en)
+		return xg_sync_show(m, true);
+	return legacy_status_show(m, v);
+}
+
+static int rx_sync_show(struct seq_file *m, void *v)
+{
+	if (xgpon_mode && ngpon_en)
+		return xg_sync_show(m, false);
+	return legacy_rx_sync_show(m, v);
+}
+
+static int ngpon_show(struct seq_file *m, void *unused)
+{
+ u32 s;
+
+ seq_printf(m,"RX_CTL_0=0x%08x\n",readl(wan+0xbc));
+ seq_printf(m,"RX_CTL_1=0x%08x\n",readl(wan+0xc0));
+ seq_printf(m,"RX_CTL_2=0x%08x\n",readl(wan+0xc4));
+ seq_printf(m,"RX_CTL_3=0x%08x\n",readl(wan+0xc8));
+ seq_printf(m,"TX_CTL=0x%08x\n",readl(wan+0xcc));
+ seq_printf(m,"NGPON_GBX_ST=0x%08x\n",readl(wan+0xd0));
+ if (!ngpon_en || !xgpon_mode) return 0;
+ if ((readl(wan + WAN_MISC_2) & (15u << 25)) != (2u << 27)) return -EIO;
+ s = readl(ngpon);
+ seq_printf(m,"RCVRSTAT=0x%08x FRAME_SYNC=%u XGEM_SYNC=%u PONID_CONSIST=%u FWI=%u\n",s,s&1,(s>>1)&1,(s>>2)&1,(s>>3)&1);
+ seq_printf(m,"RCVRCFG=0x%08x\n",readl(ngpon+0x4));
+ seq_printf(m,"SYNC_CFG=0x%08x\n",readl(ngpon+0x8));
+ seq_printf(m,"SYNC_STAT=0x%08x\n",readl(ngpon+0xc));
+ seq_printf(m,"PSYNC_MS=0x%08x\n",readl(ngpon+0x10));
+ seq_printf(m,"PSYNC_LS=0x%08x\n",readl(ngpon+0x14));
+ seq_printf(m,"FRAME_LEN=0x%08x\n",readl(ngpon+0x18));
+ seq_printf(m,"RANDOM_SEED=0x%08x\n",readl(ngpon+0x1c));
+ seq_printf(m,"SYNC_PONID_MS=0x%08x\n",readl(ngpon+0x20));
+ seq_printf(m,"SYNC_PONID_LS=0x%08x\n",readl(ngpon+0x24));
+ seq_printf(m,"SYNC_SFC=0x%08x\n",readl(ngpon+0x28));
+ seq_printf(m,"SYNC_SFC_LS=0x%08x\n",readl(ngpon+0x2c));
+ seq_printf(m,"VERSION=0x%08x\n",readl(ngpon+0x7c));
+ seq_printf(m,"INT_80=0x%08x\n",readl(ngpon+0x80));
+ seq_printf(m,"INT_84=0x%08x\n",readl(ngpon+0x84));
+ seq_printf(m,"INT_88=0x%08x\n",readl(ngpon+0x88));
+ seq_printf(m,"INT_8C=0x%08x\n",readl(ngpon+0x8c));
+ seq_printf(m,"PLOAM_90=0x%08x\n",readl(ngpon+0x90));
+ seq_printf(m,"PLOAM_94=0x%08x\n",readl(ngpon+0x94));
+ seq_printf(m,"PLOAM_98=0x%08x\n",readl(ngpon+0x98));
+ seq_printf(m,"PLOAM_9C=0x%08x\n",readl(ngpon+0x9c));
+ seq_printf(m,"PLP2=0x%08x\n",readl(ngpon+0xa8));
+ seq_printf(m,"SYNC_LOF=0x%08x\n",readl(ngpon+0x1000));
+ seq_printf(m,"BWMAP_HEC_ERR=0x%08x\n",readl(ngpon+0x1004));
+ seq_printf(m,"HLEND_HEC_ERR=0x%08x\n",readl(ngpon+0x100c));
+ seq_printf(m,"DEL_LCDG=0x%08x\n",readl(ngpon+0x1010));
+ seq_printf(m,"PONID_HEC_ERR=0x%08x\n",readl(ngpon+0x1014));
+ seq_printf(m,"DEL_PASS_PKT=0x%08x\n",readl(ngpon+0x101c));
+ seq_printf(m,"BWMAP_CORRECT=0x%08x\n",readl(ngpon+0x1020));
+ seq_printf(m,"BWMAP_BURSTS=0x%08x\n",readl(ngpon+0x1024));
+ seq_printf(m,"XHP_PASS_PKT=0x%08x\n",readl(ngpon+0x1028));
+ seq_printf(m,"PLP_VALID_ONUID=0x%08x\n",readl(ngpon+0x1034));
+ seq_printf(m,"PLP_VALID_BCST=0x%08x\n",readl(ngpon+0x103c));
+ seq_printf(m,"PLP_MIC_ERR=0x%08x\n",readl(ngpon+0x1040));
+ seq_printf(m,"BWMAP_HEC_FIX=0x%08x\n",readl(ngpon+0x1044));
+ seq_printf(m,"HLEND_HEC_FIX=0x%08x\n",readl(ngpon+0x1048));
+ seq_printf(m,"XHP_HEC_FIX=0x%08x\n",readl(ngpon+0x104c));
+ seq_printf(m,"SFC_HEC_FIX=0x%08x\n",readl(ngpon+0x1050));
+ seq_printf(m,"PONID_HEC_FIX=0x%08x\n",readl(ngpon+0x1054));
+ seq_printf(m,"FEC_BIT_ERR=0x%08x\n",readl(ngpon+0x1060));
+ seq_printf(m,"FEC_SYM_ERR=0x%08x\n",readl(ngpon+0x1064));
+ seq_printf(m,"FEC_CW_ERR=0x%08x\n",readl(ngpon+0x1068));
+ seq_printf(m,"FEC_UC_CW=0x%08x\n",readl(ngpon+0x106c));
+ seq_printf(m,"FS_BIP_ERR=0x%08x\n",readl(ngpon+0x1200));
+ return 0;
+}
+DEFINE_RO(ngpon);
 DEFINE_RO(status);
 DEFINE_RO(regs);
 DEFINE_RO(rx_sync);
@@ -1441,6 +1767,7 @@ static void dbgfs_init(void)
 		gpon_dbg_root = NULL;
 		return;
 	}
+ debugfs_create_file("ngpon",0444,gpon_dbg_root,NULL,&ngpon_fops);
 	debugfs_create_file("status", 0444, gpon_dbg_root, NULL, &status_fops);
 	debugfs_create_file("regs", 0444, gpon_dbg_root, NULL, &regs_fops);
 	debugfs_create_file("tx_killswitch", 0644, gpon_dbg_root, NULL, &txks_fops);
@@ -1518,7 +1845,7 @@ static int cb5_read(u32 dev, u32 word, u32 *out)
 	u32 ctrl, st;
 	int i;
 
-	ctrl = CB5_PMB_START | (1u << 20) | ((dev & 0xff) * cb5_nr + word);
+	ctrl = CB5_PMB_START | (((dev >> 12) & 0xfu) << 20) | ((dev & 0xff) * cb5_nr + word);
 	dsb(sy);
 	__raw_writel(ctrl, cb5_pmb + CB5_PMB_KH);
 	dsb(sy);
@@ -1542,7 +1869,7 @@ static int cb5_write(u32 dev, u32 word, u32 val)
 
 	__raw_writel(val, cb5_pmb + CB5_PMB_KH + CB5_PMB_KH_WR);
 	dsb(sy);
-	ctrl = CB5_PMB_START | (1u << 20) | CB5_PMB_WRITE |
+	ctrl = CB5_PMB_START | (((dev >> 12) & 0xfu) << 20) | CB5_PMB_WRITE |
 	       ((dev & 0xff) * cb5_nr + word);
 	__raw_writel(ctrl, cb5_pmb + CB5_PMB_KH);
 	dsb(sy);
@@ -1590,6 +1917,21 @@ static int cb5_wan_power_on(void)
 	pr_info("%s: cb5: WAN dev=%04x caps=%08x zones=%u\n", DRV_NAME,
 		CB5_BPCM_WAN, caps, zones);
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 	for (z = 0; z < zones; z++) {
 		u32 word = CB5_BPCM_ZONE0 + z * CB5_BPCM_ZONE_STRIDE;
 		u32 v = 0;
@@ -1611,17 +1953,107 @@ static int cb5_wan_power_on(void)
 		pr_warn("%s: cb5: WAN zone0 read rc=%d\n", DRV_NAME, rc);
 		goto out;
 	}
-	pr_info("%s: cb5: WAN zone0=%08x on=%u good=%u rst=%u st=%u\n",
-		DRV_NAME, zc, !!(zc & CB5_ZONE_PWR_ON_STATE),
-		!!(zc & CB5_ZONE_PWR_GOOD), !!(zc & CB5_ZONE_RST_ASSERT),
-		(zc >> 14) & 0x1f);
 	rc = 0;
+	if (dump_bpcm) {
+		u32 d, w, v;
+		pr_info("%s: === BPCM READ-ONLY DUMP bus0 (dev 0x0000..0x000f) ===\n", DRV_NAME);
+		for (d = 0; d <= 0xf; d++) {
+			u32 id = 0, caps = 0;
+			if (cb5_read(d, 0, &id) || cb5_read(d, 1, &caps))
+				continue;
+			if (!id)
+				continue;
+			pr_info("%s: BPCM bus0 dev=%04x id=%08x caps=%08x\n", DRV_NAME, d, id, caps);
+			for (w = 0; w <= 11; w++) {
+				if (cb5_read(d, w, &v))
+					pr_info("%s:   word%02u = ERR\n", DRV_NAME, w);
+				else
+					pr_info("%s:   word%02u = %08x\n", DRV_NAME, w, v);
+			}
+		}
+		pr_info("%s: === BPCM READ-ONLY DUMP WAN dev=0x1013 ===\n", DRV_NAME);
+		for (w = 0; w <= 7; w++) {
+			if (cb5_read(CB5_BPCM_WAN, w, &v))
+				pr_info("%s:   word%02u = ERR\n", DRV_NAME, w);
+			else
+				pr_info("%s:   word%02u = %08x\n", DRV_NAME, w, v);
+		}
+		for (w = 0; w < 6; w++) {
+			u32 zw2 = CB5_BPCM_ZONE0 + w * CB5_BPCM_ZONE_STRIDE;
+			if (cb5_read(CB5_BPCM_WAN, zw2, &v))
+				pr_info("%s:   zone%u(%02u) = ERR\n", DRV_NAME, w, zw2);
+			else
+				pr_info("%s:   zone%u(%02u) = %08x on=%u good=%u\n",
+					DRV_NAME, w, zw2, v, !!(v & CB5_ZONE_PWR_ON_STATE),
+					!!(v & CB5_ZONE_PWR_GOOD));
+		}
+	}
 out:
 	iounmap(cb5_pmb);
 	cb5_pmb = NULL;
 	return rc;
 }
 
+static int xrx(void)
+{
+ u32 v = readl(wan + 0xbc), mm;
+#define PUT(x,r) do { writel((x),(r)); if (bench_guard()) return -EIO; } while (0)
+ v = (v & ~(BIT(15)|BIT(14)|0x0f000000u)) | 0x08000000u;
+ PUT(v,wan+0xbc);
+ v |= BIT(4);
+ PUT(v,wan+0xbc);
+ v &= ~(BIT(6)|BIT(5)|BIT(7)|BIT(14));
+ if (ngpon_ser_flip) v |= BIT(6);
+ if (ngpon_ser_inv) v |= BIT(5);
+ if (ngpon_20b_flip) v |= BIT(7);
+ if (ngpon_out_flip) v |= BIT(14);
+ v |= 7;
+ PUT(v,wan+0xbc);
+ v &= ~BIT(4);
+ PUT(v,wan+0xbc);
+ PUT(v & ~BIT(0),wan+0xbc);
+ udelay(250);
+ PUT(v | BIT(0),wan+0xbc);
+ msleep(50);
+ if (!ngpon_en) return killswitch_assert();
+ if ((readl(wan + WAN_MISC_2) & (15u << 25)) != (2u << 27)) return -EIO;
+ PUT(0,ngpon+4);
+ msleep(50);
+ PUT((readl(ngpon+8)&~0xfffu)|0x232,ngpon+8);
+ msleep(50);
+ mm = ngpon_mac_mode >= 0 ? ngpon_mac_mode & 12 : (xgpon_mode == 2 ? 8 : 12);
+ v = (readl(ngpon+4)&~12u)|mm;
+ PUT(v,ngpon+4);
+ msleep(50);
+ PUT(v|1,ngpon+4);
+ if (readl(ngpon+0x9c) != 1) return -EIO;
+ bc1 = readl(ngpon+0x98);
+ bc2 = readl(ngpon+0xa8);
+ saved_bc = true;
+ PUT(0x7ff,ngpon+0x98);
+ PUT(0x7ff,ngpon+0xa8);
+ PUT(1,ngpon+0x9c);
+ return killswitch_assert();
+}
+static int xrestore(void)
+{
+
+
+ if (saved_bc && (readl(wan+WAN_MISC_2) & (15u<<25)) == (2u<<27)) {
+  PUT(bc1,ngpon+0x98);
+  PUT(bc2,ngpon+0xa8);
+  saved_bc = false;
+ }
+ PUT(oldgb,wan+0xbc);
+ PUT(oldos,wan+WAN_OVERSAMPLE);
+ PUT(oldm0,wan+WAN_MISC_0);
+ PUT(oldm1,wan+WAN_MISC_1);
+ PUT(oldmux & ~MISC3_LASER_OE,wan+WAN_MISC_3);
+ PUT((readl(wan+WAN_MISC_2)&~(3u<<27))|oldclk,wan+WAN_MISC_2);
+
+ return 0;
+}
+#undef PUT
 static int gpon_rx_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -1642,38 +2074,50 @@ static int gpon_rx_probe(struct platform_device *pdev)
 
 	gpon = devm_ioremap(&pdev->dev, GPON_MAC_PHYS, GPON_MAC_SIZE);
 	wan  = devm_ioremap(&pdev->dev, WAN_TOP_PHYS, WAN_TOP_SIZE);
-	if (!gpon || !wan) {
+ if (ploam_filt != 1 || rcvr_desc_dis) return -EINVAL;
+ if (ngpon_en < 0 || ngpon_en > 1) return -EINVAL;
+ ngpon = (xgpon_mode && ngpon_en) ? devm_ioremap(&pdev->dev, NGPON_MAC_PHYS, NGPON_MAC_SIZE) : NULL;
+ if ((xgpon_mode && ngpon_en && !ngpon) || !gpon || !wan) {
 		pr_err("%s: ioremap failed (gpon=%p wan=%p)\n", DRV_NAME, gpon, wan);
 		return -ENOMEM;
 	}
 
-	/* === THE FIRST HARDWARE WRITE: kill the laser, then verify. === */
+ if (dry_run || xgpon_mode < 0 || xgpon_mode > 2 || !init_serdes || !enable_rx || serdes_rx_45 != 1) return -EINVAL;
 	ret = killswitch_assert();
 	if (ret)
 		return ret;
-
+ if (bench_guard()) return -EIO;
+ if (xgpon_mode) {
+  oldgb=readl(wan+0xbc);
+  oldclk=readl(wan+WAN_MISC_2)&(3u<<27); oldmux=readl(wan+WAN_MISC_3);
+  oldos=readl(wan+WAN_OVERSAMPLE); oldm0=readl(wan+WAN_MISC_0); oldm1=readl(wan+WAN_MISC_1);
+ }
 	/* Phase 1.6: RX-only SerDes bring-up; re-asserts the fuses on exit. */
 	if (init_serdes) {
 		ret = serdes_rx_only_init();
 		if (ret)
-			return ret;
+   goto fail_rx;
 		ret = serdes_rx_45_apply();
 		if (ret)
-			return ret;
+   goto fail_rx;
 	} else {
 		pr_info("%s: init_serdes=0 -> SerDes bring-up skipped\n", DRV_NAME);
 	}
 
-	ret = rx_enable();
+ ret = xgpon_mode ? xrx() : rx_enable();
 	if (ret)
-		return ret;
+   goto fail_rx;
 
 	dbgfs_init();
 	check_firmware();
 
-	pr_info("%s: loaded RX-ONLY (5 hardware TX fuses verified; no upstream code)\n",
+	pr_info("%s: loaded RX-ONLY (6 hardware TX fuses verified; no upstream code)\n",
 		DRV_NAME);
 	return 0;
+fail_rx:
+ if (xgpon_mode) xrestore();
+ killswitch_assert();
+ return ret;
 }
 
 static void gpon_rx_remove(struct platform_device *pdev)
@@ -1682,7 +2126,7 @@ static void gpon_rx_remove(struct platform_device *pdev)
 		debugfs_remove_recursive(gpon_dbg_root);
 		gpon_dbg_root = NULL;
 	}
-	/* Re-assert on unload: never leave the laser armed. */
+ if (xgpon_mode && xrestore()) pr_err("RX restore failed\n");
 	if (gpon && wan && !dry_run)
 		killswitch_assert();
 	pr_info("%s: removed (TX remains hard-disabled)\n", DRV_NAME);
