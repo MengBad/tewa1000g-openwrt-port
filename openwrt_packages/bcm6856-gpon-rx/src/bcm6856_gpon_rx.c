@@ -336,10 +336,10 @@ static int dry_run;
 module_param(dry_run, int, 0444);
 MODULE_PARM_DESC(dry_run, "1 = do not touch hardware, default 0");
 
-static int serdes_rx_45;
+static int serdes_rx_45 = 1;
 module_param(serdes_rx_45, int, 0444);
 MODULE_PARM_DESC(serdes_rx_45,
-    "1 = replay the 45-step B-class pure-RX PMI subset (whitelisted, default 0=OFF)");
+    "1 = replay the whitelisted pure-RX PMI subset (default 1, 0=OFF)");
 
 /* ---- device state ---- */
 static void __iomem *gpon;

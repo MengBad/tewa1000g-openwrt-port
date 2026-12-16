@@ -26,7 +26,7 @@ diff --git a/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c b/drivers/net/ethe
 new file mode 100644
 --- /dev/null
 +++ b/drivers/net/ethernet/broadcom/bcm6856_xrdp_eth.c
-@@ -0,0 +1,633 @@
+@@ -0,0 +1,808 @@
 +// SPDX-License-Identifier: GPL-2.0
 +#include <linux/module.h>
 +#include <linux/etherdevice.h>
@@ -607,11 +607,186 @@ new file mode 100644
 + .ndo_tx_timeout=cb7_tx_timeout,
 +};
 +
++#define XRDP_PMB_PHYS		0xffb20100UL
++#define XRDP_PMB_CFG		0x00
++#define XRDP_PMB_KH		0x10
++#define XRDP_PMB_KH_WR		0x04
++#define XRDP_PMB_KH_RD		0x0c
++#define XRDP_PMB_START		0x80000000UL
++#define XRDP_PMB_TIMEOUT	0x40000000UL
++#define XRDP_PMB_BUSY		0x10000000UL
++#define XRDP_PMB_WRITE		0x01000000UL
++
++#define XRDP_BPCM_CAPS		1
++#define XRDP_BPCM_SR_CONTROL	5
++#define XRDP_BPCM_ZONE0		32
++#define XRDP_BPCM_ZONE_STRIDE	8
++
++#define XRDP_BPCM_XRDP		0x100a
++#define XRDP_BPCM_RC_LAST	0x1012
++#define XRDP_BPCM_WAN		0x1013
++
++#define XRDP_ZONE_DPG_CTL_EN	BIT(8)
++#define XRDP_ZONE_PWR_DN_REQ	BIT(9)
++#define XRDP_ZONE_PWR_UP_REQ	BIT(10)
++#define XRDP_ZONE_MEM_PWR_EN	BIT(11)
++#define XRDP_ZONE_RST_ASSERT	BIT(12)
++#define XRDP_ZONE_PWR_ON_STATE	BIT(21)
++#define XRDP_ZONE_PWR_GOOD	BIT(22)
++
++static int xrdp_pmb_read(void __iomem *pmb, u32 nr, u32 dev, u32 word, u32 *out)
++{
++	u32 ctrl, st = 0;
++	int i;
++
++	ctrl = XRDP_PMB_START | (1u << 20) | ((dev & 0xff) * nr + word);
++	dsb(sy);
++	__raw_writel(ctrl, pmb + XRDP_PMB_KH);
++	dsb(sy);
++	for (i = 0; i < 10000; i++) {
++		st = __raw_readl(pmb + XRDP_PMB_KH);
++		if (!(st & XRDP_PMB_BUSY))
++			break;
++		udelay(1);
++	}
++	if (st & XRDP_PMB_TIMEOUT)
++		return -EIO;
++	if (out)
++		*out = __raw_readl(pmb + XRDP_PMB_KH + XRDP_PMB_KH_RD);
++	return 0;
++}
++
++static int xrdp_pmb_write(void __iomem *pmb, u32 nr, u32 dev, u32 word, u32 val)
++{
++	u32 ctrl, st = 0;
++	int i;
++
++	__raw_writel(val, pmb + XRDP_PMB_KH + XRDP_PMB_KH_WR);
++	dsb(sy);
++	ctrl = XRDP_PMB_START | (1u << 20) | XRDP_PMB_WRITE |
++	       ((dev & 0xff) * nr + word);
++	__raw_writel(ctrl, pmb + XRDP_PMB_KH);
++	dsb(sy);
++	for (i = 0; i < 10000; i++) {
++		st = __raw_readl(pmb + XRDP_PMB_KH);
++		if (!(st & XRDP_PMB_BUSY))
++			break;
++		udelay(1);
++	}
++	if (st & XRDP_PMB_TIMEOUT)
++		return -EIO;
++	return 0;
++}
++
++static void xrdp_bpcm_power_zone(void __iomem *pmb, u32 nr, u32 dev, u32 z)
++{
++	u32 word = XRDP_BPCM_ZONE0 + z * XRDP_BPCM_ZONE_STRIDE;
++	u32 v = 0;
++
++	if (xrdp_pmb_read(pmb, nr, dev, word, &v))
++		return;
++	if (v & XRDP_ZONE_PWR_UP_REQ)
++		return;
++	v |= XRDP_ZONE_DPG_CTL_EN | XRDP_ZONE_PWR_UP_REQ |
++	     XRDP_ZONE_MEM_PWR_EN | XRDP_ZONE_RST_ASSERT;
++	v &= ~XRDP_ZONE_PWR_DN_REQ;
++	xrdp_pmb_write(pmb, nr, dev, word, v);
++}
++
++static int xrdp_bpcm_power_device(struct device *dev, void __iomem *pmb,
++				  u32 nr, u32 id)
++{
++	u32 caps = 0, z, zones;
++	int rc;
++
++	rc = xrdp_pmb_read(pmb, nr, id, XRDP_BPCM_CAPS, &caps);
++	if (rc) {
++		dev_warn(dev, "XRDP cb7: dev=%04x caps read rc=%d\n", id, rc);
++		return rc;
++	}
++	zones = caps & 0xff;
++	if (zones > 8)
++		zones = 8;
++	for (z = 0; z < zones; z++)
++		xrdp_bpcm_power_zone(pmb, nr, id, z);
++	return 0;
++}
++
++static void xrdp_bpcm_sr(struct device *dev, void __iomem *pmb, u32 nr,
++			 u32 first, u32 last, u32 val, const char *tag)
++{
++	u32 d;
++	int errs = 0;
++
++	for (d = first; d <= last; d++) {
++		if (xrdp_pmb_write(pmb, nr, d, XRDP_BPCM_SR_CONTROL, val))
++			errs++;
++	}
++	if (errs)
++		dev_warn(dev, "XRDP cb7: sr_control=%08x %s: %d errors\n",
++			 val, tag, errs);
++}
++
++static int xrdp_pmc_bringup(struct device *dev)
++{
++	void __iomem *pmb = devm_ioremap(dev, XRDP_PMB_PHYS, 0x40);
++	u32 cfg, nr, id, zc = 0, zw = 0;
++	u32 on_mask = XRDP_ZONE_PWR_ON_STATE | XRDP_ZONE_PWR_GOOD;
++	int rc;
++
++	if (!pmb) {
++		dev_warn(dev, "XRDP cb7: PMB window unavailable\n");
++		return -ENODEV;
++	}
++	cfg = readl(pmb + XRDP_PMB_CFG);
++	nr = (cfg >> 20) & 0x3ff;
++	if (!nr)
++		return -ENODEV;
++	if (!xrdp_pmb_read(pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_ZONE0, &zc) &&
++	    !xrdp_pmb_read(pmb, nr, XRDP_BPCM_WAN, XRDP_BPCM_ZONE0, &zw) &&
++	    (zc & on_mask) == on_mask && (zw & on_mask) == on_mask) {
++		dev_info(dev, "XRDP cb7: PMC already powered (xrdp=%08x wan=%08x)\n", zc, zw);
++		return 0;
++	}
++	dev_info(dev, "XRDP cb7: PMC cold-boot bringup cfg=%08x nr=%u\n", cfg, nr);
++	for (id = XRDP_BPCM_XRDP; id <= XRDP_BPCM_RC_LAST; id++)
++		xrdp_bpcm_power_device(dev, pmb, nr, id);
++	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST, 7u, "assert");
++	udelay(1000);
++	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP + 1, XRDP_BPCM_RC_LAST - 2, 0u, "release");
++	udelay(1000);
++	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST - 2, 0x0fffffffUL, "run");
++	udelay(1000);
++
++	rc = xrdp_bpcm_power_device(dev, pmb, nr, XRDP_BPCM_WAN);
++	if (rc)
++		dev_warn(dev, "XRDP cb7: WAN power-on rc=%d\n", rc);
++	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST - 2, 7u, "wan assert");
++	udelay(1000);
++	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP + 1, XRDP_BPCM_RC_LAST - 2, 0u, "wan release");
++	udelay(1000);
++	xrdp_bpcm_sr(dev, pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_RC_LAST - 2, 0x0fffffffUL, "wan run");
++	udelay(1000);
++
++	rc = xrdp_pmb_read(pmb, nr, XRDP_BPCM_XRDP, XRDP_BPCM_ZONE0, &zc);
++	if (rc)
++		return -ENODEV;
++	dev_info(dev, "XRDP cb7: PMC bringup done xrdp zone0=%08x on=%u good=%u\n",
++		 zc, !!(zc & XRDP_ZONE_PWR_ON_STATE), !!(zc & XRDP_ZONE_PWR_GOOD));
++	return 0;
++}
++
 +static int cb7_probe(struct platform_device *pdev)
 +{
 + int rc;
-+ struct net_device *nd=alloc_etherdev(sizeof(struct r12));
++ struct net_device *nd;
 + struct r12 *p;
++ rc=xrdp_pmc_bringup(&pdev->dev);
++ if(rc) {
++  dev_err(&pdev->dev,"XRDP cb7: PMC bring-up failed (%d)\n",rc);
++  return rc;
++ }
++ nd=alloc_etherdev(sizeof(struct r12));
 + if(!nd) return -ENOMEM;
 + SET_NETDEV_DEV(nd,&pdev->dev);
 + p=netdev_priv(nd);p->nd=nd;

@@ -555,3 +555,23 @@ E：RX/LAN/Core0 恢复 bad=0，CMD=010000d8，QEGPHY=0010105f bad=0；专项 BD
 - 门禁 3 PASS：绑定同一源地址执行 `scp -O`，板端精确 13107200 B，双端 SHA256 `cd8f15386f9beb74084da54d5b039fa7d4b11f7189d67b07a69d9f1b83675ae9`。从 SCP 开始至板端大小/哈希核对及删除结束约 2.000 秒（端到端 6.554 MB/s，非纯链路吞吐）。包统计（压测前→后）：RX packets 63→9670、bytes 7450→13664410；TX packets 27→3413、bytes 3448→211688；RX dropped 3→3、TX dropped 0→0、RX/TX errors 均 0。新增 9607 个 RX 帧含后台与协议开销，未抓包逐帧断言都为 1500 B TCP。压力中 `GL_BAC=23/free=2025` 出现过，停机回到 `GL_BAC=16/free=2032`，与开口基线相同；`SA18_ACK=9670`、RX FIFO 空，未观察到净 BN 泄漏。
 - 门禁 4 PASS：`exit restore bad=0`，测试阶段 boot_id 不变、无新增 Oops/Panic/WARNING，eth0 恢复 UP,LOWER_UP，GPON v0.4.7 `010b / 4800 / LOCKED / 0.000 mA`，临时文件均已清理、COM3 已释放。原始日志 `docs/logs/p2_eth_r15_r3.log`。千兆及 Windows ICMP 门禁仍未通过。
 - approvals_allowed：一次授权软件重启与复用 RAM 模块验证；无 TFTP、Flash/MTD 写入、GPON 光口操作、Windows 网卡配置修改、提交或推送。
+
+
+---
+
+## 2026-12-16 Final Production `cb7` (`/dev/mtd1`) True Hardware Cold-Boot Verification
+
+- **Flashed Partition**: `/dev/mtd1` (`rootfs_update`, 488/488 PEBs via `ubiformat` from RAM `uImage` initrd); `mtd0` (`nvram`), `mtd2` (stock `rootfs`), `mtd3` (`saf`), `mtd4` (`data`) 100% untouched.
+- **Image Identity**: `openwrt-bcm4908-generic-tianyi_tewa-1000g-squashfs.ubi.bin` (`13,238,272 B`, SHA256 `3d0acd1827b99b1e64dd6be6b7278efdb6a8c557db6e117b91c4dbecc05f6038`) + `bcm6856_gpon_rx.ko` (`-DGPON_RAM_047`, SHA256 `0941117149aaeb6b2dc9368f481684e5ca6b46c1f1d7a8930e6a082a223ed4b2`).
+- **Three True Cold-Boot Root Fixes Verified on Real Silicon**:
+  1. `mainline_6.12_patches/0004-arm64-dts-bcmbca-add-tewa-1000g.patch`: fixed `chosen.bootargs` from `ubi.mtd=rootfs` to `ubi.mtd=rootfs_update` (matches `/dev/mtd1`).
+  2. `mainline_6.12_patches/0006-bcm6856-xrdp-eth-coldboot-v108.patch`: ported `cb5`-verified `xrdp_pmc_bringup()` into `cb7_probe()` to power XRDP (`0x100a..0x1012`) + WAN (`0x1013`) on pure NAND cold boot (resolving `open_net+0x254` `synchronous external abort`).
+  3. `openwrt_packages/bcm6856-gpon-rx/src/Makefile`: added `ccflags-y += -DGPON_RAM_047` so all 38 whitelisted RX PMI steps and `POR 200us release 20/10/08/04/02` run automatically on cold boot (`serdes_rx_45=1`), achieving desktop PLL lock `0x010b` / `CAL_STATUS=0x4800` with 5-layer TX kill-switch `LOCKED` (`TX_Bias=0.000 mA`).
+- **7/7 Production Gates Passed on Pure Hardware Power-Off Cold Boot (`mijia_plug.py cycle --delay 5`, ZERO CFE TFTP)**:
+  - **Gate 1**: `ubi.mtd=rootfs_update`, `XRDP cb7: PMC cold-boot bringup`, `BCM6856 XRDP Ethernet v3.0.0-cb7`, `SBPM INIT_FREE=817fc000->81ffc000 GL_BAC=0 free=2048`, `eth0` `UP,LOWER_UP`, `carrier=1`, `br-lan 192.168.1.1/24`.
+  - **Gate 2**: ONT↔Host `ping` 5/5 (0% loss), wired `ssh` PASS, full `MTU=1500` `13,107,200 B` `scp -O` in `11.563 s` (`1.134 MB/s`, exact SHA256 `cd8f15386f9beb74084da54d5b039fa7d4b11f7189d67b07a69d9f1b83675ae9`).
+  - **Gate 3**: LuCI `uhttpd` running, `http://127.0.0.1/` returns `<!DOCTYPE html>`.
+  - **Gate 4**: GPON `v0.4.7-phase1.14-cb6`, `POR 200us release 20/10/08/04/02 verified`, `38/38 PMI guards passed`, `PLL_LOCK=0x010b (bit8=1)`, `CAL_STATUS=0x4800 (cal_done=1)`, `overall : LOCKED`, `TX_Bias = 0.000 mA`, `serdes_rx_45=1`, `gpon-fiber-logger.sh` running.
+  - **Gate 5**: 2.4G Wi-Fi AP `OpenWrt-TEWA1000G` (`phy1-ap0` `UP,LOWER_UP`, `br-lan`).
+  - **Gate 6**: `dmesg` `CLEAN_ZERO_ERRORS` (0 `memremap` WARNING, 0 `gpio-keys-polled` error, 0 Oops/Panic/BUG).
+  - **Gate 7**: `/tmp` clean, all 5 MTD partitions intact; full log archived at `docs/logs/cb7_mtd1_coldboot_verify.log`.
