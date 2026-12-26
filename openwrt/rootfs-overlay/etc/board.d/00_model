@@ -1,0 +1,7 @@
+#!/bin/sh
+. /lib/functions/uci-defaults.sh
+board_config_update
+ucidef_set_board_id "tewa-1000g"
+ucidef_set_model_name "TEWA-1000G (BCM6856)"
+board_config_flush
+exit 0

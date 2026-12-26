@@ -1,0 +1,30 @@
+GNU GENERAL PUBLIC LICENSE
+Version 2, June 1991
+
+This project's original kernel modules, patches, scripts, and tooling are
+licensed under the GNU General Public License, version 2 only (GPL-2.0-only),
+consistent with the Linux kernel and OpenWrt conventions
+(see SPDX-License-Identifier: GPL-2.0-only headers in source files).
+
+Copyright (C) 2026 MengBad (tewa1000g-openwrt-port contributors)
+
+This program is free software; you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 2 of the License.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE.  See the GNU General Public License for more
+details.
+
+You should have received a copy of the GNU General Public License along with
+this program; if not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0.html>.
+
+------------------------------------------------------------------------------
+Third-party / vendor note:
+- This repository does NOT redistribute proprietary vendor firmware binaries,
+  calibration blobs, or personal credentials.
+- References to Broadcom, Semtech, Tianyi, and stock Linux 4.1.51 symbols or
+  register layouts are documented strictly for interoperability and research
+  on legally owned hardware; respective trademarks and copyrights remain with
+  their original owners.

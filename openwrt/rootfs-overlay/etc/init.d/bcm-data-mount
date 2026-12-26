@@ -1,0 +1,25 @@
+#!/bin/sh /etc/rc.common
+START=05
+
+boot() {
+	mkdir -p /data 2>/dev/null
+	if ! grep -q ' /data ' /proc/mounts; then
+		mount -t jffs2 /dev/mtdblock2 /data 2>/dev/null \
+			|| mount -t tmpfs -o size=8M tmpfs /data 2>/dev/null
+	fi
+	mkdir -p /data/owrt/etc_config /data/owrt/dropbear 2>/dev/null
+	rm -rf /data/owrt/upper /data/owrt/work 2>/dev/null
+	touch /data/scratchpad 2>/dev/null
+	if [ ! -f /data/owrt/etc_config/.v13_init ]; then
+		cp -a /etc/config/. /data/owrt/etc_config/ 2>/dev/null
+		touch /data/owrt/etc_config/.v13_init 2>/dev/null
+		sync
+	fi
+	if ! grep -q ' /etc/config ' /proc/mounts; then
+		mount --bind /data/owrt/etc_config /etc/config 2>/dev/null
+	fi
+}
+
+start() {
+	boot
+}
