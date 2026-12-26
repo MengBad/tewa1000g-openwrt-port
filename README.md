@@ -39,7 +39,7 @@
 
 > [!IMPORTANT]
 > **🎉 最新修正：Linux `4.1.51` + OpenWrt `21.02.7` 全硬件与 XG-PON1 光口真拨号上网均已实测打通！**
->
+> **我有一个最新Linux主线，最新openwrt主线的版本，欢迎赞助获取！**
 > - **全硬件冷启动基线（`owrt_v13`）**：4 口千兆 LAN（支持一键拆出 `eth3` 作为电口 WAN）+ 双频 WiFi（`wl0` 5G / `wl1` 2.4G）+ USB Host / 存储 / USB 共享网络 + 28 个 GPL `4.1.51` Netfilter/NAT 模块 + 简体中文 LuCI + `mtd2` JFFS2 配置真持久化，双次无干预冷启动 100% 通过。
 > - **XG-PON1 光口拨号修正（零改 SN / 零写 `mtd4`）**：定位到 `scratchpad` 中 `RdpaWanType` 误设为 `GPON` 导致 `omcid` 上报 `ME 5/6=248` 的根因；纠正为 **`XGPON1`** 后（保留原机 `SCTY` SN），`ME 5/6=237` 正确下发业务 `Alloc ID 1034` / `GEM 1034` / `VLAN 41`（`432/432` 事务 `0` 拒收），`veip0.41 → ppp0` 实测 `ping 119.29.29.29` 平均 **`7.80 ms`、`0%` 丢包**！详见 [docs/XGPON1_4.1.51_PPPOE_FIX.md](docs/XGPON1_4.1.51_PPPOE_FIX.md)。
 
