@@ -36,26 +36,66 @@
 
 ---
 
-## 二、零风险启动 U-Boot（不写任何 Flash）
+## 二、完整端到端 U-Boot 闭环流程（从零到 OpenWrt 启动，全程不碰 CFE）
 
-### 方式 A：使用一键脚本（推荐）
+> 下面 4 步可从头到尾完整跑完：利用原厂 CFE 完成 DDR3 训练与千兆 TFTP 预加载 → 进入 U-Boot `2025.10` → U-Boot 校验 FIT SHA256 并动态注入 `bootargs` → 拉起 Linux `4.1.51` + OpenWrt `21.02.7`（挂载备槽 `/dev/mtd5`）。**全程零写入 `mtd0`/`mtd3`/`mtd4`/`Vol 10`**。
 
-将电脑网口设为与 CFE 同网段的静态 IP（如 `192.168.1.100/24`），连接光猫任意 LAN 口并接好 TTL 串口（`115200 8N1`）：
+### 第 1 步：准备 OpenWrt `21.02.7` 备槽系统（仅写 `/dev/mtd5`，原厂 `mtd4` 永不动）
+
+如果你尚未刷入备槽 OpenWrt，先按标准双槽流程完成 `mtd5` 写入（已刷好可跳过）：
 
 ```bash
-python openwrt/scripts/uboot_chainload.py \
-  --port COM3 \
-  --pc-ip 192.168.1.100 \
-  --uboot uboot/prebuilt/u-boot-tewa1000g-512M-0x10000000.bin
+python openwrt/scripts/extract_from_stock.py --host 192.168.1.1 --pc-ip 192.168.1.2
+bash openwrt/scripts/build_owrt_image.sh
+python openwrt/scripts/inject_ubi_image.py --base backups/mtd4_full.bin --squashfs work/owrt_v13.squashfs --out work/owrt_mtd5_image.bin
+python openwrt/scripts/flash_mtd5.py --image work/owrt_mtd5_image.bin --host 192.168.1.1 --pc-ip 192.168.1.2
 ```
 
-按提示给光猫断电重开，脚本会自动打断进入 `CFE>`，经 TFTP 将 U-Boot 传入 `0x10000000` 并执行 `go 0x10000000`，直到出现 U-Boot `=>` 提示符。断电重启即无损回到原厂 CFE。
+### 第 2 步：从本地 `mtd4_full.bin` 备份离线提取内核与 DTB（不接触光猫）
 
-### 方式 B：手动 CFE 命令
+```bash
+python uboot/scripts/extract_kernel_from_mtd4.py \
+  --mtd4 backups/mtd4_full.bin \
+  --out-dir work/uboot_boot
+```
 
-```text
-CFE> loadb n 0x10000000 192.168.1.100:u-boot-tewa1000g-512M-0x10000000.bin
-CFE> go 0x10000000
+输出验证通过的 `work/uboot_boot/Image`（ARM64 内核）、`vmlinux.lz` 与 `96856.dtb`（`0xd00dfeed`）。
+
+### 第 3 步：打包带 SHA256 校验的标准 U-Boot FIT 镜像（`.itb`）
+
+在 WSL2 / Linux 下执行（需安装 `u-boot-tools`、`device-tree-compiler`、`xz-utils`）：
+
+```bash
+bash uboot/scripts/build_fit_image.sh work/uboot_boot work/uboot_boot/tewa1000g-4.1.51-openwrt.itb
+```
+
+脚本会使用 [`uboot/scripts/tewa1000g-4.1.51.its`](../uboot/scripts/tewa1000g-4.1.51.its) 生成带 `sha256` 校验的标准 FIT 镜像并用 `mkimage -l` 打印校验清单。
+
+### 第 4 步：一键全自动跑完 U-Boot 链式引导至 OpenWrt 启动
+
+将电脑网口设为与 CFE 同网段静态 IP（如 `192.168.1.100/24`），连接光猫 LAN 口与串口（`115200 8N1`）：
+
+```bash
+# FIT 模式（推荐：U-Boot 自动校验 SHA256 后 bootm 0x04000000）
+python openwrt/scripts/uboot_full_boot.py \
+  --port COM3 \
+  --pc-ip 192.168.1.100 \
+  --uboot uboot/prebuilt/u-boot-tewa1000g-512M-0x10000000.bin \
+  --fit work/uboot_boot/tewa1000g-4.1.51-openwrt.itb \
+  --rootfs-mtd 5
+```
+
+> 也可不打包 FIT，直接用分离内核模式（U-Boot 执行 `booti 0x04000000 - 0x08000000`）：
+> ```bash
+> python openwrt/scripts/uboot_full_boot.py \
+>   --port COM3 --pc-ip 192.168.1.100 \
+>   --image work/uboot_boot/Image --dtb work/uboot_boot/96856.dtb --rootfs-mtd 5
+> ```
+
+如果只需要停在 U-Boot `=>` 命令行做底层诊断，使用：
+
+```bash
+python openwrt/scripts/uboot_chainload.py --port COM3 --pc-ip 192.168.1.100
 ```
 
 ---

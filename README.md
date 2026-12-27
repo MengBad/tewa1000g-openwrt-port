@@ -89,8 +89,10 @@ python openwrt/scripts/flash_mtd5.py --image work/owrt_mtd5_image.bin --host 192
 # 4. CFE 切换至 Boot image = 1 启动 OpenWrt（随时可 --slot 0 回退原厂）
 python openwrt/scripts/cfe_switch_boot.py --port COM3 --slot 1
 
-# 5.（可选）零写入内存链式启动 U-Boot 2025.10（严禁刷入 CFE）
-python openwrt/scripts/uboot_chainload.py --port COM3 --pc-ip 192.168.1.100
+# 5.（完整 U-Boot 流程，零触碰 CFE）离线提取内核 → 打包 FIT → 一键经 U-Boot 拉起 OpenWrt
+python uboot/scripts/extract_kernel_from_mtd4.py --mtd4 backups/mtd4_full.bin --out-dir work/uboot_boot
+bash uboot/scripts/build_fit_image.sh work/uboot_boot work/uboot_boot/tewa1000g-4.1.51-openwrt.itb
+python openwrt/scripts/uboot_full_boot.py --port COM3 --pc-ip 192.168.1.100 --fit work/uboot_boot/tewa1000g-4.1.51-openwrt.itb --rootfs-mtd 5
 ```
 
 ---
