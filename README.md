@@ -6,10 +6,11 @@
 
 ![Status](https://img.shields.io/badge/status-All_Hardware_%2B_XGPON1_PPPoE_Verified-brightgreen?style=flat-square)
 ![OpenWrt](https://img.shields.io/badge/OpenWrt-21.02.7_(Linux_4.1.51)-00B5E2?style=flat-square&logo=openwrt&logoColor=white)
+![U-Boot](https://img.shields.io/badge/U--Boot-2025.10_Chainload_(No--CFE--Write)-orange?style=flat-square)
 ![Hardware](https://img.shields.io/badge/SoC-BCM6856_XG--PON1-blue?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--2.0--only-green?style=flat-square)
 
-**简体中文** · [English](README_EN.md) · [编译与刷机指南](docs/OPENWRT_FLASH_GUIDE.md) · [XG-PON1 拨号修正](docs/XGPON1_4.1.51_PPPOE_FIX.md) · [验收报告](docs/FINAL_REPORT_owrt_v13.md)
+**简体中文** · [English](README_EN.md) · [U-Boot 链式引导指南](docs/UBOOT_CHAINLOAD_GUIDE.md) · [编译与刷机指南](docs/OPENWRT_FLASH_GUIDE.md) · [XG-PON1 拨号修正](docs/XGPON1_4.1.51_PPPOE_FIX.md) · [验收报告](docs/FINAL_REPORT_owrt_v13.md)
 
 </div>
 
@@ -57,14 +58,16 @@
 | **NAT 防火墙 (`fw3`)** | ✅ 已通 | 交叉编译并实测 **28 个 Linux `4.1.51` Netfilter/NAT 模块**，`iptables -t nat` `MASQUERADE` 全通 |
 | **JFFS2 真持久化** | ✅ 已通 | 挂载 `/dev/mtdblock2` (`jffs2`) 至 `/data` 并 `mount --bind /data/owrt/etc_config /etc/config`，UCI 与 Dropbear/HTTPS 密钥重启不丢 |
 | **XG-PON1 光口 O5 + OMCI + PPPoE** | ✅ 已通 | 纠正 `RdpaWanType=XGPON1`（`ME 5/6=237`）→ 下发 `Alloc ID 1034` / `GEM 1034` & `VLAN 41` → `veip0.41 → ppp0` **`7.80 ms` / `0%` 丢包** |
+| **U-Boot `2025.10` 链式引导（不动 CFE）** | ✅ 已包含 | 纯上游 GPL `u-boot-2025.10`（`TEXT_BASE=0x10000000`、512MB RAM、`NAND/MTD/UBI/FIT/booti/bootm`、`ENV_IS_NOWHERE`），由原厂 CFE 链式加载至内存，**严禁覆写 CFE 防止死机** |
 
 ---
 
 ## 二、安全红线与 A/B 双槽零变砖设计
 
-1. **绝不覆写原厂 `mtd4`（`Boot image = 0`）与 `mtd0`**：所有刷写仅针对第二系统槽位 **`/dev/mtd5`**，刷后自动 `dd | md5sum` 100% 校验；随时可通过 CFE 切回 `Boot image = 0` 一键回退原厂固件。
-2. **闭源驱动本地提取**：原厂 `wl.ko` / `rdpa.ko` / `/lib32` / `/etc/wlan` 校准参数不以镜像成品分发，全部由脚本从**您自己的原厂设备**安全提取后本地组装。
-3. **保留原厂 `SCTY` 身份**：光口业务已实测在原机 `SCTY` SN 下直接跑通，无需篡改出厂 SN。
+1. **严禁覆写原厂 CFE（`mtd0` / `mtd3`）及 `Vol 10`（`cferam.000`）**：BCM6856 的 DDR3 初始化由原厂 CFE-ROM 完成，**禁止把 U-Boot 刷入 `mtd0`/`mtd3`，也禁止用 `ubiupdatevol` 单独覆写 `Vol 10`**。U-Boot 仅通过 `uboot_chainload.py`（`loadb n 0x10000000` → `go 0x10000000`）纯内存链式启动，断电重启即无损回到原厂 CFE。
+2. **绝不覆写原厂 `mtd4`（`Boot image = 0`）**：所有刷写仅针对第二系统槽位 **`/dev/mtd5`**，刷后自动 `dd | md5sum` 100% 校验；随时可通过 CFE 切回 `Boot image = 0` 一键回退原厂固件。
+3. **闭源驱动本地提取**：原厂 `wl.ko` / `rdpa.ko` / `/lib32` / `/etc/wlan` 校准参数不以镜像成品分发，全部由脚本从**您自己的原厂设备**安全提取后本地组装。
+4. **保留原厂 `SCTY` 身份**：光口业务已实测在原机 `SCTY` SN 下直接跑通，无需篡改出厂 SN。
 
 ---
 
@@ -85,6 +88,9 @@ python openwrt/scripts/flash_mtd5.py --image work/owrt_mtd5_image.bin --host 192
 
 # 4. CFE 切换至 Boot image = 1 启动 OpenWrt（随时可 --slot 0 回退原厂）
 python openwrt/scripts/cfe_switch_boot.py --port COM3 --slot 1
+
+# 5.（可选）零写入内存链式启动 U-Boot 2025.10（严禁刷入 CFE）
+python openwrt/scripts/uboot_chainload.py --port COM3 --pc-ip 192.168.1.100
 ```
 
 ---
@@ -95,12 +101,18 @@ python openwrt/scripts/cfe_switch_boot.py --port COM3 --slot 1
 ├── README.md                          # 简体中文主页（本文件）
 ├── README_EN.md                       # English README
 ├── LICENSE                            # GPL-2.0-only
+├── uboot/
+│   ├── prebuilt/                      # 纯上游 GPL U-Boot 2025.10 链式镜像（512MB RAM, 0x10000000）
+│   ├── configs/                       # bcm96856_tewa1000g_defconfig（ENV_IS_NOWHERE，永不写 CFE）
+│   ├── patches/                       # 512MB 内存与板型补丁
+│   └── build_uboot.sh                 # 从上游 u-boot-2025.10 一键复现编译脚本
 ├── openwrt/
 │   ├── kmods-4.1.51/                  # 33 个 GPL Linux 4.1.51 预编译模块与编译脚本（usbnet + netfilter/NAT）
 │   ├── rootfs-overlay/                # OpenWrt 21.02.7 启动脚本（bcm-drivers / bcm-data-mount）、UCI 配置与电口 WAN 切换脚本
-│   ├── scripts/                       # 驱动提取、镜像打包、UBI 注入、mtd5 安全刷写与 CFE 切槽脚本
+│   ├── scripts/                       # 驱动提取、镜像打包、UBI 注入、mtd5 安全刷写、CFE 切槽与 U-Boot 链式启动脚本
 │   └── src/taskset/                   # 静态 64 位 taskset.c（修复 wl.ko call_usermodehelper panic）
 └── docs/
+    ├── UBOOT_CHAINLOAD_GUIDE.md       # U-Boot 链式引导与禁止碰 CFE 安全规范
     ├── OPENWRT_FLASH_GUIDE.md         # 完整编译与安全刷机指南
     ├── XGPON1_4.1.51_PPPOE_FIX.md     # Linux 4.1.51 XG-PON1 光口拨号修正说明
     ├── FINAL_REPORT_owrt_v13.md       # owrt_v13 最终冷启动验收报告

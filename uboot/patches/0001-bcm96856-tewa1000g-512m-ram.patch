@@ -1,0 +1,20 @@
+--- a/dts/upstream/src/arm64/broadcom/bcmbca/bcm96856.dts
++++ b/dts/upstream/src/arm64/broadcom/bcmbca/bcm96856.dts
+@@ -7,7 +7,7 @@
+ #include "bcm6856.dtsi"
+ 
+ / {
+-	model = "Broadcom BCM96856 Reference Board";
++	model = "Tianyi TEWA-1000G (BCM6856)";
+ 	compatible = "brcm,bcm96856", "brcm,bcm6856", "brcm,bcmbca";
+ 
+ 	aliases {
+@@ -20,7 +20,7 @@
+ 
+ 	memory@0 {
+ 		device_type = "memory";
+-		reg = <0x0 0x0 0x0 0x08000000>;
++		reg = <0x0 0x0 0x0 0x20000000>;
+ 	};
+ };
+ 
