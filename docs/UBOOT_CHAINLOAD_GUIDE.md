@@ -1,4 +1,17 @@
-# TEWA-1000G（BCM6856）U-Boot 链式引导与规范刷机指南
+# TEWA-1000G（BCM6856）U-Boot 链式引导与规范刷机指南（实验性）
+
+> [!WARNING]
+> **当前状态：🧪 实验性（尚未实机验证）**
+>
+> 本文档及配套的 `u-boot-tewa1000g-512M-0x10000000.bin`、`uboot_chainload.py`、`uboot_full_boot.py`、FIT 打包脚本目前**仅通过离线编译、`mkimage` FIT 校验与脚本语法检查，尚未在真实 TEWA-1000G 串口上跑通验证**。
+>
+> 已知待真机实测与修正的高风险点：
+> 1. 天邑原厂 `CFE>` 命令行实际支持的内存加载指令（`loadb` vs `load -raw -addr=... -tftp`）需实机确认；
+> 2. `go 0x10000000` 跳转 U-Boot 时的异常等级（EL2/EL1）、Cache/MMU 状态与串口输出需实机确认；
+> 3. 原厂 Linux `4.1.51` 内核依赖 CFE 动态注入的 DTB `reserved-memory`（RDP 预留内存）与 NVRAM 参数，直接由 U-Boot `bootm`/`booti` 传递静态 `96856.dtb` 可能卡在 `Starting kernel ...` 或触发驱动初始化失败；
+> 4. U-Boot 路径下的 `bootargs`（`ubi.mtd=5` 与 `mtdparts`）需结合真机启动日志微调。
+>
+> **如需稳定可用的日常刷机方案，请直接使用已实机冷启动验证的[原厂 CFE + `/dev/mtd5` 双槽刷机指南](OPENWRT_FLASH_GUIDE.md)（对应 Release `v1.0.0`）。**
 
 > [!CAUTION]
 > **铁律：严禁覆写原厂 CFE（`mtd0` / `mtd3`）及 `Vol 10`（`cferam.000`）！**

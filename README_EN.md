@@ -6,7 +6,7 @@
 
 ![Status](https://img.shields.io/badge/status-All_Hardware_%2B_XGPON1_PPPoE_Verified-brightgreen?style=flat-square)
 ![OpenWrt](https://img.shields.io/badge/OpenWrt-21.02.7_(Linux_4.1.51)-00B5E2?style=flat-square&logo=openwrt&logoColor=white)
-![U-Boot](https://img.shields.io/badge/U--Boot-2025.10_Chainload_(No--CFE--Write)-orange?style=flat-square)
+![U-Boot](https://img.shields.io/badge/U--Boot-2025.10_Experimental_(Untested_on_Hardware)-yellow?style=flat-square)
 ![Hardware](https://img.shields.io/badge/SoC-BCM6856_XG--PON1-blue?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--2.0--only-green?style=flat-square)
 
@@ -50,9 +50,10 @@ If this reverse-engineering work, OpenWrt `21.02.7` (Linux `4.1.51`) porting too
 - **XG-PON1 Live-Fiber PPPoE Verified (`RdpaWanType=XGPON1` Fix)**:
   - Root cause identified: `scratchpad` `RdpaWanType` defaulted to `GPON`, causing `omcid` to report `ME 5/6 = 248` and blocking unicast GEM provisioning.
   - Fixing `RdpaWanType=XGPON1` (preserving factory `SCTY` SN, zero Flash overwrite of `mtd4`) restores `ME 5/6 = 237`, full OMCI provisioning (`Alloc ID 1034` / `GEM 1034`, `432/432` transactions with `0` rejects), and `veip0.41 → ppp0` PPPoE internet (`7.80 ms` avg, `0%` loss). See [docs/XGPON1_4.1.51_PPPOE_FIX.md](docs/XGPON1_4.1.51_PPPOE_FIX.md).
-- **Upstream GPL U-Boot `2025.10` Chainload Bundle (Strictly No-CFE-Touch)**:
-  - Includes prebuilt [`uboot/prebuilt/u-boot-tewa1000g-512M-0x10000000.bin`](uboot/prebuilt/u-boot-tewa1000g-512M-0x10000000.bin), reproducible builder [`uboot/build_uboot.sh`](uboot/build_uboot.sh), and RAM-only chainloader [`openwrt/scripts/uboot_chainload.py`](openwrt/scripts/uboot_chainload.py) (`512MB RAM`, `NAND/MTD/UBI/FIT/booti/bootm`, `CONFIG_ENV_IS_NOWHERE=y`).
-  - **NEVER overwrites stock CFE (`mtd0`/`mtd3`) or `Vol 10` (`cferam.000`)** — stock CFE initializes DDR3, then chainloads U-Boot in RAM at `0x10000000`.
+- **Upstream GPL U-Boot `2025.10` Chainload Bundle (🧪 Experimental / Not Yet Hardware-Verified, Strictly No-CFE-Touch)**:
+  - Includes prebuilt [`uboot/prebuilt/u-boot-tewa1000g-512M-0x10000000.bin`](uboot/prebuilt/u-boot-tewa1000g-512M-0x10000000.bin), reproducible builder [`uboot/build_uboot.sh`](uboot/build_uboot.sh), and RAM-only chainloader scripts (`512MB RAM`, `NAND/MTD/UBI/FIT/booti/bootm`, `CONFIG_ENV_IS_NOWHERE=y`).
+  - **Current verification status**: Only verified offline (upstream build + FIT `mkimage` + script syntax). It has **not yet been tested on live TEWA-1000G hardware** (CFE load command syntax, U-Boot entry state, and stock `4.1.51` kernel DTB/reserved-memory handoff remain to be verified). For production flashing, use the hardware-verified stock CFE + `/dev/mtd5` dual-slot workflow (`v1.0.0`).
+  - **NEVER overwrites stock CFE (`mtd0`/`mtd3`) or `Vol 10` (`cferam.000`)**.
 - **Safe A/B Dual-Slot Flashing**:
   - Never touches stock `mtd4` (`Boot image = 0`) or `mtd0`. Only flashes secondary slot `/dev/mtd5` with 100% read-back MD5 verification, allowing instant rollback to stock via CFE at any time.
 

@@ -6,7 +6,7 @@
 
 ![Status](https://img.shields.io/badge/status-All_Hardware_%2B_XGPON1_PPPoE_Verified-brightgreen?style=flat-square)
 ![OpenWrt](https://img.shields.io/badge/OpenWrt-21.02.7_(Linux_4.1.51)-00B5E2?style=flat-square&logo=openwrt&logoColor=white)
-![U-Boot](https://img.shields.io/badge/U--Boot-2025.10_Chainload_(No--CFE--Write)-orange?style=flat-square)
+![U-Boot](https://img.shields.io/badge/U--Boot-2025.10_Experimental_(Untested_on_Hardware)-yellow?style=flat-square)
 ![Hardware](https://img.shields.io/badge/SoC-BCM6856_XG--PON1-blue?style=flat-square)
 ![License](https://img.shields.io/badge/license-GPL--2.0--only-green?style=flat-square)
 
@@ -58,7 +58,7 @@
 | **NAT 防火墙 (`fw3`)** | ✅ 已通 | 交叉编译并实测 **28 个 Linux `4.1.51` Netfilter/NAT 模块**，`iptables -t nat` `MASQUERADE` 全通 |
 | **JFFS2 真持久化** | ✅ 已通 | 挂载 `/dev/mtdblock2` (`jffs2`) 至 `/data` 并 `mount --bind /data/owrt/etc_config /etc/config`，UCI 与 Dropbear/HTTPS 密钥重启不丢 |
 | **XG-PON1 光口 O5 + OMCI + PPPoE** | ✅ 已通 | 纠正 `RdpaWanType=XGPON1`（`ME 5/6=237`）→ 下发 `Alloc ID 1034` / `GEM 1034` & `VLAN 41` → `veip0.41 → ppp0` **`7.80 ms` / `0%` 丢包** |
-| **U-Boot `2025.10` 链式引导（不动 CFE）** | ✅ 已包含 | 纯上游 GPL `u-boot-2025.10`（`TEXT_BASE=0x10000000`、512MB RAM、`NAND/MTD/UBI/FIT/booti/bootm`、`ENV_IS_NOWHERE`），由原厂 CFE 链式加载至内存，**严禁覆写 CFE 防止死机** |
+| **U-Boot `2025.10` 链式引导（不动 CFE）** | 🧪 实验性（未实机验证） | 纯上游 GPL `u-boot-2025.10`（`TEXT_BASE=0x10000000`、512MB RAM、`ENV_IS_NOWHERE`）与 FIT 脚本**目前仅通过离线编译与打包校验，尚未在真机串口实测**；生产刷机请使用已实机验证的原厂 CFE + `mtd5` 双槽方案 |
 
 ---
 
